@@ -1,15 +1,15 @@
 ﻿{
-    "platforms":  {
-                      "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTVlBTUZPTGsyYjVuUGFTNWVqTGdaRTl6VHJmNSt5SlJSVXFoNVQyNGZnWGw2aFJOK2x2cEd1TGM1VmJkM1hSNlpkdXRMYmtHUFZrcndJRkE2K2Z5RXQ3c2loWWdPckEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0NjE2NDE2CWZpbGU6Qk9CQV8wLjIuMjlfeDY0LXNldHVwLmV4ZQpGQWhxVGtZYWtjUmZhMUhhKzVITFJoVXpRekM4L1lqY2ZLUTk4aEZXbW1hb0U2RjJOcVUwMzRHOFVtV25ZTjNGM0ExcDhRWmVEU1U2WTNSMjZ5KzhBZz09Cg==",
-                                             "url":  "https://github.com/harian12/BOBA/releases/download/v0.2.29/BOBA_0.2.29_x64-setup.exe"
-                                         },
-                      "windows-x86_64-nsis":  {
-                                                  "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTVlBTUZPTGsyYjVuUGFTNWVqTGdaRTl6VHJmNSt5SlJSVXFoNVQyNGZnWGw2aFJOK2x2cEd1TGM1VmJkM1hSNlpkdXRMYmtHUFZrcndJRkE2K2Z5RXQ3c2loWWdPckEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0NjE2NDE2CWZpbGU6Qk9CQV8wLjIuMjlfeDY0LXNldHVwLmV4ZQpGQWhxVGtZYWtjUmZhMUhhKzVITFJoVXpRekM4L1lqY2ZLUTk4aEZXbW1hb0U2RjJOcVUwMzRHOFVtV25ZTjNGM0ExcDhRWmVEU1U2WTNSMjZ5KzhBZz09Cg==",
-                                                  "url":  "https://github.com/harian12/BOBA/releases/download/v0.2.29/BOBA_0.2.29_x64-setup.exe"
-                                              }
-                  },
-    "pub_date":  "2026-11-14T00:35:12Z",
-    "version":  "0.2.29",
-    "notes":  "Release v0.2.29 - Penegasan bahasa Indonesia AI Copilot, pengelompokan menu fitur terminal, dan responsive command bar."
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTVlBTUZPTGsyYjVDTFNyaHBsSTZSckVDRmpaZ3pDQkpNRnNSUEYrcTEydkNTS0YzelJkMEZIajBMbDJSYjVtbSs2TjA2Zk5pQ3JxM3dIRURkMGl1S0k4S2w4ditCdXdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTE1NzU2CWZpbGU6Qk9CQV8wLjIuMzBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4zMAppalI4enIvc29rK2ZXWExZU2dLamd4ckdUVkw0WmVZYmdxYS9SYStEcjN3VERXcitHWVY1UmZRbk1uUlVsWlpzcHhZRVBKMHlhQ2RlV2ZDL3BSZkJDQT09Cg==",
+      "url": "https://github.com/harian12/BOBA/releases/download/v0.2.30/BOBA_0.2.30_x64-setup.exe"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTVlBTUZPTGsyYjVDTFNyaHBsSTZSckVDRmpaZ3pDQkpNRnNSUEYrcTEydkNTS0YzelJkMEZIajBMbDJSYjVtbSs2TjA2Zk5pQ3JxM3dIRURkMGl1S0k4S2w4ditCdXdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTE1NzU2CWZpbGU6Qk9CQV8wLjIuMzBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4zMAppalI4enIvc29rK2ZXWExZU2dLamd4ckdUVkw0WmVZYmdxYS9SYStEcjN3VERXcitHWVY1UmZRbk1uUlVsWlpzcHhZRVBKMHlhQ2RlV2ZDL3BSZkJDQT09Cg==",
+      "url": "https://github.com/harian12/BOBA/releases/download/v0.2.30/BOBA_0.2.30_x64-setup.exe"
+    }
+  },
+  "pub_date": "2026-11-29T01:29:36Z",
+  "version": "0.2.30",
+  "notes": "Release v0.2.30 - Perbaikan crash, freeze/hang, kebocoran resource, persistensi vault lokal, dukungan SSL/SSH tunnel DBMS, serta stabilitas SFTP dan AI Copilot."
 }
