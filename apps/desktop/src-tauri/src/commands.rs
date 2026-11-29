@@ -57,13 +57,44 @@ pub fn ai_delete_provider_secret(provider_id: String) -> Result<(), String> {
 
 // --- E2EE Local Vault & Auth Commands ---
 
+fn local_vault_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {}", e))?
+        .join("vault");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create vault dir {}: {}", dir.display(), e))?;
+    Ok(dir.join("local_vault.enc"))
+}
+
+fn write_atomic_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("Failed to create {}: {}", tmp.display(), e))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to flush {}: {}", tmp.display(), e))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("Failed to replace {}: {}", path.display(), e))?;
+    Ok(())
+}
+
 #[tauri::command]
-pub fn init_or_unlock_vault(
-    state: State<AppState>,
+pub async fn init_or_unlock_vault(
+    state: State<'_, AppState>,
     master_password: String,
     user_salt: String,
 ) -> Result<bool, String> {
-    let key = CryptoEngine::derive_master_key(&master_password, &user_salt)?;
+    let pwd_clone = master_password.clone();
+    let salt_clone = user_salt.clone();
+    let key = tokio::task::spawn_blocking(move || CryptoEngine::derive_master_key(&pwd_clone, &salt_clone))
+        .await
+        .map_err(|e| format!("Task error: {}", e))??;
     *state.current_key.lock() = Some(key);
     *state.current_password.lock() = Some(master_password);
     *state.current_salt.lock() = Some(user_salt);
@@ -71,8 +102,8 @@ pub fn init_or_unlock_vault(
 }
 
 #[tauri::command]
-pub fn change_master_password(
-    state: State<AppState>,
+pub async fn change_master_password(
+    state: State<'_, AppState>,
     old_password: String,
     new_password: String,
 ) -> Result<bool, String> {
@@ -82,7 +113,11 @@ pub fn change_master_password(
     match current_pwd {
         Some(ref pwd) if pwd == &old_password => {
             let salt = current_salt.unwrap_or_else(|| crate::crypto::DEFAULT_OFFLINE_SALT.to_string());
-            let new_key = CryptoEngine::derive_master_key(&new_password, &salt)?;
+            let new_pwd_clone = new_password.clone();
+            let salt_clone = salt.clone();
+            let new_key = tokio::task::spawn_blocking(move || CryptoEngine::derive_master_key(&new_pwd_clone, &salt_clone))
+                .await
+                .map_err(|e| format!("Task error: {}", e))??;
             *state.current_key.lock() = Some(new_key);
             *state.current_password.lock() = Some(new_password);
             *state.current_salt.lock() = Some(salt);
@@ -98,6 +133,7 @@ pub fn lock_vault(state: State<AppState>) -> Result<bool, String> {
     *state.current_key.lock() = None;
     *state.current_password.lock() = None;
     *state.current_salt.lock() = None;
+    *state.current_vault.lock() = VaultData::default();
     Ok(true)
 }
 
@@ -107,8 +143,50 @@ pub fn is_vault_unlocked(state: State<AppState>) -> bool {
 }
 
 #[tauri::command]
-pub fn save_local_vault(
-    state: State<AppState>,
+pub async fn load_local_vault(app: AppHandle) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = local_vault_file_path(&app)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read local vault file: {}", e))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn reset_local_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    *state.current_key.lock() = None;
+    *state.current_password.lock() = None;
+    *state.current_salt.lock() = None;
+    *state.current_vault.lock() = VaultData::default();
+    tokio::task::spawn_blocking(move || {
+        let path = local_vault_file_path(&app)?;
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Failed to remove local vault file: {}", e))?;
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn save_local_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
     snapshot: VaultData,
 ) -> Result<String, String> {
     let (key, password, salt) = {
@@ -119,24 +197,35 @@ pub fn save_local_vault(
         )
     };
 
-    let serialized = serde_json::to_string(&snapshot)
-        .map_err(|e| format!("Failed to serialize vault: {}", e))?;
+    let snapshot_clone = snapshot.clone();
+    let encrypted_blob = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let serialized = serde_json::to_string(&snapshot_clone)
+            .map_err(|e| format!("Failed to serialize vault: {}", e))?;
 
-    let encrypted_blob = if let (Some(pwd), Some(s)) = (password, salt) {
-        CryptoEngine::encrypt_with_salt(&pwd, &s, &serialized)?
-    } else if let Some(k) = key {
-        CryptoEngine::encrypt(&k, &serialized)?
-    } else {
-        return Err("Vault is locked. Unlock before saving.".to_string());
-    };
+        let blob = if let (Some(k), Some(s)) = (key, salt.as_deref()) {
+            CryptoEngine::encrypt_with_key_and_salt(&k, s, &serialized)?
+        } else if let (Some(pwd), Some(s)) = (password, salt) {
+            CryptoEngine::encrypt_with_salt(&pwd, &s, &serialized)?
+        } else if let Some(k) = key {
+            CryptoEngine::encrypt(&k, &serialized)?
+        } else {
+            return Err("Vault is locked. Unlock before saving.".to_string());
+        };
+
+        let path = local_vault_file_path(&app)?;
+        write_atomic_file(&path, &blob)?;
+        Ok(blob)
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))??;
 
     *state.current_vault.lock() = snapshot;
     Ok(encrypted_blob)
 }
 
 #[tauri::command]
-pub fn decrypt_remote_vault_blob(
-    state: State<AppState>,
+pub async fn decrypt_remote_vault_blob(
+    state: State<'_, AppState>,
     encrypted_blob: String,
 ) -> Result<VaultData, String> {
     let (current_key, password, salt) = {
@@ -151,12 +240,16 @@ pub fn decrypt_remote_vault_blob(
         return Err("Vault is locked. Unlock before decrypting.".to_string());
     }
 
-    let (decrypted, new_derived_key) = CryptoEngine::decrypt_smart(
-        current_key,
-        password.as_deref(),
-        salt.as_deref(),
-        &encrypted_blob,
-    )?;
+    let (decrypted, new_derived_key) = tokio::task::spawn_blocking(move || {
+        CryptoEngine::decrypt_smart(
+            current_key,
+            password.as_deref(),
+            salt.as_deref(),
+            &encrypted_blob,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))??;
 
     // If a new key was derived (e.g. from salt inside blob), update active key
     if let Some(new_key) = new_derived_key {
@@ -216,30 +309,34 @@ pub async fn sync_push_vault(
     snapshot: VaultData,
     expected_version: i64,
 ) -> Result<i64, String> {
-    let (encrypted_data, checksum) = {
-        let (key, password, salt) = {
-            (
-                *state.current_key.lock(),
-                state.current_password.lock().clone(),
-                state.current_salt.lock().clone(),
-            )
-        };
+    let (key, password, salt) = {
+        (
+            *state.current_key.lock(),
+            state.current_password.lock().clone(),
+            state.current_salt.lock().clone(),
+        )
+    };
+    let (encrypted_data, checksum) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
         let serialized = serde_json::to_string(&snapshot)
             .map_err(|e| format!("Failed to serialize vault: {}", e))?;
-        
-        let encrypted = if let (Some(pwd), Some(s)) = (password, salt) {
+
+        let encrypted = if let (Some(k), Some(s)) = (key, salt.as_deref()) {
+            CryptoEngine::encrypt_with_key_and_salt(&k, s, &serialized)?
+        } else if let (Some(pwd), Some(s)) = (password, salt) {
             CryptoEngine::encrypt_with_salt(&pwd, &s, &serialized)?
         } else if let Some(k) = key {
             CryptoEngine::encrypt(&k, &serialized)?
         } else {
             return Err("Vault is locked. Unlock before syncing.".to_string());
         };
-        
+
         let mut hasher = Sha256::new();
         hasher.update(encrypted.as_bytes());
         let hash = hex::encode(hasher.finalize());
-        (encrypted, hash)
-    };
+        Ok((encrypted, hash))
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))??;
 
     let req = VaultPutRequest {
         expected_version,
@@ -471,35 +568,64 @@ pub fn sftp_get_sudo_status(
 }
 
 #[tauri::command]
-pub fn fs_read_text_file(file_path: String) -> Result<String, String> {
-    std::fs::read_to_string(&file_path).map_err(|e| format!("Failed to read local file: {}", e))
+pub async fn fs_read_text_file(file_path: String) -> Result<String, String> {
+    const MAX_EDITOR_BYTES: u64 = 10 * 1024 * 1024;
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&file_path)
+            .map_err(|e| format!("Failed to stat local file: {}", e))?;
+        if meta.len() > MAX_EDITOR_BYTES {
+            return Err(format!(
+                "File terlalu besar untuk editor teks ({:.1} MB, batas 10 MB).",
+                meta.len() as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        std::fs::read_to_string(&file_path).map_err(|e| format!("Failed to read local file: {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn fs_write_text_file(file_path: String, content: String) -> Result<(), String> {
-    std::fs::write(&file_path, content).map_err(|e| format!("Failed to write local file: {}", e))
+pub async fn fs_write_text_file(file_path: String, content: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&file_path, content).map_err(|e| format!("Failed to write local file: {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn fs_create_dir(dir_path: String) -> Result<(), String> {
-    std::fs::create_dir_all(&dir_path).map_err(|e| format!("Failed to create local directory: {}", e))
+pub async fn fs_create_dir(dir_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir_path).map_err(|e| format!("Failed to create local directory: {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn fs_create_file(file_path: String) -> Result<(), String> {
-    if let Some(parent) = std::path::Path::new(&file_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::File::create(&file_path).map(|_| ()).map_err(|e| format!("Failed to create local file: {}", e))
+pub async fn fs_create_file(file_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = std::path::Path::new(&file_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::File::create(&file_path).map(|_| ()).map_err(|e| format!("Failed to create local file: {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn fs_delete_path(path: String, is_dir: bool) -> Result<(), String> {
-    if is_dir {
-        std::fs::remove_dir_all(&path).map_err(|e| format!("Failed to remove local directory: {}", e))
-    } else {
-        std::fs::remove_file(&path).map_err(|e| format!("Failed to remove local file: {}", e))
-    }
+pub async fn fs_delete_path(path: String, is_dir: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        if is_dir {
+            std::fs::remove_dir_all(&path).map_err(|e| format!("Failed to remove local directory: {}", e))
+        } else {
+            std::fs::remove_file(&path).map_err(|e| format!("Failed to remove local file: {}", e))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -612,25 +738,40 @@ pub fn local_state_save(app: AppHandle, relative: String, content: String) -> Re
 }
 
 #[tauri::command]
-pub fn fs_rename_path(old_path: String, new_path: String) -> Result<(), String> {    std::fs::rename(&old_path, &new_path).map_err(|e| format!("Failed to rename local path: {}", e))
+pub async fn fs_rename_path(old_path: String, new_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::rename(&old_path, &new_path).map_err(|e| format!("Failed to rename local path: {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn fs_duplicate_path(path: String, new_path: String, is_dir: bool) -> Result<(), String> {
-    crate::ssh_session::duplicate_local_path(&path, &new_path, is_dir)
+pub async fn fs_duplicate_path(path: String, new_path: String, is_dir: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        crate::ssh_session::duplicate_local_path(&path, &new_path, is_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn fs_get_folder_size(dir_path: String) -> Result<u64, String> {
     tokio::task::spawn_blocking(move || {
-        fn dir_size(path: &std::path::Path) -> u64 {
+        fn dir_size(path: &std::path::Path, depth: usize) -> u64 {
+            if depth > 64 {
+                return 0;
+            }
             let mut total = 0;
             if let Ok(entries) = std::fs::read_dir(path) {
                 for entry in entries.flatten() {
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.is_dir() {
-                            total += dir_size(&entry.path());
-                        } else {
+                    if let Ok(ft) = entry.file_type() {
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                        if ft.is_dir() {
+                            total += dir_size(&entry.path(), depth + 1);
+                        } else if let Ok(meta) = entry.metadata() {
                             total += meta.len();
                         }
                     }
@@ -638,20 +779,24 @@ pub async fn fs_get_folder_size(dir_path: String) -> Result<u64, String> {
             }
             total
         }
-        Ok(dir_size(std::path::Path::new(&dir_path)))
+        Ok(dir_size(std::path::Path::new(&dir_path), 0))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn fs_list_local_dir(dir_path: String) -> Result<Vec<crate::ssh_session::LocalFileItem>, String> {
-    crate::ssh_session::list_local_dir(&dir_path)
+pub async fn fs_list_local_dir(dir_path: String) -> Result<Vec<crate::ssh_session::LocalFileItem>, String> {
+    tokio::task::spawn_blocking(move || crate::ssh_session::list_local_dir(&dir_path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn fs_get_local_drives() -> Vec<crate::ssh_session::LocalDriveItem> {
-    crate::ssh_session::get_local_drives()
+pub async fn fs_get_local_drives() -> Result<Vec<crate::ssh_session::LocalDriveItem>, String> {
+    tokio::task::spawn_blocking(crate::ssh_session::get_local_drives)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -725,9 +870,13 @@ pub fn sftp_set_concurrency(
 }
 
 #[tauri::command]
-pub fn read_local_private_key_file(file_path: String) -> Result<String, String> {
-    std::fs::read_to_string(&file_path)
-        .map_err(|e| format!("Failed to read local private key file: {}", e))
+pub async fn read_local_private_key_file(file_path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::read_to_string(&file_path)
+            .map_err(|e| format!("Failed to read local private key file: {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -941,6 +1090,13 @@ pub fn log_msg(msg: &str) {
     if let Some(p) = log_path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > 5 * 1024 * 1024 {
+            let backup = log_path.with_extension("log.1");
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(&log_path, &backup);
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
         use std::io::Write;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -974,9 +1130,22 @@ pub fn open_log_file() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn read_recent_logs() -> Result<String, String> {
-    let path = get_app_log_path()?;
-    std::fs::read_to_string(&path).map_err(|e| format!("Log belum tersedia: {}", e))
+pub async fn read_recent_logs() -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_TAIL_BYTES: u64 = 200 * 1024;
+        let path = get_app_log_path()?;
+        let mut f = std::fs::File::open(&path).map_err(|e| format!("Log belum tersedia: {}", e))?;
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > MAX_TAIL_BYTES {
+            let _ = f.seek(SeekFrom::Start(len - MAX_TAIL_BYTES));
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).map_err(|e| format!("Gagal membaca log: {}", e))?;
+        Ok(String::from_utf8_lossy(&buf).to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1120,31 +1289,79 @@ pub async fn ai_http_stream(
     }
 
     let mut stream_completed = false;
-    while let Ok(Some(chunk)) = res.chunk().await {
-        let text = String::from_utf8_lossy(&chunk).to_string();
-        let is_done_signal = text.contains("data: [DONE]")
-            || text.contains("\"finishReason\":\"STOP\"")
-            || text.contains("\"finish_reason\":\"stop\"")
-            || text.contains("\"finish_reason\":\"tool_calls\"")
-            || text.contains("\"type\":\"message_stop\"");
+    let mut utf8_pending: Vec<u8> = Vec::new();
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) => {
+                utf8_pending.extend_from_slice(&chunk);
+                let valid_len = match std::str::from_utf8(&utf8_pending) {
+                    Ok(s) => s.len(),
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if e.error_len().is_some() {
+                            // Invalid UTF-8 sequence in middle; flush lossy
+                            utf8_pending.len()
+                        } else {
+                            // Incomplete multi-byte char at end; hold for next chunk
+                            valid_up_to
+                        }
+                    }
+                };
+                if valid_len == 0 {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&utf8_pending[..valid_len]).to_string();
+                utf8_pending.drain(..valid_len);
 
-        let _ = app.emit("ai-stream-event", AiStreamChunkEvent {
-            stream_id: stream_id.clone(),
-            chunk: Some(text),
-            done: is_done_signal,
-            error: None,
-        });
+                let is_done_signal = text.contains("data: [DONE]")
+                    || text.contains("\"finishReason\":\"STOP\"")
+                    || text.contains("\"finishReason\": \"STOP\"")
+                    || text.contains("\"finish_reason\":\"stop\"")
+                    || text.contains("\"finish_reason\": \"stop\"")
+                    || text.contains("\"finish_reason\":\"tool_calls\"")
+                    || text.contains("\"finish_reason\": \"tool_calls\"")
+                    || text.contains("\"type\":\"message_stop\"")
+                    || text.contains("\"type\": \"message_stop\"");
 
-        if is_done_signal {
-            stream_completed = true;
-            break;
+                let _ = app.emit("ai-stream-event", AiStreamChunkEvent {
+                    stream_id: stream_id.clone(),
+                    chunk: Some(text),
+                    done: is_done_signal,
+                    error: None,
+                });
+
+                if is_done_signal {
+                    stream_completed = true;
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let err_msg = format!("Stream interrupted: {}", e);
+                let _ = app.emit("ai-stream-event", AiStreamChunkEvent {
+                    stream_id: stream_id.clone(),
+                    chunk: if utf8_pending.is_empty() {
+                        None
+                    } else {
+                        Some(String::from_utf8_lossy(&utf8_pending).to_string())
+                    },
+                    done: true,
+                    error: Some(err_msg.clone()),
+                });
+                return Err(err_msg);
+            }
         }
     }
 
     if !stream_completed {
+        let trailing = if utf8_pending.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&utf8_pending).to_string())
+        };
         let _ = app.emit("ai-stream-event", AiStreamChunkEvent {
             stream_id,
-            chunk: None,
+            chunk: trailing,
             done: true,
             error: None,
         });
@@ -1565,83 +1782,206 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 
 // --- DBMS Commands ---
 
+async fn resolve_db_config_with_tunnel(
+    app: &AppHandle,
+    state: &AppState,
+    mut config: crate::dbms::DbConnectionConfig,
+) -> Result<crate::dbms::DbConnectionConfig, String> {
+    if config.ssh_tunnel_enabled != Some(true) {
+        return Ok(config);
+    }
+    let engine = config.engine.to_lowercase();
+    if engine == "sqlite" || engine == "mongodb" {
+        return Ok(config);
+    }
+
+    let ssh_sid = config
+        .ssh_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "SSH Tunneling aktif, tetapi sesi SSH belum dipilih.".to_string())?
+        .to_string();
+
+    let tunnel_sess_id = format!("db_ssh_{}", ssh_sid);
+    if !state.ssh_manager.has_active_session(&tunnel_sess_id) {
+        let (sess_cfg, key_opt) = {
+            let vault = state.current_vault.lock();
+            let sess = vault
+                .sessions
+                .iter()
+                .find(|s| s.id == ssh_sid)
+                .cloned()
+                .ok_or_else(|| "Sesi SSH untuk tunnel database tidak ditemukan di Vault.".to_string())?;
+            let key = if sess.auth_type == "key" {
+                sess.key_id
+                    .as_ref()
+                    .and_then(|kid| vault.keys.iter().find(|k| &k.id == kid).cloned())
+            } else {
+                None
+            };
+            (sess, key)
+        };
+
+        state
+            .ssh_manager
+            .connect_async(
+                app.clone(),
+                tunnel_sess_id.clone(),
+                sess_cfg.host,
+                sess_cfg.port,
+                sess_cfg.username,
+                sess_cfg.password,
+                key_opt.as_ref().map(|k| k.private_key.clone()),
+                key_opt.and_then(|k| k.passphrase),
+                80,
+                24,
+                sess_cfg.sftp_sudo,
+                sess_cfg.sftp_sudo_command,
+            )
+            .await
+            .map_err(|e| format!("Gagal membuka koneksi SSH untuk tunnel database: {}", e))?;
+    }
+
+    let remote_host = config
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let default_port = match engine.as_str() {
+        "postgres" | "postgresql" => 5432,
+        "redis" => 6379,
+        _ => 3306,
+    };
+    let remote_port = config.port.unwrap_or(default_port);
+
+    let existing = state
+        .ssh_manager
+        .list_active_tunnels(Some(&tunnel_sess_id))
+        .into_iter()
+        .find(|t| t.remote_host == remote_host && t.remote_port == remote_port);
+
+    let local_port = if let Some(t) = existing {
+        t.local_port
+    } else {
+        let tunnel_id = format!("db_tun_{}_{}_{}", ssh_sid, remote_host, remote_port);
+        let info = state
+            .ssh_manager
+            .start_tunnel(
+                &tunnel_sess_id,
+                &tunnel_id,
+                &format!("DB: {}", config.name),
+                "127.0.0.1",
+                0,
+                &remote_host,
+                remote_port,
+            )
+            .await?;
+        info.local_port
+    };
+
+    config.host = Some("127.0.0.1".to_string());
+    config.port = Some(local_port);
+    Ok(config)
+}
+
 #[tauri::command]
 pub async fn dbms_test_connection(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
 ) -> Result<String, String> {
-    state.dbms_manager.test_connection(&config).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.test_connection(&resolved).await
 }
 
 #[tauri::command]
 pub async fn dbms_get_schema_overview(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
     selected_db: Option<String>,
 ) -> Result<crate::dbms::DbSchemaOverview, String> {
-    state.dbms_manager.get_schema_overview(&config, selected_db).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.get_schema_overview(&resolved, selected_db).await
 }
 
 #[tauri::command]
 pub async fn dbms_execute_query(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
     selected_db: Option<String>,
     query: String,
 ) -> Result<Vec<crate::dbms::DbQueryResult>, String> {
-    state.dbms_manager.execute_query(&config, selected_db, &query).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.execute_query(&resolved, selected_db, &query).await
 }
 
 #[tauri::command]
 pub async fn dbms_get_server_metrics(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
 ) -> Result<crate::dbms::DbServerMetrics, String> {
-    state.dbms_manager.get_server_metrics(&config).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.get_server_metrics(&resolved).await
 }
 
 #[tauri::command]
 pub async fn dbms_explain_query(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
     selected_db: Option<String>,
     query: String,
 ) -> Result<crate::dbms::DbExplainResult, String> {
-    state.dbms_manager.explain_query(&config, selected_db, &query).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.explain_query(&resolved, selected_db, &query).await
 }
 
 #[tauri::command]
 pub async fn dbms_get_processlist(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
 ) -> Result<Vec<crate::dbms::DbProcessItem>, String> {
-    state.dbms_manager.get_processlist(&config).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.get_processlist(&resolved).await
 }
 
 #[tauri::command]
 pub async fn dbms_kill_process(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
     process_id: i64,
 ) -> Result<(), String> {
-    state.dbms_manager.kill_process(&config, process_id).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.kill_process(&resolved, process_id).await
 }
 
 #[tauri::command]
 pub async fn dbms_get_foreign_keys(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
     selected_db: Option<String>,
 ) -> Result<Vec<crate::dbms::DbForeignKeyRelation>, String> {
-    state.dbms_manager.get_foreign_keys(&config, selected_db).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.get_foreign_keys(&resolved, selected_db).await
 }
 
 #[tauri::command]
 pub async fn dbms_get_database_users(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: crate::dbms::DbConnectionConfig,
 ) -> Result<Vec<crate::dbms::DbUserItem>, String> {
-    state.dbms_manager.get_database_users(&config).await
+    let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
+    state.dbms_manager.get_database_users(&resolved).await
 }
 
 // --- Local AI Provider Auto-Discovery ---

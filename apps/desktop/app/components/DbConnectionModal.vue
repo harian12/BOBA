@@ -30,16 +30,21 @@
             v-for="eng in engines"
             :key="eng.id"
             type="button"
+            :disabled="'disabled' in eng && eng.disabled"
+            :title="'disabled' in eng && eng.disabled ? 'MongoDB belum didukung pada versi ini' : eng.label"
             @click="selectEngine(eng.id)"
             :class="[
-              'p-2 rounded-lg border text-center transition flex flex-col items-center justify-center space-y-1.5',
-              form.engine === eng.id
-                ? 'bg-sky-950/80 border-sky-500 text-sky-200 ring-1 ring-sky-500/40 shadow-sm'
-                : 'bg-boba-950 border-boba-800 text-slate-400 hover:bg-boba-850 hover:text-slate-200'
+              'p-2 rounded-lg border text-center transition flex flex-col items-center justify-center space-y-1 relative',
+              'disabled' in eng && eng.disabled
+                ? 'opacity-45 cursor-not-allowed bg-boba-950 border-boba-800 text-slate-500'
+                : form.engine === eng.id
+                  ? 'bg-sky-950/80 border-sky-500 text-sky-200 ring-1 ring-sky-500/40 shadow-sm'
+                  : 'bg-boba-950 border-boba-800 text-slate-400 hover:bg-boba-850 hover:text-slate-200'
             ]"
           >
             <Icon :icon="eng.icon" class="w-5 h-5" />
             <span class="text-[10px] font-semibold tracking-tight">{{ eng.label }}</span>
+            <span v-if="'disabled' in eng && eng.disabled" class="text-[8px] text-amber-400 font-mono">Soon</span>
           </button>
         </div>
       </div>
@@ -187,8 +192,20 @@
         </div>
       </template>
 
-      <!-- SSH Tunneling Options -->
-      <div class="bg-boba-950/70 border border-boba-800 rounded-xl p-3.5 space-y-2.5">
+      <!-- SSH Tunneling & SSL Options -->
+      <div v-if="form.engine !== 'sqlite'" class="bg-boba-950/70 border border-boba-800 rounded-xl p-3.5 space-y-2.5">
+        <div v-if="form.engine === 'mysql' || form.engine === 'postgres'" class="flex items-center justify-between pb-2 border-b border-boba-800/60">
+          <label class="flex items-center space-x-2 cursor-pointer">
+            <input
+              v-model="form.ssl"
+              type="checkbox"
+              class="rounded border-boba-700 bg-boba-950 text-emerald-500 focus:ring-0"
+            />
+            <span class="text-xs font-semibold text-slate-200">Gunakan SSL / TLS</span>
+          </label>
+          <span class="text-[10px] text-emerald-400 font-mono">Enkripsi Koneksi DB</span>
+        </div>
+
         <div class="flex items-center justify-between">
           <label class="flex items-center space-x-2 cursor-pointer">
             <input
@@ -286,7 +303,7 @@ const engines = [
   { id: 'postgres', label: 'PostgreSQL', icon: 'logos:postgresql', defaultPort: 5432, defaultUser: 'postgres' },
   { id: 'sqlite', label: 'SQLite', icon: 'logos:sqlite', defaultPort: 0, defaultUser: '' },
   { id: 'redis', label: 'Redis', icon: 'logos:redis', defaultPort: 6379, defaultUser: '' },
-  { id: 'mongodb', label: 'MongoDB', icon: 'logos:mongodb-icon', defaultPort: 27017, defaultUser: '' },
+  { id: 'mongodb', label: 'MongoDB', icon: 'logos:mongodb-icon', defaultPort: 27017, defaultUser: '', disabled: true },
 ] as const;
 
 const form = ref<DbConnectionConfig>({

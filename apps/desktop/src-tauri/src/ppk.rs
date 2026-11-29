@@ -84,17 +84,17 @@ pub fn parse_ppk_to_keypair(ppk_text: &str, _passphrase: Option<&str>) -> Result
     if key_type == "ssh-ed25519" {
         write_ssh_string(&mut priv_blob, b"ssh-ed25519");
         // in PPK, public blob has format: string "ssh-ed25519" + 32-byte pubkey
-        let pub_key_only = if pub_bytes.len() > 19 {
+        let pub_key_only = if pub_bytes.len() >= 32 {
             &pub_bytes[pub_bytes.len() - 32..]
         } else {
-            &pub_bytes[..]
+            return Err("Malformed Ed25519 public key blob in PPK".into());
         };
 
         // in PPK ed25519 private blob is 32-byte seed / priv scalar
         let priv_key_only = if priv_bytes.len() >= 32 {
             &priv_bytes[priv_bytes.len() - 32..]
         } else {
-            &priv_bytes[..]
+            return Err("Malformed Ed25519 private key blob in PPK".into());
         };
 
         write_ssh_string(&mut priv_blob, pub_key_only);
@@ -199,7 +199,11 @@ fn extract_rsa_pub(pub_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
 
     // skip key type string "ssh-rsa"
     let len = u32::from_be_bytes(pub_bytes[offset..offset + 4].try_into().unwrap()) as usize;
-    offset += 4 + len;
+    offset = offset
+        .checked_add(4)
+        .and_then(|o| o.checked_add(len))
+        .filter(|&o| o <= pub_bytes.len())
+        .ok_or_else(|| "Malformed RSA public key type header".to_string())?;
 
     // read e
     if offset + 4 > pub_bytes.len() {
@@ -207,8 +211,12 @@ fn extract_rsa_pub(pub_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     }
     let e_len = u32::from_be_bytes(pub_bytes[offset..offset + 4].try_into().unwrap()) as usize;
     offset += 4;
-    let e = pub_bytes[offset..offset + e_len].to_vec();
-    offset += e_len;
+    let e_end = offset
+        .checked_add(e_len)
+        .filter(|&end| end <= pub_bytes.len())
+        .ok_or_else(|| "Malformed RSA e component: truncated".to_string())?;
+    let e = pub_bytes[offset..e_end].to_vec();
+    offset = e_end;
 
     // read n
     if offset + 4 > pub_bytes.len() {
@@ -216,7 +224,39 @@ fn extract_rsa_pub(pub_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     }
     let n_len = u32::from_be_bytes(pub_bytes[offset..offset + 4].try_into().unwrap()) as usize;
     offset += 4;
-    let n = pub_bytes[offset..offset + n_len].to_vec();
+    let n_end = offset
+        .checked_add(n_len)
+        .filter(|&end| end <= pub_bytes.len())
+        .ok_or_else(|| "Malformed RSA n component: truncated".to_string())?;
+    let n = pub_bytes[offset..n_end].to_vec();
 
     Ok((n, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_ed25519_ppk_does_not_panic() {
+        // 24-byte pub_bytes (> 19 but < 32) used to panic with integer underflow
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 24]);
+        let priv_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+        let ppk = format!(
+            "PuTTY-User-Key-File-2: ssh-ed25519\nEncryption: none\nPublic-Lines: 1\n{}\nPrivate-Lines: 1\n{}\n",
+            pub_b64, priv_b64
+        );
+        let res = parse_ppk_to_keypair(&ppk, None);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn malformed_rsa_pub_blob_does_not_panic() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&7u32.to_be_bytes());
+        blob.extend_from_slice(b"ssh-rsa");
+        blob.extend_from_slice(&9999u32.to_be_bytes()); // e_len > remaining
+        blob.extend_from_slice(&[1, 2, 3]);
+        assert!(extract_rsa_pub(&blob).is_err());
+    }
 }

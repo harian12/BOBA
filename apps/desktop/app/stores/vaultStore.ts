@@ -11,36 +11,48 @@ export const useVaultStore = defineStore('vault', () => {
   const salt = ref<string>('');
   const isDirty = ref<boolean>(false);
   
-  const vault = ref<VaultData>({
-    vault_version: 0,
-    updated_at: new Date().toISOString(),
-    folders: [
-      { id: 'fld-default', name: 'My Servers', parent_id: null }
-    ],
-    sessions: [],
-    keys: [],
-    snippets: [
-      {
-        id: 'snp-1',
-        title: 'Server Resource Usage',
-        command: 'top -b -n 1 | head -n 20\n',
-        description: 'Check CPU & RAM status',
-      },
-      {
-        id: 'snp-2',
-        title: 'Disk Storage Info',
-        command: 'df -h\n',
-        description: 'View mounted disks',
-      }
-    ],
-  });
+  function createEmptyVault(): VaultData {
+    return {
+      vault_version: 0,
+      updated_at: new Date().toISOString(),
+      folders: [
+        { id: 'fld-default', name: 'My Servers', parent_id: null }
+      ],
+      sessions: [],
+      keys: [],
+      snippets: [
+        {
+          id: 'snp-1',
+          title: 'Server Resource Usage',
+          command: 'top -b -n 1 | head -n 20\n',
+          description: 'Check CPU & RAM status',
+        },
+        {
+          id: 'snp-2',
+          title: 'Disk Storage Info',
+          command: 'df -h\n',
+          description: 'View mounted disks',
+        }
+      ],
+    };
+  }
+
+  const vault = ref<VaultData>(createEmptyVault());
 
   async function unlock(password: string, userSalt: string, encryptedBlob?: string) {
     try {
       await tauriBridge.initOrUnlockVault(password, userSalt);
-      
-      if (encryptedBlob) {
-        const decryptedData = await tauriBridge.decryptRemoteVaultBlob(encryptedBlob);
+
+      let blobToDecrypt = encryptedBlob;
+      if (!blobToDecrypt) {
+        const diskBlob = await tauriBridge.loadLocalVault().catch(() => null);
+        if (diskBlob) {
+          blobToDecrypt = diskBlob;
+        }
+      }
+
+      if (blobToDecrypt) {
+        const decryptedData = await tauriBridge.decryptRemoteVaultBlob(blobToDecrypt);
         if (decryptedData) {
           vault.value = decryptedData;
         }
@@ -109,9 +121,24 @@ export const useVaultStore = defineStore('vault', () => {
     await tauriBridge.lockVault();
     isUnlocked.value = false;
     masterPassword.value = '';
+    salt.value = '';
     isDirty.value = false;
+    vault.value = createEmptyVault();
     const syncStore = useSyncStore();
     syncStore.stopPeriodicSync();
+  }
+
+  async function resetLocal() {
+    await tauriBridge.resetLocalVault();
+    localStorage.removeItem('boba_local_vault_blob');
+    localStorage.removeItem('boba_user_salt');
+    isUnlocked.value = false;
+    masterPassword.value = '';
+    salt.value = '';
+    isDirty.value = false;
+    vault.value = createEmptyVault();
+    const syncStore = useSyncStore();
+    syncStore.logout();
   }
 
   async function persist(markDirty = true) {
@@ -268,6 +295,7 @@ export const useVaultStore = defineStore('vault', () => {
     isDirty,
     unlock,
     lock,
+    resetLocal,
     changeMasterPassword,
     persist,
     addFolder,

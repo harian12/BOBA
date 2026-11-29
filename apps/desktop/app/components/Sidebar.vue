@@ -1176,14 +1176,46 @@ async function deleteSession(session: SshSessionConfig) {
   }
 }
 
+function bindDragListeners() {
+  window.addEventListener('pointermove', onPointerMove);
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', cancelPointerDrag);
+  window.addEventListener('blur', cancelPointerDrag);
+}
+
+function unbindDragListeners() {
+  window.removeEventListener('pointermove', onPointerMove);
+  window.removeEventListener('pointerup', onPointerUp);
+  window.removeEventListener('pointercancel', cancelPointerDrag);
+  window.removeEventListener('blur', cancelPointerDrag);
+}
+
+function cancelPointerDrag() {
+  unbindDragListeners();
+  isDragging = false;
+  pendingDragItem = null;
+  dragType.value = null;
+  draggingSessionId.value = null;
+  draggingDbId.value = null;
+  draggingFolderId.value = null;
+  dragOverFolderId.value = null;
+  dragOverSessionId.value = null;
+  dragOverSessionPos.value = null;
+  dragOverDbId.value = null;
+  dragOverDbPos.value = null;
+  dragOverFolderTargetId.value = null;
+  dragOverFolderPos.value = null;
+  dragOverRoot.value = false;
+  dragGhost.value = null;
+}
+
 // Pointer Drag and Drop Handlers
 function onPointerDownDb(e: PointerEvent, db: DbConnectionConfig) {
   if (e.button !== 0) return;
   dragStartX = e.clientX;
   dragStartY = e.clientY;
   pendingDragItem = { type: 'db', item: db };
-  window.addEventListener('pointermove', onPointerMove);
-  window.addEventListener('pointerup', onPointerUp);
+  bindDragListeners();
 }
 
 function onPointerDownSession(e: PointerEvent, session: SshSessionConfig) {
@@ -1191,8 +1223,7 @@ function onPointerDownSession(e: PointerEvent, session: SshSessionConfig) {
   dragStartX = e.clientX;
   dragStartY = e.clientY;
   pendingDragItem = { type: 'session', item: session };
-  window.addEventListener('pointermove', onPointerMove);
-  window.addEventListener('pointerup', onPointerUp);
+  bindDragListeners();
 }
 
 function onPointerDownFolder(e: PointerEvent, folder: Folder) {
@@ -1200,8 +1231,7 @@ function onPointerDownFolder(e: PointerEvent, folder: Folder) {
   dragStartX = e.clientX;
   dragStartY = e.clientY;
   pendingDragItem = { type: 'folder', item: folder };
-  window.addEventListener('pointermove', onPointerMove);
-  window.addEventListener('pointerup', onPointerUp);
+  bindDragListeners();
 }
 
 function onPointerMove(e: PointerEvent) {
@@ -1341,8 +1371,7 @@ function onPointerMove(e: PointerEvent) {
 }
 
 async function onPointerUp() {
-  window.removeEventListener('pointermove', onPointerMove);
-  window.removeEventListener('pointerup', onPointerUp);
+  unbindDragListeners();
 
   if (!isDragging) {
     pendingDragItem = null;
@@ -1551,5 +1580,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeyDown);
+  cancelPointerDrag();
 });
 </script>

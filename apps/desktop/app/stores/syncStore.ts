@@ -139,7 +139,7 @@ export const useSyncStore = defineStore('sync', () => {
   }
 
   async function syncVault() {
-    if (!token.value) return;
+    if (!token.value || isSyncing.value) return;
     const vaultStore = useVaultStore();
     if (!vaultStore.isUnlocked) return;
 
@@ -151,20 +151,30 @@ export const useSyncStore = defineStore('sync', () => {
       // 1. Pull metadata dari remote
       const pullRes: any = await tauriBridge.syncPullVault(serverUrl.value, token.value);
       const remoteVersion = pullRes ? (pullRes.version || 0) : 0;
+      const hasLocalItems =
+        vaultStore.vault.sessions.length > 0 ||
+        (vaultStore.vault.databases?.length || 0) > 0 ||
+        (vaultStore.vault.keys?.length || 0) > 0;
 
-      // Kasus 1: Lokal ada perubahan baru (isDirty) -> PUSH ke server
-      if (vaultStore.isDirty || (vaultStore.vault.sessions.length > 0 && remoteVersion === 0)) {
+      // Kasus 1: Lokal ada perubahan baru (isDirty) -> PUSH ke server dengan expected_version lokal
+      if (vaultStore.isDirty || (hasLocalItems && remoteVersion === 0)) {
+        const expectedVersion = remoteVersion === 0 ? 0 : (vaultStore.vault.vault_version || 0);
+        if (remoteVersion > expectedVersion && expectedVersion > 0) {
+          hasConflict.value = true;
+          syncError.value = 'Versi di server telah berubah dari device lain.';
+          return;
+        }
         const cleanVault = JSON.parse(JSON.stringify(vaultStore.vault));
         const newVersion = await tauriBridge.syncPushVault(
           serverUrl.value,
           token.value,
           cleanVault,
-          remoteVersion
+          expectedVersion
         );
         vaultStore.vault.vault_version = newVersion;
         vaultStore.isDirty = false;
         await vaultStore.persist(false);
-      } 
+      }
       // Kasus 2: Server lebih baru dan lokal tidak diubah -> PULL dari server
       else if (pullRes && pullRes.encryptedData && remoteVersion > vaultStore.vault.vault_version) {
         const remoteVault = await tauriBridge.decryptRemoteVaultBlob(pullRes.encryptedData);
@@ -176,7 +186,7 @@ export const useSyncStore = defineStore('sync', () => {
         }
       }
       // Kasus 3: Jika lokal kosong dan server memiliki data -> PULL
-      else if (vaultStore.vault.sessions.length === 0 && pullRes && pullRes.encryptedData) {
+      else if (!hasLocalItems && pullRes && pullRes.encryptedData) {
         const remoteVault = await tauriBridge.decryptRemoteVaultBlob(pullRes.encryptedData);
         if (remoteVault) {
           vaultStore.vault = remoteVault;
@@ -191,9 +201,11 @@ export const useSyncStore = defineStore('sync', () => {
       safeSetItem('boba_last_sync_time', now);
     } catch (err: any) {
       const errStr = String(err);
-      if (errStr.includes('VERSION_CONFLICT') || errStr.includes('CONFLICT')) {
+      if (errStr.includes('VERSION_CONFLICT') || errStr.includes('CONFLICT') || errStr.includes('409')) {
         hasConflict.value = true;
         syncError.value = 'Versi di server telah berubah dari device lain.';
+      } else if (errStr.includes('401') || errStr.includes('UNAUTHORIZED')) {
+        syncError.value = 'Sesi login Cloud Sync kedaluwarsa. Silakan login ulang.';
       } else if (errStr.includes('aead::Error') || errStr.includes('Decryption error')) {
         syncError.value = 'Master Password tidak cocok dengan data server.';
       } else {

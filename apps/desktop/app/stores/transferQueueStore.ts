@@ -42,10 +42,27 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
   const isRetryingAll = ref(false);
   const concurrencyChangeResolvers: Set<() => void> = new Set();
 
-  function onConcurrencyChange(): Promise<void> {
-    return new Promise(resolve => {
-      concurrencyChangeResolvers.add(resolve);
-    });
+  function getRemoteParentDir(remotePath: string): string {
+    const clean = remotePath.replace(/\/+$/, '');
+    const lastSlash = clean.lastIndexOf('/');
+    if (lastSlash === 0) return '/';
+    if (lastSlash > 0) return clean.slice(0, lastSlash);
+    return '.';
+  }
+
+  async function waitForSlot(executing: Set<Promise<void>>, capLimit = 5): Promise<void> {
+    while (executing.size >= Math.min(capLimit, maxConcurrent.value)) {
+      if (isCancellingAll) return;
+      let resolverRef: (() => void) | null = null;
+      const changePromise = new Promise<void>(resolve => {
+        resolverRef = resolve;
+        concurrencyChangeResolvers.add(resolve);
+      });
+      await Promise.race([...executing, changePromise]);
+      if (resolverRef) {
+        concurrencyChangeResolvers.delete(resolverRef);
+      }
+    }
   }
 
   function setMaxConcurrent(val: number) {
@@ -458,7 +475,7 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
         }
       } else if (item.direction === 'upload' && item.localPath) {
         if (isFolder) {
-          const remoteParent = item.remotePath.replace(/\/[^/]+$/, '') || '.';
+          const remoteParent = getRemoteParentDir(item.remotePath);
           await tauriBridge.sftpUploadFolder(
             item.sessionId,
             item.localPath,
@@ -535,7 +552,7 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
         }
       } else if (item.direction === 'upload' && item.localPath) {
         if (isFolder) {
-          const remoteParent = item.remotePath.replace(/\/[^/]+$/, '') || '.';
+          const remoteParent = getRemoteParentDir(item.remotePath);
           await tauriBridge.sftpUploadFolder(
             item.sessionId,
             item.localPath,
@@ -599,14 +616,10 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
       triggerRef(transfers);
 
       const executing = new Set<Promise<void>>();
-      const limit = Math.min(5, maxConcurrent.value);
       for (const item of targetList) {
         if (isCancellingAll) break;
 
-        while (executing.size >= limit) {
-          await Promise.race([...executing, onConcurrencyChange()]);
-          if (isCancellingAll) break;
-        }
+        await waitForSlot(executing);
         if (isCancellingAll) break;
 
         let dstId: string | undefined;
@@ -616,10 +629,7 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
           dstId = item.targetSessionId;
         }
 
-        const p = Promise.race([
-          resumeTransfer(item.id, dstId),
-          new Promise<void>((_, reject) => setTimeout(() => reject(new Error('Transfer timeout setelah 45 detik')), 45000))
-        ]).catch((err) => {
+        const p = resumeTransfer(item.id, dstId).catch((err) => {
           item.status = 'error';
           item.errorMessage = String(err);
           triggerRef(transfers);
@@ -658,14 +668,10 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
       triggerRef(transfers);
 
       const executing = new Set<Promise<void>>();
-      const limit = Math.min(5, maxConcurrent.value);
       for (const item of targetList) {
         if (isCancellingAll) break;
 
-        while (executing.size >= limit) {
-          await Promise.race([...executing, onConcurrencyChange()]);
-          if (isCancellingAll) break;
-        }
+        await waitForSlot(executing);
         if (isCancellingAll) break;
 
         let dstId: string | undefined;
@@ -675,10 +681,7 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
           dstId = item.targetSessionId;
         }
 
-        const p = Promise.race([
-          restartTransfer(item.id, dstId),
-          new Promise<void>((_, reject) => setTimeout(() => reject(new Error('Transfer timeout setelah 45 detik')), 45000))
-        ]).catch((err) => {
+        const p = restartTransfer(item.id, dstId).catch((err) => {
           item.status = 'error';
           item.errorMessage = String(err);
           triggerRef(transfers);
@@ -707,14 +710,10 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
     isRetryingAll.value = true;
     try {
       const executing = new Set<Promise<void>>();
-      const limit = Math.min(5, maxConcurrent.value);
       for (const item of targetList) {
         if (isCancellingAll) break;
 
-        while (executing.size >= limit) {
-          await Promise.race([...executing, onConcurrencyChange()]);
-          if (isCancellingAll) break;
-        }
+        await waitForSlot(executing);
         if (isCancellingAll) break;
 
         let dstId: string | undefined;
@@ -724,10 +723,7 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
           dstId = item.targetSessionId;
         }
 
-        const p = Promise.race([
-          resumeTransfer(item.id, dstId),
-          new Promise<void>((_, reject) => setTimeout(() => reject(new Error('Transfer timeout setelah 45 detik')), 45000))
-        ]).catch((err) => {
+        const p = resumeTransfer(item.id, dstId).catch((err) => {
           item.status = 'error';
           item.errorMessage = String(err);
           triggerRef(transfers);
@@ -751,7 +747,7 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
     failedTransfers,
     maxConcurrent,
     setMaxConcurrent,
-    onConcurrencyChange,
+    waitForSlot,
     totalSpeedBps,
     overallPercentage,
     overallRemainingBytes,

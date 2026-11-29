@@ -218,3 +218,54 @@ Versi yang tampil di antarmuka **tidak boleh ditulis manual**. Bacanya dari satu
 
 Pengguna/updater bisa membuat nomor versi yang tertulis manual tertinggal beberapa rilis tanpa terlihat. Header aplikasi pernah tertahan di `v0.2.5` selama empat rilis karena ditulis manual.
 
+---
+
+## 8. Aturan Teknis & Pencegahan Bug (Guardrails Audit)
+
+Aturan berikut wajib dipatuhi pada setiap perubahan kode di `apps/desktop` dan `apps/server` untuk mencegah crash, UI freeze, resource leak, dan flow cacat:
+
+### A. Rust & Tauri Backend (`apps/desktop/src-tauri`)
+1. **Jangan blokir async runtime**: Operasi CPU-bound atau I/O sinkron (Argon2id, `std::fs`, baca/tulis vault lokal, baca log) wajib dibungkus `tokio::task::spawn_blocking`.
+2. **Validasi bounds & aritmetika aman pada parser binary**: Saat memparsing key/protokol (mis. `ppk.rs`), selalu cek panjang minimum sebelum slicing/pengurangan dan gunakan `checked_add`/`checked_sub` agar input korup tidak memicu integer underflow/panic.
+3. **Traversal direktori & SFTP wajib aman dari loop dan path traversal**:
+   - Skip symlink (cek `symlink_metadata` / track canonical path) dan batasi kedalaman rekursi (maks 64).
+   - Cegah copy folder ke dalam dirinya sendiri.
+   - Sanitasi komponen path remote sebelum join ke path lokal pada download rekursif.
+   - Jangan gunakan bounded channel untuk antrean rekursif yang menulis ke channel yang sama (gunakan `unbounded_channel` untuk `dir_tx` agar bebas deadlock), dan selalu `abort()` background ticker/task saat selesai atau error.
+4. **Cegah race condition sesi SSH/PTY**: Setiap koneksi SSH aktif wajib memiliki `conn_id` unik; handler exit/disconnect hanya boleh membersihkan state jika `conn_id` masih cocok dengan koneksi aktif saat ini, dan selalu tutup `log_streams` yang aktif saat cleanup.
+5. **Batasi ukuran baca file & buffer streaming**:
+   - File teks untuk editor dibatasi maksimal 10 MB; pembacaan file oleh AI Agent maksimal 200 KB.
+   - Log aplikasi wajib dirotasi (5 MB) dan dibaca dari ekor/tail (200 KB).
+   - Streaming HTTP (`ai_http_stream`) wajib mem-buffer byte UTF-8 lintas chunk sebelum decode dan meng-emit event error yang jelas jika stream gagal.
+6. **Koneksi & query DBMS harus bounded dan jujur**:
+   - Wajib pakai `acquire_timeout` dan `timeout` per query, serta memanggil `pool.close().await` saat gagal.
+   - Jalankan konfigurasi `ssl` dan SSH tunnel secara terpusat di backend (`resolve_db_config_with_tunnel`), jangan di-bypass.
+   - Klasifikasi query read-only (`is_select_like`) harus melewati komentar SQL dan CTE (`WITH ...`).
+   - Engine yang belum didukung penuh (mis. MongoDB) wajib mengembalikan error eksplisit, bukan berpura-pura sukses lewat TCP ping.
+7. **Persistensi Vault Lokal wajib atomik di disk**: Simpan vault terenkripsi di `app_data_dir` (`save_local_vault` / `load_local_vault` / `reset_local_vault`), jangan bergantung pada `localStorage` saja. Untuk auto-save rutin, gunakan key/salt yang sudah diderivasi (`encrypt_with_key_and_salt`) agar tidak memicu re-hash Argon2id berulang kali.
+
+### B. Frontend Vue/Nuxt & Pinia Stores (`apps/desktop/app`)
+1. **Keamanan & siklus hidup Vault**:
+   - `lock()` wajib membersihkan data sensitif vault dari state memori.
+   - `resetLocal()` wajib menghapus file vault di disk, local storage, dan state sync sekaligus.
+   - Auto-lock harus mem-flush `persist(false)` sebelum mengunci.
+   - Global keyboard shortcut tidak boleh mencuri fokus ketika modal/dialog atau elemen input/editable sedang aktif.
+2. **Sinkronisasi Cloud & Conflict Detection**:
+   - Selalu kirim `vaultStore.vault.vault_version` lokal sebagai `expected_version` (bukan `remoteVersion`), gunakan guard reentrancy `isSyncing`, dan tangani status `401`.
+3. **Transfer Queue & SFTP**:
+   - Jangan pasang timeout total singkat (`Promise.race`) pada transfer file aktif karena akan memutus status di UI sementara backend Rust masih menulis.
+   - Gunakan helper slot antrean (`waitForSlot`) yang membersihkan resolver-nya; jangan tinggalkan resolver menggantung.
+   - Perbaiki edge case root path `/` pada perhitungan parent directory, bersihkan `backgroundConnectedSessions` saat unmount, dan evict session ID stale saat koneksi putus.
+4. **AI Agent Loop**:
+   - Gunakan token/epoch (`loopEpoch`) agar `stopThinking()` benar-benar menghentikan kelanjutan tool call yang sedang berjalan.
+   - Batasi iterasi otomatis (`MAX_AUTO_STEPS`), reset `isThinking` & `activeAbortController` di `onError`, hindari duplicate error banner, dan validasi argumen tool (`inspect_service`, dll.).
+5. **Editor, UI & Cleanup Lifecycle**:
+   - Batasi file editor maksimal 10 MB dan gunakan virtualisasi untuk daftar baris besar (`EditorTab.vue`).
+   - Komponen/window dengan stream, interval polling, atau global listener (`AppLogViewer`, `ServerMonitoringView`, `ServerInstallerModal`, `Sidebar`) wajib membersihkan resource pada `onUnmounted`, `beforeunload`, dan `pagehide` (serta `pointercancel` dan `blur` untuk pointer drag).
+   - Cek tab editor yang `isDirty` sebelum menjalankan `closeOtherTabs`.
+   - Nonaktifkan pilihan engine/fitur di UI jika backend belum mendukungnya ("Soon").
+
+### C. Sync Server (`apps/server`)
+1. **Atomic Optimistic Locking**: Pembaruan versi vault (`PUT /api/vault`) wajib mengecek dan menaikkan `version` secara atomik dalam satu klausa `WHERE userId = ? AND version = ?`, bukan read-then-update terpisah.
+
+

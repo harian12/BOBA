@@ -28,9 +28,14 @@ export const useAutoLock = () => {
       remainingSeconds.value = Math.max(0, Math.floor((maxIdle - idle) / 1000))
 
       if (idle > maxIdle) {
-        vaultStore.lock()
-        dialogStore.showToast('Proteksi Data dikunci otomatis karena tidak ada aktivitas', 'info', 3000)
         stop()
+        void (async () => {
+          try {
+            await vaultStore.persist(false)
+          } catch {}
+          await vaultStore.lock()
+          dialogStore.showToast('Proteksi Data dikunci otomatis karena tidak ada aktivitas', 'info', 3000)
+        })()
       }
     }, 1000)
   }
@@ -51,7 +56,12 @@ export const useAutoLock = () => {
 
   onMounted(() => {
     const saved = safeGetItem('boba_auto_lock_timeout')
-    if (saved !== null) timeoutMinutes.value = parseInt(saved, 10)
+    if (saved !== null) {
+      const parsed = parseInt(saved, 10)
+      if (!Number.isNaN(parsed) && parsed >= 0) {
+        timeoutMinutes.value = parsed
+      }
+    }
 
     watch([() => vaultStore.isUnlocked, timeoutMinutes], ([unlocked, minutes]) => {
       if (unlocked && minutes > 0) {

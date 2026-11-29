@@ -1745,22 +1745,15 @@ watch(
   }
 );
 
-onMounted(() => {
-  if (props.isOpen) {
-    detectEnvironment();
-    checkRunningStatus();
-  }
-  window.addEventListener('resize', handleResize);
-  runningCheckTimer = setInterval(() => {
-    checkRunningStatus();
-  }, 3500);
-});
-
-onUnmounted(() => {
+function cleanupInstallerResources() {
   window.removeEventListener('resize', handleResize);
   if (runningCheckTimer) {
     clearInterval(runningCheckTimer);
     runningCheckTimer = null;
+  }
+  if (executionStreamId.value) {
+    tauriBridge.sshStopLogStream(executionStreamId.value).catch(() => {});
+    executionStreamId.value = null;
   }
   if (executionUnlistenChunk) {
     executionUnlistenChunk();
@@ -1774,6 +1767,27 @@ onUnmounted(() => {
     executionTerm.dispose();
     executionTerm = null;
   }
+}
+
+onMounted(() => {
+  if (props.isOpen) {
+    detectEnvironment();
+    checkRunningStatus();
+  }
+  window.addEventListener('resize', handleResize);
+  window.addEventListener('beforeunload', cleanupInstallerResources);
+  window.addEventListener('pagehide', cleanupInstallerResources);
+  runningCheckTimer = setInterval(() => {
+    if (props.isOpen) {
+      checkRunningStatus();
+    }
+  }, 3500);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('beforeunload', cleanupInstallerResources);
+  window.removeEventListener('pagehide', cleanupInstallerResources);
+  cleanupInstallerResources();
 });
 </script>
 

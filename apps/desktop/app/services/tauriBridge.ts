@@ -90,6 +90,14 @@ export const tauriBridge = {
     return await invoke('save_local_vault', { snapshot });
   },
 
+  async loadLocalVault(): Promise<string | null> {
+    return await invoke('load_local_vault');
+  },
+
+  async resetLocalVault(): Promise<boolean> {
+    return await invoke('reset_local_vault');
+  },
+
   async decryptRemoteVaultBlob(encryptedBlob: string): Promise<VaultSnapshot> {
     return await invoke('decrypt_remote_vault_blob', { encryptedBlob });
   },

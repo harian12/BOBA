@@ -193,6 +193,38 @@ fn quote_mysql_identifier(identifier: &str) -> String {
     format!("`{}`", identifier.replace('`', "``"))
 }
 
+fn is_select_like(stmt: &str) -> bool {
+    let mut rest = stmt.trim_start();
+    loop {
+        if rest.starts_with("--") || rest.starts_with('#') {
+            if let Some(nl) = rest.find('\n') {
+                rest = rest[nl + 1..].trim_start();
+            } else {
+                return false;
+            }
+        } else if rest.starts_with("/*") {
+            if let Some(end) = rest.find("*/") {
+                rest = rest[end + 2..].trim_start();
+            } else {
+                return false;
+            }
+        } else if rest.starts_with('(') {
+            rest = rest[1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let upper = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "PRAGMA" | "WITH" | "VALUES" | "TABLE"
+    )
+}
+
 const SQLITE_SCHEMA_QUERY: &str = "SELECT m.name,
                                 m.type,
                                 p.name,
@@ -236,10 +268,15 @@ impl DbmsManager {
             format!("{}:{}", percent_encode(user), percent_encode(pass))
         };
 
-        if db.is_empty() {
+        let base = if db.is_empty() {
             format!("mysql://{}@{}:{}", auth, host, port)
         } else {
             format!("mysql://{}@{}:{}/{}", auth, host, port, percent_encode(db))
+        };
+        if config.ssl == Some(true) {
+            format!("{}?ssl-mode=REQUIRED", base)
+        } else {
+            base
         }
     }
 
@@ -256,7 +293,12 @@ impl DbmsManager {
             format!("{}:{}", percent_encode(user), percent_encode(pass))
         };
 
-        format!("postgres://{}@{}:{}/{}", auth, host, port, percent_encode(db))
+        let base = format!("postgres://{}@{}:{}/{}", auth, host, port, percent_encode(db));
+        if config.ssl == Some(true) {
+            format!("{}?sslmode=require", base)
+        } else {
+            base
+        }
     }
 
     pub fn build_redis_url(config: &DbConnectionConfig) -> String {
@@ -417,19 +459,7 @@ impl DbmsManager {
 
                 Ok(format!("Connected to Redis successfully! Response: {}", pong))
             }
-            "mongodb" => {
-                let host = config.host.as_deref().unwrap_or("127.0.0.1");
-                let port = config.port.unwrap_or(27017);
-                // Basic TCP ping check for MongoDB port
-                let addr = format!("{}:{}", host, port);
-                let timeout = std::time::Duration::from_secs(5);
-                tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&addr))
-                    .await
-                    .map_err(|_| "MongoDB connection timed out".to_string())?
-                    .map_err(|e| format!("Failed to reach MongoDB port {}: {}", addr, e))?;
-
-                Ok(format!("Connected to MongoDB host at {} successfully!", addr))
-            }
+            "mongodb" => Err(MONGO_UNSUPPORTED_EXEC.to_string()),
             other => Err(format!("Database engine tidak didukung: {}", other)),
         }
     }
@@ -925,28 +955,36 @@ impl DbmsManager {
                 let url = Self::build_mysql_url(&cfg);
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
+                    .acquire_timeout(std::time::Duration::from_secs(10))
                     .connect(&url)
                     .await
                     .map_err(|e| format!("MySQL connection error: {}", e))?;
 
                 if let Some(ref db) = cfg.database {
-                    let _ = sqlx::query(&format!("USE `{}`", db)).execute(&pool).await;
+                    let _ = sqlx::query(&format!("USE {}", quote_mysql_identifier(db))).execute(&pool).await;
                 }
 
                 for stmt in statements {
                     let start = Instant::now();
                     let trimmed = stmt.trim();
-                    let is_select = trimmed.to_uppercase().starts_with("SELECT")
-                        || trimmed.to_uppercase().starts_with("SHOW")
-                        || trimmed.to_uppercase().starts_with("DESCRIBE")
-                        || trimmed.to_uppercase().starts_with("EXPLAIN");
+                    let is_select = is_select_like(trimmed);
 
                     if is_select {
                         use sqlx::Row;
-                        let rows = sqlx::query(trimmed)
-                            .fetch_all(&pool)
-                            .await
-                            .map_err(|e| format!("Query error on '{}': {}", trimmed, e))?;
+                        let rows = match tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            sqlx::query(trimmed).fetch_all(&pool),
+                        ).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                pool.close().await;
+                                return Err(format!("Query error on '{}': {}", trimmed, e));
+                            }
+                            Err(_) => {
+                                pool.close().await;
+                                return Err(format!("Query timed out after 120s on '{}'", trimmed));
+                            }
+                        };
 
                         let execution_time_ms = start.elapsed().as_millis() as u64;
 
@@ -1031,10 +1069,20 @@ impl DbmsManager {
                             error: None,
                         });
                     } else {
-                        let res = sqlx::raw_sql(trimmed)
-                            .execute(&pool)
-                            .await
-                            .map_err(|e| format!("Execution error on '{}': {}", trimmed, e))?;
+                        let res = match tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            sqlx::raw_sql(trimmed).execute(&pool),
+                        ).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                pool.close().await;
+                                return Err(format!("Execution error on '{}': {}", trimmed, e));
+                            }
+                            Err(_) => {
+                                pool.close().await;
+                                return Err(format!("Execution timed out after 120s on '{}'", trimmed));
+                            }
+                        };
 
                         let execution_time_ms = start.elapsed().as_millis() as u64;
 
@@ -1067,6 +1115,7 @@ impl DbmsManager {
                 let url = Self::build_pg_url(&cfg);
                 let pool = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(1)
+                    .acquire_timeout(std::time::Duration::from_secs(10))
                     .connect(&url)
                     .await
                     .map_err(|e| format!("PostgreSQL connection error: {}", e))?;
@@ -1074,17 +1123,24 @@ impl DbmsManager {
                 for stmt in statements {
                     let start = Instant::now();
                     let trimmed = stmt.trim();
-                    let is_select = trimmed.to_uppercase().starts_with("SELECT")
-                        || trimmed.to_uppercase().starts_with("SHOW")
-                        || trimmed.to_uppercase().starts_with("EXPLAIN")
-                        || trimmed.to_uppercase().starts_with("WITH");
+                    let is_select = is_select_like(trimmed);
 
                     if is_select {
                         use sqlx::Row;
-                        let rows = sqlx::query(trimmed)
-                            .fetch_all(&pool)
-                            .await
-                            .map_err(|e| format!("Query error on '{}': {}", trimmed, e))?;
+                        let rows = match tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            sqlx::query(trimmed).fetch_all(&pool),
+                        ).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                pool.close().await;
+                                return Err(format!("Query error on '{}': {}", trimmed, e));
+                            }
+                            Err(_) => {
+                                pool.close().await;
+                                return Err(format!("Query timed out after 120s on '{}'", trimmed));
+                            }
+                        };
 
                         let execution_time_ms = start.elapsed().as_millis() as u64;
 
@@ -1163,10 +1219,20 @@ impl DbmsManager {
                             error: None,
                         });
                     } else {
-                        let res = sqlx::raw_sql(trimmed)
-                            .execute(&pool)
-                            .await
-                            .map_err(|e| format!("Execution error on '{}': {}", trimmed, e))?;
+                        let res = match tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            sqlx::raw_sql(trimmed).execute(&pool),
+                        ).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                pool.close().await;
+                                return Err(format!("Execution error on '{}': {}", trimmed, e));
+                            }
+                            Err(_) => {
+                                pool.close().await;
+                                return Err(format!("Execution timed out after 120s on '{}'", trimmed));
+                            }
+                        };
 
                         let execution_time_ms = start.elapsed().as_millis() as u64;
 
@@ -1192,6 +1258,7 @@ impl DbmsManager {
                 let url = format!("sqlite://{}", path);
                 let pool = sqlx::sqlite::SqlitePoolOptions::new()
                     .max_connections(1)
+                    .acquire_timeout(std::time::Duration::from_secs(10))
                     .connect(&url)
                     .await
                     .map_err(|e| format!("SQLite connection error: {}", e))?;
@@ -1199,16 +1266,24 @@ impl DbmsManager {
                 for stmt in statements {
                     let start = Instant::now();
                     let trimmed = stmt.trim();
-                    let is_select = trimmed.to_uppercase().starts_with("SELECT")
-                        || trimmed.to_uppercase().starts_with("PRAGMA")
-                        || trimmed.to_uppercase().starts_with("EXPLAIN");
+                    let is_select = is_select_like(trimmed);
 
                     if is_select {
                         use sqlx::Row;
-                        let rows = sqlx::query(trimmed)
-                            .fetch_all(&pool)
-                            .await
-                            .map_err(|e| format!("Query error on '{}': {}", trimmed, e))?;
+                        let rows = match tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            sqlx::query(trimmed).fetch_all(&pool),
+                        ).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                pool.close().await;
+                                return Err(format!("Query error on '{}': {}", trimmed, e));
+                            }
+                            Err(_) => {
+                                pool.close().await;
+                                return Err(format!("Query timed out after 120s on '{}'", trimmed));
+                            }
+                        };
 
                         let execution_time_ms = start.elapsed().as_millis() as u64;
 
@@ -1273,10 +1348,20 @@ impl DbmsManager {
                             error: None,
                         });
                     } else {
-                        let res = sqlx::raw_sql(trimmed)
-                            .execute(&pool)
-                            .await
-                            .map_err(|e| format!("Execution error on '{}': {}", trimmed, e))?;
+                        let res = match tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            sqlx::raw_sql(trimmed).execute(&pool),
+                        ).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                pool.close().await;
+                                return Err(format!("Execution error on '{}': {}", trimmed, e));
+                            }
+                            Err(_) => {
+                                pool.close().await;
+                                return Err(format!("Execution timed out after 120s on '{}'", trimmed));
+                            }
+                        };
 
                         let execution_time_ms = start.elapsed().as_millis() as u64;
 
@@ -2257,5 +2342,24 @@ mod tests {
             .await
             .expect_err("mongodb schema read must not fabricate databases");
         assert!(err.contains("MongoDB"));
+    }
+
+    #[test]
+    fn is_select_like_handles_comments_and_cte() {
+        assert!(is_select_like("-- header comment\nSELECT * FROM users"));
+        assert!(is_select_like("/* hint */ WITH cte AS (SELECT 1) SELECT * FROM cte"));
+        assert!(is_select_like("(SELECT 1) UNION (SELECT 2)"));
+        assert!(!is_select_like("UPDATE users SET a = 1"));
+    }
+
+    #[test]
+    fn ssl_urls_append_required_mode() {
+        let mut mysql_cfg = cfg("mysql");
+        mysql_cfg.ssl = Some(true);
+        assert!(DbmsManager::build_mysql_url(&mysql_cfg).ends_with("?ssl-mode=REQUIRED"));
+
+        let mut pg_cfg = cfg("postgres");
+        pg_cfg.ssl = Some(true);
+        assert!(DbmsManager::build_pg_url(&pg_cfg).ends_with("?sslmode=require"));
     }
 }

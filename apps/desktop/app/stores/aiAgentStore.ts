@@ -246,6 +246,7 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
   }
 
   const connectedAiSessions = new Set<string>();
+  let loopEpoch = 0;
 
   function syncActiveSessionFromTabs() {
     const activeTab = sessionStore.tabs.find(t => t.id === sessionStore.activeTabId);
@@ -737,7 +738,11 @@ ${channelContext}`;
           throw new Error('Aksi diblokir oleh BOBA Security Policy: Pembacaan file SSH keys / public key dilarang demi keamanan.');
         }
         const content = await tauriBridge.sftpReadText(realSessionId, path);
-        const sanitizedContent = maskSensitiveData(content);
+        const MAX_AI_FILE_CHARS = 200_000;
+        const truncated = content.length > MAX_AI_FILE_CHARS
+          ? content.slice(0, MAX_AI_FILE_CHARS) + `\n\n[... Konten dipotong pada ${MAX_AI_FILE_CHARS} karakter dari total ${content.length} karakter ...]`
+          : content;
+        const sanitizedContent = maskSensitiveData(truncated);
         toolCall.result = sanitizedContent;
         toolCall.status = 'completed';
         toolCall.executedAt = Date.now();
@@ -783,9 +788,12 @@ ${channelContext}`;
         }
       } else if (toolCall.name === 'inspect_service') {
         const svc = (toolCall.args?.service_name || '').trim();
-        const lines = Number(toolCall.args?.lines) || 30;
+        const lines = Math.max(1, Math.min(500, Number(toolCall.args?.lines) || 30));
         if (!svc) throw new Error('Nama service kosong');
-        const cmd = `systemctl status ${svc} --no-pager -l && echo "--- RECENT LOGS ---" && journalctl -u ${svc} -n ${lines} --no-pager`;
+        if (!/^[a-zA-Z0-9_.@-]+$/.test(svc)) {
+          throw new Error('Nama service tidak valid.');
+        }
+        const cmd = `systemctl status '${svc}' --no-pager -l && echo "--- RECENT LOGS ---" && journalctl -u '${svc}' -n ${lines} --no-pager`;
         const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, 60);
         const sanitized = maskSensitiveData(output);
         toolCall.result = sanitized;
@@ -933,9 +941,15 @@ ${channelContext}`;
         throw new Error(`Tool "${toolCall.name}" tidak dikenali`);
       }
     } catch (err: any) {
-      toolCall.error = String(err?.message || err);
+      const msg = String(err?.message || err);
+      toolCall.error = msg;
       toolCall.status = 'failed';
-      connectedAiSessions.delete(`ai_${sessionId}`);
+      const lower = msg.toLowerCase();
+      if (lower.includes('session not found') || lower.includes('disconnected') || lower.includes('channel closed') || lower.includes('session closed')) {
+        const aiSessId = `ai_${sessionId}`;
+        connectedAiSessions.delete(aiSessId);
+        tauriBridge.sshClose(aiSessId).catch(() => {});
+      }
       throw err;
     } finally {
       isExecutingTool.value = false;
@@ -1120,6 +1134,7 @@ ${channelContext}`;
   }
 
   function stopThinking() {
+    loopEpoch++;
     if (activeAbortController) {
       activeAbortController.abort();
       activeAbortController = null;
@@ -1455,7 +1470,22 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     await continueAgentLoop(sid);
   }
 
-  async function continueAgentLoop(sessionId: string) {
+  async function continueAgentLoop(sessionId: string, stepCount = 0) {
+    const MAX_AUTO_STEPS = 15;
+    if (stepCount >= MAX_AUTO_STEPS) {
+      isThinking.value = false;
+      activeAbortController = null;
+      dialogStore.showToast(
+        aiLanguage.value === 'id'
+          ? `Batas ${MAX_AUTO_STEPS} langkah otomatis tercapai. Klik Lanjutkan jika ingin meneruskan.`
+          : `Reached limit of ${MAX_AUTO_STEPS} automatic steps. Click Continue to proceed.`,
+        'warning',
+        4000
+      );
+      return;
+    }
+
+    const myEpoch = loopEpoch;
     const provider = await getProviderWithSecret(activeProvider.value);
     if (!provider) return;
     const sid = sessionId || selectedSessionId.value || 'default';
@@ -1474,6 +1504,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
 
     isThinking.value = true;
     activeAbortController = new AbortController();
+    let errorReported = false;
 
     // Create assistant placeholder message - pastikan createdAt selalu lebih baru dari pesan sebelumnya
     const lastMsgTime = chatList.length > 0 ? (chatList[chatList.length - 1]?.createdAt || 0) : 0;
@@ -1497,10 +1528,12 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
         systemPrompt,
         {
           onToken: (token: string) => {
+            if (myEpoch !== loopEpoch) return;
             assistantMsg.content += token;
             thread.updatedAt = Date.now();
           },
           onToolCalls: (tcs: AiToolCall[]) => {
+            if (myEpoch !== loopEpoch) return;
             // Ambil hanya 1 perintah pertama untuk sequential discipline
             assistantMsg.toolCalls = tcs.slice(0, 1);
             if (assistantMsg.toolCalls.length > 0) {
@@ -1510,12 +1543,17 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
             saveState();
           },
           onError: (err: any) => {
-            assistantMsg.content += `\n\n⚠️ Error: ${err.message || String(err)}`;
+            if (!errorReported) {
+              errorReported = true;
+              assistantMsg.content += `\n\n⚠️ Error: ${err?.message || String(err)}`;
+            }
+            isThinking.value = false;
+            activeAbortController = null;
             thread.updatedAt = Date.now();
             saveState();
           },
           onFinish: async () => {
-            const wasAborted = !activeAbortController || activeAbortController.signal.aborted;
+            const wasAborted = myEpoch !== loopEpoch || !activeAbortController || activeAbortController.signal.aborted;
             isThinking.value = false;
             activeAbortController = null;
 
@@ -1555,6 +1593,10 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
                     isThinking.value = true;
                     try {
                       const result = await executeTool(sid, pendingCall);
+                      if (myEpoch !== loopEpoch) {
+                        isThinking.value = false;
+                        return;
+                      }
                       const toolContent = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
                       chatList.push({
                         id: `msg_tool_${Date.now()}`,
@@ -1565,6 +1607,10 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
                       });
                       executed = true;
                     } catch (e: any) {
+                      if (myEpoch !== loopEpoch) {
+                        isThinking.value = false;
+                        return;
+                      }
                       chatList.push({
                         id: `msg_tool_err_${Date.now()}`,
                         role: 'tool',
@@ -1576,10 +1622,10 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
                       });
                       executed = true;
                     }
-                    if (executed) {
+                    if (executed && myEpoch === loopEpoch) {
                       thread.updatedAt = Date.now();
                       saveState();
-                      await continueAgentLoop(sid);
+                      await continueAgentLoop(sid, stepCount + 1);
                     } else {
                       isThinking.value = false;
                     }
@@ -1617,9 +1663,10 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
         aiLanguage.value
       );
     } catch (err: any) {
-      if (err.name !== 'AbortError') {
+      if (err?.name !== 'AbortError' && !errorReported) {
+        errorReported = true;
         const prefix = aiLanguage.value === 'id' ? '⚠️ Kendala Koneksi' : '⚠️ Connection Error';
-        assistantMsg.content += `\n\n${prefix}: ${err.message || String(err)}`;
+        assistantMsg.content += `\n\n${prefix}: ${err?.message || String(err)}`;
       }
       isThinking.value = false;
       activeAbortController = null;

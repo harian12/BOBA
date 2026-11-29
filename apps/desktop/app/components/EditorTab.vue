@@ -71,20 +71,22 @@
 
     <!-- Code Editor Canvas Area -->
     <div class="flex-1 flex overflow-hidden relative font-mono text-xs bg-[#0b0d13]">
-      <!-- Line Number Column -->
+      <!-- Line Number Column (Virtualized for large files) -->
       <div
         ref="lineNumbersRef"
         class="w-12 py-2 pr-2.5 pl-1 text-right text-slate-600 bg-[#090b10] border-r border-[#1f2533] select-none overflow-hidden shrink-0 font-mono text-[11px] leading-[18px]"
       >
-        <div
-          v-for="n in lineCount"
-          :key="n"
-          :class="[
-            'transition-colors',
-            currentLine === n ? 'text-sky-400 font-bold bg-sky-950/30 -mr-2.5 pr-2.5 rounded-l' : ''
-          ]"
-        >
-          {{ n }}
+        <div :style="{ height: `${lineCount * 18}px`, position: 'relative' }">
+          <div :style="{ transform: `translateY(${(visibleStartLine - 1) * 18}px)` }">
+            <div
+              v-for="n in visibleLineNumbers"
+              :key="n"
+              class="h-[18px] leading-[18px] transition-colors"
+              :class="currentLine === n ? 'text-sky-400 font-bold bg-sky-950/30 -mr-2.5 pr-2.5 rounded-l' : ''"
+            >
+              {{ n }}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -167,8 +169,33 @@ watch(isDirty, (newDirty) => {
 });
 
 const lineCount = computed(() => {
-  if (!content.value) return 1;
-  return content.value.split('\n').length;
+  const txt = content.value;
+  if (!txt) return 1;
+  let count = 1;
+  let idx = txt.indexOf('\n');
+  while (idx !== -1) {
+    count++;
+    idx = txt.indexOf('\n', idx + 1);
+  }
+  return count;
+});
+
+const scrollTop = ref(0);
+const viewportHeight = ref(800);
+
+const visibleStartLine = computed(() => {
+  return Math.max(1, Math.floor(scrollTop.value / 18) + 1 - 5);
+});
+
+const visibleLineNumbers = computed(() => {
+  const start = visibleStartLine.value;
+  const visibleCount = Math.ceil(viewportHeight.value / 18) + 15;
+  const end = Math.min(lineCount.value, start + visibleCount);
+  const arr: number[] = [];
+  for (let i = start; i <= end; i++) {
+    arr.push(i);
+  }
+  return arr;
 });
 
 const fileExtension = computed(() => {
@@ -198,6 +225,8 @@ function getFileIcon(name: string): string {
 
 function handleScroll() {
   if (textareaRef.value && lineNumbersRef.value) {
+    scrollTop.value = textareaRef.value.scrollTop;
+    viewportHeight.value = textareaRef.value.clientHeight || 800;
     lineNumbersRef.value.scrollTop = textareaRef.value.scrollTop;
   }
 }
@@ -205,10 +234,17 @@ function handleScroll() {
 function updateCursorPos() {
   if (!textareaRef.value) return;
   const pos = textareaRef.value.selectionStart;
-  const before = content.value.substring(0, pos);
-  const lines = before.split('\n');
-  currentLine.value = lines.length;
-  currentCol.value = (lines[lines.length - 1]?.length || 0) + 1;
+  const txt = content.value;
+  let line = 1;
+  let lastNewline = -1;
+  let idx = txt.indexOf('\n');
+  while (idx !== -1 && idx < pos) {
+    line++;
+    lastNewline = idx;
+    idx = txt.indexOf('\n', idx + 1);
+  }
+  currentLine.value = line;
+  currentCol.value = pos - lastNewline;
 }
 
 function handleKeyDown(e: KeyboardEvent) {

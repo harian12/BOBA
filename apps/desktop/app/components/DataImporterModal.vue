@@ -375,12 +375,15 @@ async function handleExecuteImport() {
       let insertCount = 0;
 
       // Group into chunks of 100
+      const colCount = csvHeaders.value.length;
       for (let i = 0; i < csvParsedRows.value.length; i += 100) {
         const chunk = csvParsedRows.value.slice(i, i + 100);
         const valueTuples = chunk.map(r => {
-          const vals = r.map(v => {
-            if (v === '' || v.toUpperCase() === 'NULL') return 'NULL';
-            if (!isNaN(Number(v))) return v;
+          const normalizedRow = Array.from({ length: colCount }, (_, idx) => r[idx] ?? '');
+          const vals = normalizedRow.map(v => {
+            const trimmed = v.trim();
+            if (trimmed === '' || trimmed.toUpperCase() === 'NULL') return 'NULL';
+            if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) return trimmed;
             return `'${v.replace(/'/g, "''")}'`;
           });
           return `(${vals.join(', ')})`;

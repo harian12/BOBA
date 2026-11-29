@@ -52,6 +52,12 @@ impl CryptoEngine {
         Ok(format!("v1${}${}", salt, raw_encrypted))
     }
 
+    /// Encrypt plaintext using an already-derived key while preserving the "v1$<salt>$<base64_ciphertext>" format.
+    pub fn encrypt_with_key_and_salt(key: &[u8; 32], salt: &str, plaintext: &str) -> Result<String, String> {
+        let raw_encrypted = Self::encrypt(key, plaintext)?;
+        Ok(format!("v1${}${}", salt, raw_encrypted))
+    }
+
     /// Decrypt raw Base64 ciphertext using AES-256-GCM -> Plaintext string
     pub fn decrypt(key: &[u8; 32], encoded_ciphertext: &str) -> Result<String, String> {
         let combined = BASE64

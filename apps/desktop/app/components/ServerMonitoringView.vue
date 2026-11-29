@@ -852,11 +852,22 @@ watch(activeTab, () => {
   startPolling();
 });
 
+function cleanupMonitoring() {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
+}
+
 onMounted(() => {
   startPolling();
+  window.addEventListener('beforeunload', cleanupMonitoring);
+  window.addEventListener('pagehide', cleanupMonitoring);
 });
 
 onUnmounted(() => {
-  if (timer) clearInterval(timer);
+  window.removeEventListener('beforeunload', cleanupMonitoring);
+  window.removeEventListener('pagehide', cleanupMonitoring);
+  cleanupMonitoring();
 });
 </script>

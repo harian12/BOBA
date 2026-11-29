@@ -581,6 +581,14 @@ async function deleteItem(file: RemoteFileItem) {
 }
 
 async function openEditor(file: RemoteFileItem) {
+  if (file.size > 10 * 1024 * 1024) {
+    await dialogStore.alert({
+      title: 'File Terlalu Besar',
+      description: `File "${file.name}" berukuran ${(file.size / (1024 * 1024)).toFixed(1)} MB (maksimal 10 MB untuk editor teks). Gunakan Download.`,
+      variant: 'warning',
+    });
+    return;
+  }
   try {
     transferStatus.value = `Opening ${file.name}...`;
     const content = await tauriBridge.sftpReadFile(props.sessionId, file.path);

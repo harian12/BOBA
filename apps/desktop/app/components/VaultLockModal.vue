@@ -67,6 +67,7 @@ import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
 import { useVaultStore } from '../stores/vaultStore.js';
 import { useSyncStore } from '../stores/syncStore.js';
 import { useDialogStore } from '../stores/dialogStore.js';
+import { tauriBridge } from '../services/tauriBridge.js';
 import { safeSetItem } from '../utils/safeStorage';
 
 const vaultStore = useVaultStore();
@@ -104,14 +105,14 @@ function onWindowFocus() {
 function handleGlobalKeyDown(e: KeyboardEvent) {
   if (vaultStore.isUnlocked) return;
   if (document.activeElement !== passwordInputRef.value) {
-    if ((e.target as HTMLElement)?.closest('button, a')) return;
+    if ((e.target as HTMLElement)?.closest('button, a, [role="dialog"]')) return;
     passwordInputRef.value?.focus();
   }
 }
 
 function handleBackdropClick(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
-  if (target && !target.closest('button, a, input')) {
+  if (target && !target.closest('button, a, input, [role="dialog"]')) {
     focusPasswordInput();
   }
 }
@@ -127,12 +128,16 @@ watch(
   }
 );
 
-onMounted(() => {
+onMounted(async () => {
   const localBlob = localStorage.getItem('boba_local_vault_blob');
-  hasExistingVault.value = !!localBlob;
-  const cachedSalt = localStorage.getItem('boba_user_salt') || 'boba_default_offline_salt_123';
-  if (!cachedSalt) {
-    safeSetItem('boba_user_salt', cachedSalt);
+  if (localBlob) {
+    hasExistingVault.value = true;
+  } else {
+    const diskBlob = await tauriBridge.loadLocalVault().catch(() => null);
+    hasExistingVault.value = !!diskBlob;
+  }
+  if (!localStorage.getItem('boba_user_salt')) {
+    safeSetItem('boba_user_salt', 'boba_default_offline_salt_123');
   }
 
   focusPasswordInput();
@@ -178,8 +183,8 @@ async function handleResetVault() {
     isDestructive: true,
   });
   if (!confirmed) return;
-  
-  localStorage.removeItem('boba_local_vault_blob');
+
+  await vaultStore.resetLocal();
   hasExistingVault.value = false;
   errorMessage.value = '';
   passwordInput.value = '';

@@ -3579,6 +3579,10 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('click', closeContextMenu);
+  for (const connId of backgroundConnectedSessions.value) {
+    tauriBridge.sshClose(connId).catch(() => {});
+  }
+  backgroundConnectedSessions.value.clear();
 });
 
 function setLocalDrive(path: string) {
@@ -3885,7 +3889,11 @@ async function fetchLeftRemoteFiles(recordHistory = true) {
     }
   } catch (err: any) {
     const errStr = String(err);
-    const isPermissionError = errStr.toLowerCase().includes('permission denied');
+    const lower = errStr.toLowerCase();
+    if (lower.includes('session not found') || lower.includes('disconnected') || lower.includes('channel closed')) {
+      backgroundConnectedSessions.value.delete(`sftp_conn_left_${leftPaneTarget.value}`);
+    }
+    const isPermissionError = lower.includes('permission denied');
     await dialogStore.alert({
       title: 'Left Remote SFTP Error',
       description: isPermissionError
@@ -3949,6 +3957,14 @@ function askAiAboutFile(side: 'left' | 'right', item: LocalFileItem | RemoteFile
 
 async function openInEditor(side: 'left' | 'right', item: LocalFileItem | RemoteFileItem) {
   if (item.is_dir) return;
+  if (item.size > 10 * 1024 * 1024) {
+    await dialogStore.alert({
+      title: 'File Terlalu Besar',
+      description: `File "${item.name}" berukuran ${(item.size / (1024 * 1024)).toFixed(1)} MB (maksimal 10 MB untuk editor teks). Gunakan Download untuk membuka secara lokal.`,
+      variant: 'warning',
+    });
+    return;
+  }
   const isLeft = side === 'left';
   const isLocal = isLeft ? leftPaneTarget.value === 'local' : rightPaneTarget.value === 'local';
 
@@ -4108,7 +4124,11 @@ async function fetchRemoteFiles(recordHistory = true) {
     }
   } catch (err: any) {
     const errStr = String(err);
-    const isPermissionError = errStr.toLowerCase().includes('permission denied');
+    const lower = errStr.toLowerCase();
+    if (lower.includes('session not found') || lower.includes('disconnected') || lower.includes('channel closed')) {
+      backgroundConnectedSessions.value.delete(`sftp_conn_${rightPaneTarget.value}`);
+    }
+    const isPermissionError = lower.includes('permission denied');
     await dialogStore.alert({
       title: 'Remote SFTP Error',
       description: isPermissionError
@@ -4493,9 +4513,7 @@ async function transferSelectedLeft() {
   selectedLeftPaths.value.clear();
   const executing = new Set<Promise<void>>();
   for (const it of items) {
-    while (executing.size >= queueStore.maxConcurrent) {
-      await Promise.race([...executing, queueStore.onConcurrencyChange()]);
-    }
+    await queueStore.waitForSlot(executing, 20);
     const p = transferItemLeftToRight(it).finally(() => { executing.delete(p); });
     executing.add(p);
   }
@@ -4509,9 +4527,7 @@ async function transferSelectedRight() {
   selectedRightPaths.value.clear();
   const executing = new Set<Promise<void>>();
   for (const it of items) {
-    while (executing.size >= queueStore.maxConcurrent) {
-      await Promise.race([...executing, queueStore.onConcurrencyChange()]);
-    }
+    await queueStore.waitForSlot(executing, 20);
     const p = transferItemRightToLeft(it).finally(() => { executing.delete(p); });
     executing.add(p);
   }

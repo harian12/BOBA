@@ -662,7 +662,19 @@ async function closeOtherContextTabs() {
   if (tabContextMenu.value.tab) {
     const targetTab = tabContextMenu.value.tab;
     closeTabContextMenu();
-    if (queueStore.hasActiveTransfers) {
+    const dirtyOthers = sessionStore.tabs.filter(
+      t => t.id !== targetTab.id && t.type === 'editor' && t.editorFile?.isDirty
+    );
+    if (dirtyOthers.length > 0) {
+      const confirmDirty = await dialogStore.confirm({
+        title: 'Buang Perubahan Belum Disimpan?',
+        description: `Ada ${dirtyOthers.length} tab editor dengan perubahan yang belum disimpan. Menutup tab lain akan membuang perubahan tersebut.`,
+        confirmText: 'Buang & Tutup',
+        isDestructive: true,
+      });
+      if (!confirmDirty) return;
+    }
+    if (queueStore.hasActiveTransfers && sessionStore.tabs.some(t => t.id !== targetTab.id && t.type === 'sftp')) {
       const confirm = await dialogStore.confirm({
         title: 'Tutup Tab Lainnya?',
         description: 'Ada transfer yang mungkin sedang berjalan di tab lain. Menutup tab lain akan membatalkan transfer tersebut. Lanjutkan?',
@@ -672,7 +684,7 @@ async function closeOtherContextTabs() {
       if (!confirm) return;
       queueStore.cancelAll();
     }
-    sessionStore.closeOtherTabs(targetTab.id);
+    await sessionStore.closeOtherTabs(targetTab.id);
   }
 }
 
@@ -856,17 +868,19 @@ async function checkUpdateSilently() {
   }
 }
 
+function handleGlobalContextMenu(e: MouseEvent) {
+  // Prevent browser default context menu unless target is an input or textarea
+  const target = e.target as HTMLElement | null;
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+    return;
+  }
+  e.preventDefault();
+}
+
 onMounted(() => {
   window.addEventListener('keydown', handleKeyDown, { capture: true });
   window.addEventListener('click', closeTabContextMenu);
-  window.addEventListener('contextmenu', (e: MouseEvent) => {
-    // Prevent browser default context menu unless target is an input or textarea
-    const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
-      return;
-    }
-    e.preventDefault();
-  });
+  window.addEventListener('contextmenu', handleGlobalContextMenu);
   queueStore.initListener();
   checkUpdateSilently();
 });
@@ -874,6 +888,7 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeyDown, { capture: true });
   window.removeEventListener('click', closeTabContextMenu);
+  window.removeEventListener('contextmenu', handleGlobalContextMenu);
 });
 
 function handleOpenNewSession(folderId?: string) {

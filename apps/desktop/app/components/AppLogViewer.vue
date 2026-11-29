@@ -1006,19 +1006,33 @@ watch(isPaused, (paused) => {
   if (!paused) scrollToBottom();
 });
 
-onMounted(() => {
-  loadApps();
-});
-
-// Critical: never leave a `tail -f` running on the user's server.
-onUnmounted(() => {
+function cleanupStreamAndListeners() {
   stopRequested = true;
   cancelReconnect();
   if (streamId) {
     tauriBridge.sshStopLogStream(streamId).catch(() => {});
     streamId = null;
   }
-  if (unlistenChunk) unlistenChunk();
-  if (unlistenEnded) unlistenEnded();
+  if (unlistenChunk) {
+    unlistenChunk();
+    unlistenChunk = null;
+  }
+  if (unlistenEnded) {
+    unlistenEnded();
+    unlistenEnded = null;
+  }
+}
+
+onMounted(() => {
+  loadApps();
+  window.addEventListener('beforeunload', cleanupStreamAndListeners);
+  window.addEventListener('pagehide', cleanupStreamAndListeners);
+});
+
+// Critical: never leave a `tail -f` running on the user's server.
+onUnmounted(() => {
+  window.removeEventListener('beforeunload', cleanupStreamAndListeners);
+  window.removeEventListener('pagehide', cleanupStreamAndListeners);
+  cleanupStreamAndListeners();
 });
 </script>

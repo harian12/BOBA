@@ -376,7 +376,7 @@ async function dumpSingleTableSql(
         const sqliteMaster = await tauriBridge.dbmsExecuteQuery(
           props.dbConfig!,
           props.activeDb,
-          `SELECT sql FROM sqlite_master WHERE type='table' AND name='${tableName}';`
+          `SELECT sql FROM sqlite_master WHERE type='table' AND name=${sqlLiteral(engine, tableName)};`
         );
         if (sqliteMaster?.[0]?.rows?.[0]?.[0]) {
           chunks.push(`${sqliteMaster[0].rows[0][0]};\n`);
@@ -399,34 +399,48 @@ async function dumpSingleTableSql(
     }
   }
 
-  // 2. Data
+  // 2. Data (paginated to prevent OOM on large tables)
   if (includeData) {
     try {
-      const dataRes = await tauriBridge.dbmsExecuteQuery(
-        props.dbConfig!,
-        props.activeDb,
-        `SELECT * FROM ${quoteIdent(engine, tableName)};`
-      );
-      const qRes = dataRes?.[0];
-      if (qRes && qRes.rows && qRes.rows.length > 0) {
-        rowCount = qRes.rows.length;
-        const cols = qRes.columns;
+      const PAGE_SIZE = 1000;
+      const BATCH_SIZE = 100;
+      let offset = 0;
+      let disabledKeys = false;
 
-        if (engine === 'mysql' || engine === 'mariadb') {
-          chunks.push(`/*!40000 ALTER TABLE ${quoteIdent(engine, tableName)} DISABLE KEYS */;`);
+      while (true) {
+        if (!props.isOpen) break;
+        const dataRes = await tauriBridge.dbmsExecuteQuery(
+          props.dbConfig!,
+          props.activeDb,
+          `SELECT * FROM ${quoteIdent(engine, tableName)} LIMIT ${PAGE_SIZE} OFFSET ${offset};`
+        );
+        const qRes = dataRes?.[0];
+        if (!qRes || !qRes.rows || qRes.rows.length === 0) {
+          break;
         }
 
-        const BATCH_SIZE = 100;
+        if (!disabledKeys && (engine === 'mysql' || engine === 'mariadb')) {
+          chunks.push(`/*!40000 ALTER TABLE ${quoteIdent(engine, tableName)} DISABLE KEYS */;`);
+          disabledKeys = true;
+        }
+
+        const cols = qRes.columns;
+        const colList = cols.map(c => quoteIdent(engine, c)).join(', ');
         for (let b = 0; b < qRes.rows.length; b += BATCH_SIZE) {
           const batch = qRes.rows.slice(b, b + BATCH_SIZE);
-          const colList = cols.map(c => quoteIdent(engine, c)).join(', ');
           const valList = batch.map(r => `  (${r.map(v => sqlLiteral(engine, v)).join(', ')})`).join(',\n');
           chunks.push(`INSERT INTO ${quoteIdent(engine, tableName)} (${colList}) VALUES\n${valList};\n`);
         }
 
-        if (engine === 'mysql' || engine === 'mariadb') {
-          chunks.push(`/*!40000 ALTER TABLE ${quoteIdent(engine, tableName)} ENABLE KEYS */;\n`);
+        rowCount += qRes.rows.length;
+        if (qRes.rows.length < PAGE_SIZE) {
+          break;
         }
+        offset += PAGE_SIZE;
+      }
+
+      if (disabledKeys) {
+        chunks.push(`/*!40000 ALTER TABLE ${quoteIdent(engine, tableName)} ENABLE KEYS */;\n`);
       }
     } catch (dataErr: any) {
       chunks.push(`-- [Peringatan] Gagal mengekspor data ${tableName}: ${dataErr?.message || dataErr}\n`);

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import crypto from 'crypto';
 import { db } from '../db/index.js';
 import { vaultBlobs } from '../db/schema.js';
-import { eq } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 import { authMiddleware } from '../middleware/auth.js';
 
 export const vaultRouter = new Hono();
@@ -72,22 +72,41 @@ vaultRouter.put('/', async (c) => {
   const now = new Date().toISOString();
 
   if (!currentVault) {
-    await db.insert(vaultBlobs).values({
-      userId: user.userId,
-      version: nextVersion,
-      encryptedData,
-      checksum,
-      updatedAt: now,
-    });
+    try {
+      await db.insert(vaultBlobs).values({
+        userId: user.userId,
+        version: nextVersion,
+        encryptedData,
+        checksum,
+        updatedAt: now,
+      });
+    } catch {
+      const latest = await db.select().from(vaultBlobs).where(eq(vaultBlobs.userId, user.userId)).limit(1);
+      return c.json({
+        error: 'VERSION_CONFLICT',
+        message: 'Server has a newer or different vault version',
+        currentVersion: latest[0]?.version ?? 1,
+      }, 409);
+    }
   } else {
-    await db.update(vaultBlobs)
+    const updated = await db.update(vaultBlobs)
       .set({
         version: nextVersion,
         encryptedData,
         checksum,
         updatedAt: now,
       })
-      .where(eq(vaultBlobs.userId, user.userId));
+      .where(and(eq(vaultBlobs.userId, user.userId), eq(vaultBlobs.version, expectedVersion)))
+      .returning({ version: vaultBlobs.version });
+
+    if (updated.length === 0) {
+      const latest = await db.select().from(vaultBlobs).where(eq(vaultBlobs.userId, user.userId)).limit(1);
+      return c.json({
+        error: 'VERSION_CONFLICT',
+        message: 'Server has a newer or different vault version',
+        currentVersion: latest[0]?.version ?? currentVersion,
+      }, 409);
+    }
   }
 
   return c.json({

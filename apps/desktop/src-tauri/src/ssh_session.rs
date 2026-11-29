@@ -56,14 +56,32 @@ pub fn duplicate_local_path(path: &str, new_path: &str, is_dir: bool) -> Result<
 }
 
 fn copy_dir_all(src: impl AsRef<std::path::Path>, dst: impl AsRef<std::path::Path>) -> Result<(), String> {
-    std::fs::create_dir_all(&dst).map_err(|e| format!("Failed to create directory: {}", e))?;
+    let src_ref = src.as_ref();
+    let dst_ref = dst.as_ref();
+    let src_canon = std::fs::canonicalize(src_ref).unwrap_or_else(|_| src_ref.to_path_buf());
+    std::fs::create_dir_all(dst_ref).map_err(|e| format!("Failed to create directory: {}", e))?;
+    let dst_canon = std::fs::canonicalize(dst_ref).unwrap_or_else(|_| dst_ref.to_path_buf());
+    if dst_canon == src_canon || dst_canon.starts_with(&src_canon) {
+        return Err("Cannot copy a directory into itself".to_string());
+    }
+    copy_dir_all_inner(src_ref, dst_ref, 0)
+}
+
+fn copy_dir_all_inner(src: &std::path::Path, dst: &std::path::Path, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Err("Maximum directory recursion depth exceeded".to_string());
+    }
+    std::fs::create_dir_all(dst).map_err(|e| format!("Failed to create directory: {}", e))?;
     for entry in std::fs::read_dir(src).map_err(|e| format!("Failed to read source dir: {}", e))? {
         let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
         let ty = entry.file_type().map_err(|e| format!("Failed to get file type: {}", e))?;
+        if ty.is_symlink() {
+            continue;
+        }
         let from = entry.path();
-        let to = dst.as_ref().join(entry.file_name());
+        let to = dst.join(entry.file_name());
         if ty.is_dir() {
-            copy_dir_all(&from, &to)?;
+            copy_dir_all_inner(&from, &to, depth + 1)?;
         } else {
             std::fs::copy(&from, &to).map_err(|e| format!("Failed to copy file: {}", e))?;
         }
@@ -270,6 +288,7 @@ impl Handler for ClientHandler {
 }
 
 pub struct ActiveSession {
+    pub conn_id: u64,
     pub session_id: String,
     pub input_tx: mpsc::UnboundedSender<Vec<u8>>,
     pub resize_tx: mpsc::UnboundedSender<(u32, u32)>,
@@ -299,6 +318,7 @@ pub struct SshManager {
     pub concurrency: Arc<AtomicUsize>,
     active_semaphores: Arc<Mutex<HashMap<u64, (usize, Arc<tokio::sync::Semaphore>)>>>,
     next_semaphore_id: Arc<AtomicU64>,
+    next_conn_id: Arc<AtomicU64>,
     pub cancel_epoch: Arc<AtomicU64>,
     pub cancel_notify: Arc<tokio::sync::Notify>,
     pub folder_notifiers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
@@ -318,6 +338,7 @@ impl SshManager {
             concurrency: Arc::new(AtomicUsize::new(10)),
             active_semaphores: Arc::new(Mutex::new(HashMap::new())),
             next_semaphore_id: Arc::new(AtomicU64::new(1)),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             folder_notifiers: Arc::new(Mutex::new(HashMap::new())),
@@ -413,7 +434,7 @@ impl SshManager {
             || clean_key.contains("Proc-Type: 4,ENCRYPTED")
             || clean_key.contains("bcrypt");
         if is_encrypted {
-            if passphrase.is_none() || passphrase.unwrap().trim().is_empty() {
+            if passphrase.as_deref().unwrap_or("").trim().is_empty() {
                 return Err("Private key ini terenkripsi dan memerlukan passphrase. Silakan masukkan passphrase pada konfigurasi SSH Key.".into());
             } else {
                 return Err("Gagal membuka private key. Pastikan passphrase yang dimasukkan benar.".into());
@@ -519,7 +540,9 @@ impl SshManager {
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<(u32, u32)>();
 
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::SeqCst);
         let active = ActiveSession {
+            conn_id,
             session_id: session_id.clone(),
             input_tx,
             resize_tx,
@@ -582,7 +605,19 @@ impl SshManager {
                 }
             }
 
-            sessions_map.lock().remove(&session_id_clone);
+            let removed_current = {
+                let mut sessions = sessions_map.lock();
+                if sessions.get(&session_id_clone).map(|s| s.conn_id) == Some(conn_id) {
+                    sessions.remove(&session_id_clone);
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if !removed_current {
+                return;
+            }
 
             // Clean up any remaining log streams for this disconnected session
             let mut streams = log_streams_map.lock();
@@ -1180,7 +1215,17 @@ echo "---END---"
     /// `tail` processes are reaped immediately instead of lingering).
     pub async fn cleanup_log_streams(&self, session_id: &str) {
         let mut streams = self.log_streams.lock();
-        streams.retain(|_, s| s.session_id != session_id);
+        let ids: Vec<String> = streams
+            .iter()
+            .filter(|(_, s)| s.session_id == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(s) = streams.remove(&id) {
+                s.cancel.store(true, Ordering::SeqCst);
+                s.cancel_notify.notify_waiters();
+            }
+        }
     }
 
     pub async fn start_tunnel(
@@ -1532,11 +1577,27 @@ echo "---END---"
     }
 
     pub async fn read_file(&self, session_id: &str, path: &str) -> Result<String, String> {
+        const MAX_EDITOR_BYTES: u64 = 10 * 1024 * 1024;
         let sftp = self.get_or_init_sftp(session_id).await?;
-        let mut file = sftp.open(path).await.map_err(|e| format!("Failed to open remote file: {}", e))?;
+        if let Ok(meta) = sftp.metadata(path).await {
+            if let Some(sz) = meta.size {
+                if sz > MAX_EDITOR_BYTES {
+                    return Err(format!(
+                        "File terlalu besar untuk editor teks ({:.1} MB, batas 10 MB). Gunakan Download.",
+                        sz as f64 / (1024.0 * 1024.0)
+                    ));
+                }
+            }
+        }
+        let file = sftp.open(path).await.map_err(|e| format!("Failed to open remote file: {}", e))?;
         let mut content = Vec::new();
-        file.read_to_end(&mut content).await.map_err(|e| format!("Failed to read file: {}", e))?;
+        let mut limited = file.take(MAX_EDITOR_BYTES + 1);
+        limited.read_to_end(&mut content).await.map_err(|e| format!("Failed to read file: {}", e))?;
+        let mut file = limited.into_inner();
         let _ = file.shutdown().await;
+        if content.len() as u64 > MAX_EDITOR_BYTES {
+            return Err("File terlalu besar untuk editor teks (melebihi 10 MB). Gunakan Download.".into());
+        }
         String::from_utf8(content).map_err(|e| format!("File is not valid UTF-8 text: {}", e))
     }
 
@@ -3371,7 +3432,8 @@ echo "---END---"
 
         // 5 Parallel directory scan workers to smoothly feed the queue
         let scan_semaphore = Arc::new(tokio::sync::Semaphore::new(5));
-        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::channel::<String>(10000);
+        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::unbounded_channel::<(String, usize)>();
+        let visited_src_dirs = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
         let active_dirs = Arc::new(AtomicUsize::new(1));
         let file_idx = Arc::new(AtomicUsize::new(0));
         let done_notify = Arc::new(tokio::sync::Notify::new());
@@ -3380,7 +3442,13 @@ echo "---END---"
         let global_notify_scan = self.cancel_notify.clone();
         let epoch_scan = self.cancel_epoch.clone();
 
-        let _ = dir_tx.send(scanner_src_folder.clone()).await;
+        if let Ok(Ok(canon)) = tokio::time::timeout(std::time::Duration::from_secs(5), scanner_src_sftp.canonicalize(&scanner_src_folder)).await {
+            visited_src_dirs.lock().unwrap().insert(canon);
+        } else {
+            visited_src_dirs.lock().unwrap().insert(scanner_src_folder.clone());
+        }
+
+        let _ = dir_tx.send((scanner_src_folder.clone(), 0));
 
         let scan_handle = tokio::spawn(async move {
             let mut scan_join_set = tokio::task::JoinSet::new();
@@ -3408,7 +3476,13 @@ echo "---END---"
                             break;
                         }
                         match dir_opt {
-                            Some(current_dir) => {
+                            Some((current_dir, depth)) => {
+                                if depth > 64 {
+                                    if active_dirs.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                        done_notify.notify_one();
+                                    }
+                                    continue;
+                                }
                                 let permit = match scan_semaphore.clone().acquire_owned().await {
                                     Ok(p) => p,
                                     Err(_) => break,
@@ -3421,6 +3495,7 @@ echo "---END---"
                                 let this_c = scanner_this.clone();
                                 let dst_id_c = scanner_dst_id.clone();
                                 let known_dirs_c = scanner_known_dirs.clone();
+                                let visited_src_c = visited_src_dirs.clone();
                                 let dir_tx_c = dir_tx.clone();
                                 let tx_c = tx.clone();
                                 let active_dirs_c = active_dirs.clone();
@@ -3465,7 +3540,8 @@ echo "---END---"
                                         let full_dst = format!("{}/{}", dst_root_c, rel);
 
                                         let mut is_dir = entry.file_type().is_dir();
-                                        if !is_dir && entry.file_type().is_symlink() {
+                                        let is_symlink = entry.file_type().is_symlink();
+                                        if !is_dir && is_symlink {
                                             if let Ok(meta) = sftp_c.metadata(&full_src).await {
                                                 if meta.is_dir() {
                                                     is_dir = true;
@@ -3474,6 +3550,15 @@ echo "---END---"
                                         }
 
                                         if is_dir {
+                                            if is_symlink {
+                                                let canon = match tokio::time::timeout(std::time::Duration::from_secs(5), sftp_c.canonicalize(&full_src)).await {
+                                                    Ok(Ok(c)) => c,
+                                                    _ => continue,
+                                                };
+                                                if !visited_src_c.lock().unwrap().insert(canon) {
+                                                    continue;
+                                                }
+                                            }
                                             let is_new = {
                                                 let mut kd = known_dirs_c.lock().unwrap();
                                                 kd.insert(full_dst.clone())
@@ -3483,7 +3568,7 @@ echo "---END---"
                                             }
                                             let _ = tokio::time::timeout(std::time::Duration::from_secs(15), this_c.ensure_dir_exists(&dst_id_c, &dst_sftp_c, &full_dst)).await;
                                             active_dirs_c.fetch_add(1, Ordering::SeqCst);
-                                            let _ = dir_tx_c.send(full_src).await;
+                                            let _ = dir_tx_c.send((full_src, depth + 1));
                                         } else {
                                             let size = entry.metadata().size.unwrap_or(0);
                                             total_files_task.fetch_add(1, Ordering::Relaxed);
@@ -3520,6 +3605,8 @@ echo "---END---"
 
         loop {
             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                ticker_stop.notify_one();
+                progress_ticker.abort();
                 scan_handle.abort();
                 join_set.abort_all();
                 self.unregister_semaphore(sem_id);
@@ -3530,6 +3617,8 @@ echo "---END---"
 
             tokio::select! {
                 _ = folder_notify.notified() => {
+                    ticker_stop.notify_one();
+                    progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
                     self.unregister_semaphore(sem_id);
@@ -3538,6 +3627,8 @@ echo "---END---"
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
+                    ticker_stop.notify_one();
+                    progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
                     self.unregister_semaphore(sem_id);
@@ -3549,6 +3640,8 @@ echo "---END---"
                     match recv_res {
                         Some((src_file_path, dst_file_path, file_transfer_id, size)) => {
                             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                                ticker_stop.notify_one();
+                                progress_ticker.abort();
                                 scan_handle.abort();
                                 join_set.abort_all();
                                 self.unregister_semaphore(sem_id);
@@ -3559,6 +3652,8 @@ echo "---END---"
 
                             let permit = tokio::select! {
                                 _ = folder_notify.notified() => {
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
                                     scan_handle.abort();
                                     join_set.abort_all();
                                     self.unregister_semaphore(sem_id);
@@ -3567,6 +3662,8 @@ echo "---END---"
                                     return Err("Transfer cancelled by user".into());
                                 }
                                 _ = global_notify.notified() => {
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
                                     scan_handle.abort();
                                     join_set.abort_all();
                                     self.unregister_semaphore(sem_id);
@@ -3842,12 +3939,12 @@ echo "---END---"
 
         // Parallel directory scanner (5 workers) to traverse folders concurrently
         let scan_semaphore = Arc::new(tokio::sync::Semaphore::new(5));
-        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::channel::<std::path::PathBuf>(10000);
+        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::unbounded_channel::<(std::path::PathBuf, usize)>();
         let active_dirs = Arc::new(AtomicUsize::new(1));
         let file_idx = Arc::new(AtomicUsize::new(0));
         let done_notify = Arc::new(tokio::sync::Notify::new());
 
-        let _ = dir_tx.send(scanner_base_local.clone()).await;
+        let _ = dir_tx.send((scanner_base_local.clone(), 0));
 
         let scan_handle = tokio::spawn(async move {
             let mut scan_join_set = tokio::task::JoinSet::new();
@@ -3872,7 +3969,13 @@ echo "---END---"
                     }
                     dir_opt = dir_rx.recv() => {
                         match dir_opt {
-                            Some(current_dir) => {
+                            Some((current_dir, depth)) => {
+                                if depth > 64 {
+                                    if active_dirs.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                        done_notify.notify_one();
+                                    }
+                                    continue;
+                                }
                                 if cancel_flag_scan.load(Ordering::SeqCst) || epoch_scan.load(Ordering::SeqCst) != start_epoch {
                                     scan_join_set.abort_all();
                                     break;
@@ -3922,8 +4025,15 @@ echo "---END---"
                                         if cancel_task.load(Ordering::SeqCst) || epoch_task.load(Ordering::SeqCst) != start_epoch {
                                             break;
                                         }
+                                        let ty = match entry.file_type() {
+                                            Ok(t) => t,
+                                            Err(_) => continue,
+                                        };
+                                        if ty.is_symlink() {
+                                            continue;
+                                        }
                                         let path = entry.path();
-                                        let is_dir = path.is_dir();
+                                        let is_dir = ty.is_dir();
                                         let rel = match path.strip_prefix(&base_local_c) {
                                             Ok(r) => r.to_string_lossy().replace('\\', "/"),
                                             Err(_) => continue,
@@ -3940,7 +4050,7 @@ echo "---END---"
                                             }
                                             let _ = this_c.ensure_dir_exists(&sess_c, &sftp_c, &remote_path).await;
                                             active_dirs_c.fetch_add(1, Ordering::SeqCst);
-                                            let _ = dir_tx_c.send(path).await;
+                                            let _ = dir_tx_c.send((path, depth + 1));
                                         } else {
                                             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                                             total_files_task.fetch_add(1, Ordering::Relaxed);
@@ -3949,6 +4059,9 @@ echo "---END---"
                                             let file_transfer_id = format!("tx_{}_{}_{}", chrono::Utc::now().timestamp_millis(), idx, rel.replace('/', "_"));
 
                                             if tx_c.send((path, remote_path, file_transfer_id)).await.is_err() {
+                                                if active_dirs_c.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                                    done_notify_c.notify_one();
+                                                }
                                                 return;
                                             }
                                         }
@@ -3974,6 +4087,8 @@ echo "---END---"
 
         loop {
             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                ticker_stop.notify_one();
+                progress_ticker.abort();
                 scan_handle.abort();
                 join_set.abort_all();
                 self.unregister_semaphore(sem_id);
@@ -3984,6 +4099,8 @@ echo "---END---"
 
             tokio::select! {
                 _ = folder_notify.notified() => {
+                    ticker_stop.notify_one();
+                    progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
                     self.unregister_semaphore(sem_id);
@@ -3992,6 +4109,8 @@ echo "---END---"
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
+                    ticker_stop.notify_one();
+                    progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
                     self.unregister_semaphore(sem_id);
@@ -4003,6 +4122,8 @@ echo "---END---"
                     match recv_res {
                         Some((local_file_path, remote_file_path, file_transfer_id)) => {
                             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                                ticker_stop.notify_one();
+                                progress_ticker.abort();
                                 scan_handle.abort();
                                 join_set.abort_all();
                                 self.unregister_semaphore(sem_id);
@@ -4013,6 +4134,8 @@ echo "---END---"
 
                             let permit = tokio::select! {
                                 _ = folder_notify.notified() => {
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
                                     scan_handle.abort();
                                     join_set.abort_all();
                                     self.unregister_semaphore(sem_id);
@@ -4021,6 +4144,8 @@ echo "---END---"
                                     return Err("Transfer cancelled by user".into());
                                 }
                                 _ = global_notify.notified() => {
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
                                     scan_handle.abort();
                                     join_set.abort_all();
                                     self.unregister_semaphore(sem_id);
@@ -4286,12 +4411,16 @@ echo "---END---"
 
         // Parallel remote directory scanner (5 workers)
         let scan_semaphore = Arc::new(tokio::sync::Semaphore::new(5));
-        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::channel::<String>(10000);
+        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::unbounded_channel::<(String, usize)>();
         let active_dirs = Arc::new(AtomicUsize::new(1));
         let file_idx = Arc::new(AtomicUsize::new(0));
         let done_notify = Arc::new(tokio::sync::Notify::new());
 
-        let _ = dir_tx.send(scanner_remote_folder.clone()).await;
+        if let Ok(Ok(canon)) = tokio::time::timeout(std::time::Duration::from_secs(5), scanner_sftp.canonicalize(&scanner_remote_folder)).await {
+            scanner_visited_remote_dirs.lock().unwrap().insert(canon);
+        }
+
+        let _ = dir_tx.send((scanner_remote_folder.clone(), 0));
 
         let scan_handle = tokio::spawn(async move {
             let mut scan_join_set = tokio::task::JoinSet::new();
@@ -4316,7 +4445,13 @@ echo "---END---"
                     }
                     dir_opt = dir_rx.recv() => {
                         match dir_opt {
-                            Some(current_remote_dir) => {
+                            Some((current_remote_dir, depth)) => {
+                                if depth > 64 {
+                                    if active_dirs.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                        done_notify.notify_one();
+                                    }
+                                    continue;
+                                }
                                 if cancel_flag_scan.load(Ordering::SeqCst) || epoch_scan.load(Ordering::SeqCst) != start_epoch {
                                     scan_join_set.abort_all();
                                     break;
@@ -4366,7 +4501,7 @@ echo "---END---"
                                             break;
                                         }
                                         let name = entry.file_name();
-                                        if name == "." || name == ".." {
+                                        if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
                                             continue;
                                         }
                                         let full_remote = format!("{}/{}", current_remote_dir.trim_end_matches('/'), name);
@@ -4374,9 +4509,29 @@ echo "---END---"
                                             .strip_prefix(&remote_folder_c)
                                             .unwrap_or(&full_remote)
                                             .trim_start_matches('/');
+                                        let mut safe_rel_parts = Vec::new();
+                                        let mut unsafe_path = false;
+                                        for seg in rel.split('/') {
+                                            if seg.is_empty() || seg == "." {
+                                                continue;
+                                            }
+                                            if seg == ".." || seg.contains('\\') || seg.contains(':') {
+                                                unsafe_path = true;
+                                                break;
+                                            }
+                                            safe_rel_parts.push(seg);
+                                        }
+                                        if unsafe_path || safe_rel_parts.is_empty() {
+                                            continue;
+                                        }
+                                        let mut joined_rel = local_root_c.clone();
+                                        for seg in safe_rel_parts {
+                                            joined_rel.push(seg);
+                                        }
 
                                         let mut is_dir = entry.file_type().is_dir();
-                                        if !is_dir && entry.file_type().is_symlink() {
+                                        let is_symlink = entry.file_type().is_symlink();
+                                        if !is_dir && is_symlink {
                                             if let Ok(meta) = sftp_c.metadata(&full_remote).await {
                                                 if meta.is_dir() {
                                                     is_dir = true;
@@ -4385,15 +4540,23 @@ echo "---END---"
                                         }
 
                                         if is_dir {
+                                            let visit_key = if is_symlink {
+                                                match tokio::time::timeout(std::time::Duration::from_secs(5), sftp_c.canonicalize(&full_remote)).await {
+                                                    Ok(Ok(c)) => c,
+                                                    _ => continue,
+                                                }
+                                            } else {
+                                                full_remote.clone()
+                                            };
                                             let is_new_remote = {
                                                 let mut vr = visited_remote_dirs_c.lock().unwrap();
-                                                vr.insert(full_remote.clone())
+                                                vr.insert(visit_key) && vr.insert(full_remote.clone())
                                             };
                                             if !is_new_remote {
                                                 continue;
                                             }
 
-                                            let local_sub = local_root_c.join(rel.replace('/', "\\"));
+                                            let local_sub = joined_rel;
                                             let is_new = {
                                                 let mut ld = local_dirs_c.lock().unwrap();
                                                 ld.insert(local_sub.clone())
@@ -4402,17 +4565,19 @@ echo "---END---"
                                                 let _ = tokio::fs::create_dir_all(&local_sub).await;
                                             }
                                             active_dirs_c.fetch_add(1, Ordering::SeqCst);
-                                            let _ = dir_tx_c.send(full_remote).await;
+                                            let _ = dir_tx_c.send((full_remote, depth + 1));
                                         } else {
                                             let size = entry.metadata().size.unwrap_or(0);
                                             total_files_task.fetch_add(1, Ordering::Relaxed);
                                             total_bytes_task.fetch_add(size, Ordering::Relaxed);
-                                            let local_dest = local_root_c.join(rel.replace('/', "\\"));
-                                            let local_dest_str = local_dest.to_string_lossy().to_string();
+                                            let local_dest_str = joined_rel.to_string_lossy().to_string();
                                             let idx = file_idx_c.fetch_add(1, Ordering::Relaxed);
                                             let file_transfer_id = format!("tx_{}_{}_{}", chrono::Utc::now().timestamp_millis(), idx, name.replace('/', "_"));
 
                                             if tx_c.send((full_remote, local_dest_str, file_transfer_id)).await.is_err() {
+                                                if active_dirs_c.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                                    done_notify_c.notify_one();
+                                                }
                                                 return;
                                             }
                                         }
@@ -4438,6 +4603,8 @@ echo "---END---"
 
         loop {
             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                ticker_stop.notify_one();
+                progress_ticker.abort();
                 scan_handle.abort();
                 join_set.abort_all();
                 self.unregister_semaphore(sem_id);
@@ -4448,6 +4615,8 @@ echo "---END---"
 
             tokio::select! {
                 _ = folder_notify.notified() => {
+                    ticker_stop.notify_one();
+                    progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
                     self.unregister_semaphore(sem_id);
@@ -4456,6 +4625,8 @@ echo "---END---"
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
+                    ticker_stop.notify_one();
+                    progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
                     self.unregister_semaphore(sem_id);
@@ -4467,6 +4638,8 @@ echo "---END---"
                     match recv_res {
                         Some((remote_path, local_dest, file_transfer_id)) => {
                             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                                ticker_stop.notify_one();
+                                progress_ticker.abort();
                                 scan_handle.abort();
                                 join_set.abort_all();
                                 self.unregister_semaphore(sem_id);
@@ -4477,6 +4650,8 @@ echo "---END---"
 
                             let permit = tokio::select! {
                                 _ = folder_notify.notified() => {
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
                                     scan_handle.abort();
                                     join_set.abort_all();
                                     self.unregister_semaphore(sem_id);
@@ -4485,6 +4660,8 @@ echo "---END---"
                                     return Err("Transfer cancelled by user".into());
                                 }
                                 _ = global_notify.notified() => {
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
                                     scan_handle.abort();
                                     join_set.abort_all();
                                     self.unregister_semaphore(sem_id);
@@ -4580,6 +4757,10 @@ echo "---END---"
         });
 
         Ok(())
+    }
+
+    pub fn has_active_session(&self, session_id: &str) -> bool {
+        self.sessions.lock().contains_key(session_id)
     }
 
     pub fn close(&self, session_id: &str) {

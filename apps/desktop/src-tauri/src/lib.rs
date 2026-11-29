@@ -47,6 +47,8 @@ pub fn run() {
             commands::ai_get_provider_secret,
             commands::ai_delete_provider_secret,
             commands::save_local_vault,
+            commands::load_local_vault,
+            commands::reset_local_vault,
             commands::decrypt_remote_vault_blob,
             commands::sync_register,
             commands::sync_login,
