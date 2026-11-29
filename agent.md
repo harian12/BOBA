@@ -159,6 +159,16 @@ Berlaku untuk:
 - `body` saat memperbaiki release yang sudah ada (`PATCH /releases/{id}`)
 - `latest.json`
 
+### WAJIB: `latest.json` Harus UTF-8 Tanpa BOM (`no BOM`)
+`tauri-plugin-updater` mem-parsing `latest.json` memakai `serde_json`, yang akan gagal (`expected value at line 1 column 1`) jika ada byte UTF-8 BOM (`EF BB BF`) di awal file. Akibatnya updater native gagal dan UI hanya menampilkan fallback *"Pembaruan otomatis tidak tersedia"*.
+
+Selalu tulis dan verifikasi `latest.json` tanpa BOM (misal di PowerShell pakai `New-Object System.Text.UTF8Encoding($false)`, dan pastikan byte pertama adalah `7B` / `{`):
+
+```powershell
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText("latest.json", $jsonText, $utf8NoBom)
+```
+
 ### Memo: Hindari Em-Dash pada File Commit
 
 Untuk-notes yang dibaca manusia, pakai `-` (hyphen) dan bukan em-dash. Em-dash (`—`) sering tersaji sebagai mojibake (`â€"`) ketika file commit ditulis lewat `Set-Content` atau `Add-Content` dari PowerShell, karena encoding file yang diasumsikan berbeda dengan encoding yang sebenarnya.
