@@ -1,15 +1,15 @@
 {
-  "platforms": {
-    "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTVlBTUZPTGsyYjVDTFNyaHBsSTZSckVDRmpaZ3pDQkpNRnNSUEYrcTEydkNTS0YzelJkMEZIajBMbDJSYjVtbSs2TjA2Zk5pQ3JxM3dIRURkMGl1S0k4S2w4ditCdXdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTE1NzU2CWZpbGU6Qk9CQV8wLjIuMzBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4zMAppalI4enIvc29rK2ZXWExZU2dLamd4ckdUVkw0WmVZYmdxYS9SYStEcjN3VERXcitHWVY1UmZRbk1uUlVsWlpzcHhZRVBKMHlhQ2RlV2ZDL3BSZkJDQT09Cg==",
-      "url": "https://github.com/harian12/BOBA/releases/download/v0.2.30/BOBA_0.2.30_x64-setup.exe"
-    },
-    "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTVlBTUZPTGsyYjVDTFNyaHBsSTZSckVDRmpaZ3pDQkpNRnNSUEYrcTEydkNTS0YzelJkMEZIajBMbDJSYjVtbSs2TjA2Zk5pQ3JxM3dIRURkMGl1S0k4S2w4ditCdXdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTE1NzU2CWZpbGU6Qk9CQV8wLjIuMzBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4zMAppalI4enIvc29rK2ZXWExZU2dLamd4ckdUVkw0WmVZYmdxYS9SYStEcjN3VERXcitHWVY1UmZRbk1uUlVsWlpzcHhZRVBKMHlhQ2RlV2ZDL3BSZkJDQT09Cg==",
-      "url": "https://github.com/harian12/BOBA/releases/download/v0.2.30/BOBA_0.2.30_x64-setup.exe"
-    }
-  },
-  "pub_date": "2026-11-29T01:29:36Z",
-  "version": "0.2.30",
-  "notes": "Release v0.2.30 - Perbaikan crash, freeze/hang, kebocoran resource, persistensi vault lokal, dukungan SSL/SSH tunnel DBMS, serta stabilitas SFTP dan AI Copilot."
+    "platforms":  {
+                      "windows-x86_64":  {
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTVlBTUZPTGsyYjdNM1daZnVPaVM5MVdLbEhNUWFTdUhRVkdmd0syVzFTV3lSMjdYMkpFQi9kckJITFlMblEyWEU3OFFzeGNNeXF4THdYaXg4TWorZ0JLMFYvbXgxUlFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTg1MzQxCWZpbGU6Qk9CQV8wLjIuMzFfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4zMQp4d2ZZM2ZFWjVLcXBRRVUzQWVWWEZ0Tk1YUEVpM3NTQjBNMyttSXFtYXk4TUh2M1BEdDdrYU4waENmbm5DLzJ4ZlNkdGVtVVlyUEw4YlZ4TUx4WGhDUT09Cg==",
+                                             "url":  "https://github.com/harian12/BOBA/releases/download/v0.2.31/BOBA_0.2.31_x64-setup.exe"
+                                         },
+                      "windows-x86_64-nsis":  {
+                                                  "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTVlBTUZPTGsyYjdNM1daZnVPaVM5MVdLbEhNUWFTdUhRVkdmd0syVzFTV3lSMjdYMkpFQi9kckJITFlMblEyWEU3OFFzeGNNeXF4THdYaXg4TWorZ0JLMFYvbXgxUlFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTg1MzQxCWZpbGU6Qk9CQV8wLjIuMzFfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4zMQp4d2ZZM2ZFWjVLcXBRRVUzQWVWWEZ0Tk1YUEVpM3NTQjBNMyttSXFtYXk4TUh2M1BEdDdrYU4waENmbm5DLzJ4ZlNkdGVtVVlyUEw4YlZ4TUx4WGhDUT09Cg==",
+                                                  "url":  "https://github.com/harian12/BOBA/releases/download/v0.2.31/BOBA_0.2.31_x64-setup.exe"
+                                              }
+                  },
+    "notes":  "Release v0.2.31 - Tambah mekanisme refresh token rotasi single-use untuk sesi Cloud Sync dan samakan fallback JWT_SECRET.",
+    "pub_date":  "2026-12-11T10:35:57Z",
+    "version":  "0.2.31"
 }
