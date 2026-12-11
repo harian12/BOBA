@@ -293,6 +293,30 @@ pub async fn sync_login(
 }
 
 #[tauri::command]
+pub async fn sync_refresh(
+    state: State<'_, AppState>,
+    server_url: String,
+    refresh_token: String,
+) -> Result<AuthResponse, String> {
+    state
+        .sync_service
+        .refresh(&server_url, &refresh_token)
+        .await
+}
+
+#[tauri::command]
+pub async fn sync_logout(
+    state: State<'_, AppState>,
+    server_url: String,
+    refresh_token: String,
+) -> Result<(), String> {
+    state
+        .sync_service
+        .logout(&server_url, &refresh_token)
+        .await
+}
+
+#[tauri::command]
 pub async fn sync_pull_vault(
     state: State<'_, AppState>,
     server_url: String,

@@ -52,6 +52,8 @@ pub fn run() {
             commands::decrypt_remote_vault_blob,
             commands::sync_register,
             commands::sync_login,
+            commands::sync_refresh,
+            commands::sync_logout,
             commands::sync_pull_vault,
             commands::sync_push_vault,
             commands::ssh_connect,

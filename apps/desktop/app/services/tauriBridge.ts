@@ -103,12 +103,20 @@ export const tauriBridge = {
   },
 
   // Sync commands
-  async syncRegister(serverUrl: string, username: string, passwordHash: string, salt: string): Promise<{ token: string; salt: string; email: string; userId: string }> {
+  async syncRegister(serverUrl: string, username: string, passwordHash: string, salt: string): Promise<{ token: string; refreshToken?: string | null; salt: string; email: string; userId: string }> {
     return await invoke('sync_register', { serverUrl, username, passwordHash, salt });
   },
 
-  async syncLogin(serverUrl: string, username: string, passwordHash: string): Promise<{ token: string; salt: string; vault_version: number; encrypted_blob: string | null }> {
+  async syncLogin(serverUrl: string, username: string, passwordHash: string): Promise<{ token: string; refreshToken?: string | null; salt: string; email: string; userId: string }> {
     return await invoke('sync_login', { serverUrl, username, passwordHash });
+  },
+
+  async syncRefresh(serverUrl: string, refreshToken: string): Promise<{ token: string; refreshToken?: string | null; salt: string; email: string; userId: string }> {
+    return await invoke('sync_refresh', { serverUrl, refreshToken });
+  },
+
+  async syncLogout(serverUrl: string, refreshToken: string): Promise<void> {
+    return await invoke('sync_logout', { serverUrl, refreshToken });
   },
 
   async syncPullVault(serverUrl: string, token: string): Promise<{ vault_version: number; encrypted_blob: string | null }> {

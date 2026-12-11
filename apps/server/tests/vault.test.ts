@@ -6,9 +6,10 @@ describe('BOBA Server Auth & Vault Sync Tests', () => {
   const testEmail = `user_${Date.now()}@test.com`;
   const testPassword = 'SecretMasterPassword123!';
   let authToken = '';
+  let refreshToken = '';
   let userSalt = '';
 
-  it('1. should register a new user and return JWT + Salt', async () => {
+  it('1. should register a new user and return JWT + refreshToken + Salt', async () => {
     const res = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -20,7 +21,9 @@ describe('BOBA Server Auth & Vault Sync Tests', () => {
     expect(data).toHaveProperty('userId');
     expect(data).toHaveProperty('salt');
     expect(data).toHaveProperty('token');
+    expect(data).toHaveProperty('refreshToken');
     authToken = data.token;
+    refreshToken = data.refreshToken;
     userSalt = data.salt;
   });
 
@@ -44,7 +47,10 @@ describe('BOBA Server Auth & Vault Sync Tests', () => {
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.token).toBeDefined();
+    expect(data.refreshToken).toBeDefined();
     expect(data.salt).toBe(userSalt);
+    authToken = data.token;
+    refreshToken = data.refreshToken;
   });
 
   it('4. should get empty vault on initial sync', async () => {
@@ -113,5 +119,51 @@ describe('BOBA Server Auth & Vault Sync Tests', () => {
     const data = await res.json();
     expect(data.version).toBe(1);
     expect(data.encryptedData).toBe(Buffer.from('AES256GCM_ENCRYPTED_PAYLOAD_TEST').toString('base64'));
+  });
+
+  it('8. should rotate refreshToken and issue a working new JWT', async () => {
+    const prevRefresh = refreshToken;
+    const res = await app.request('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: prevRefresh }),
+    });
+
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.token).toBeDefined();
+    expect(data.refreshToken).toBeDefined();
+    expect(data.refreshToken).not.toBe(prevRefresh);
+
+    authToken = data.token;
+    refreshToken = data.refreshToken;
+
+    const replayRes = await app.request('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: prevRefresh }),
+    });
+    expect(replayRes.status).toBe(401);
+
+    const vaultRes = await app.request('/api/vault', {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    expect(vaultRes.status).toBe(200);
+  });
+
+  it('9. should revoke refreshToken on logout', async () => {
+    const logoutRes = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+    });
+    expect(logoutRes.status).toBe(200);
+
+    const refreshAfterLogout = await app.request('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+    });
+    expect(refreshAfterLogout.status).toBe(401);
   });
 });

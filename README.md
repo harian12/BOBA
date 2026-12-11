@@ -99,6 +99,7 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
 - **Derivasi Kunci Argon2id**: Master Password di-hash secara lokal di perangkat menggunakan Argon2id dan salt unik per pengguna.
 - **Enkripsi AES-256-GCM / ChaCha20-Poly1305**: Seluruh data (sesi, host, username, kredensial, SSH keys, snippets) dienkripsi sebelum disimpan di disk lokal atau dikirim ke cloud.
 - **Sinkronisasi Cloud Zero-Knowledge**: Server sinkronisasi tidak memiliki akses ke master password maupun kunci enkripsi. Server hanya menyimpan ciphertext terenkripsi.
+- **Perpanjangan Sesi Otomatis (Refresh Token)**: Login Cloud Sync memakai JWT yang diperpanjang otomatis lewat refresh token rotasi single-use saat token akses kedaluwarsa, sehingga tidak perlu login ulang manual selama refresh token masih berlaku.
 - **Resolusi Konflik Multi-Perangkat**: Sinkronisasi otomatis berbasis timestamp versi data saat aplikasi dibuka atau tersambung ke jaringan.
 - **Kunci / Buka Proteksi Data**: Fitur kunci manual, tombol `Lock` di top bar, dan pintasan `Ctrl+Shift+L`.
 - **Ubah Master Password**: Ubah master password dengan re-enkripsi penuh seluruh payload data secara lokal.

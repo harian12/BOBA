@@ -8,6 +8,8 @@ pub struct AuthResponse {
     pub email: String,
     pub salt: String,
     pub token: String,
+    #[serde(default, rename = "refreshToken")]
+    pub refresh_token: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -108,6 +110,52 @@ impl SyncService {
         res.json::<AuthResponse>()
             .await
             .map_err(|e| format!("Invalid server response: {}", e))
+    }
+
+    pub async fn refresh(
+        &self,
+        server_url: &str,
+        refresh_token: &str,
+    ) -> Result<AuthResponse, String> {
+        let url = format!("{}/api/auth/refresh", server_url.trim_end_matches('/'));
+        let res = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({
+                "refreshToken": refresh_token
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Network request failed: {}", e))?;
+
+        if !res.status().is_success() {
+            let status = res.status();
+            let err_body: serde_json::Value = res.json().await.unwrap_or_default();
+            let msg = err_body["message"].as_str().unwrap_or("Refresh failed");
+            return Err(format!("HTTP {}: {}", status.as_u16(), msg));
+        }
+
+        res.json::<AuthResponse>()
+            .await
+            .map_err(|e| format!("Invalid server response: {}", e))
+    }
+
+    pub async fn logout(
+        &self,
+        server_url: &str,
+        refresh_token: &str,
+    ) -> Result<(), String> {
+        let url = format!("{}/api/auth/logout", server_url.trim_end_matches('/'));
+        let _ = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({
+                "refreshToken": refresh_token
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Network request failed: {}", e))?;
+        Ok(())
     }
 
     pub async fn get_vault(

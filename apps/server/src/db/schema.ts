@@ -15,3 +15,11 @@ export const vaultBlobs = sqliteTable('vault_blobs', {
   checksum: text('checksum').notNull(),
   updatedAt: text('updated_at').notNull(),
 });
+
+export const refreshTokens = sqliteTable('refresh_tokens', {
+  id: text('id').primaryKey(),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  tokenHash: text('token_hash').notNull().unique(),
+  expiresAt: text('expires_at').notNull(),
+  createdAt: text('created_at').notNull(),
+});

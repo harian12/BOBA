@@ -1,7 +1,7 @@
 import { createMiddleware } from 'hono/factory';
 import jwt from 'jsonwebtoken';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'boba-super-secret-sync-key-change-in-prod';
+const JWT_SECRET = process.env.JWT_SECRET || 'boba_default_secure_jwt_secret_change_me';
 
 export interface AuthContext {
   userId: string;
