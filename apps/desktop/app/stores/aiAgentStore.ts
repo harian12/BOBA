@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed, reactive } from 'vue';
-import type { AiProviderConfig, AiChatMessage, AiToolCall, AiChatThread, AiCopilotMode, AiThreadCompaction } from '../types/index.js';
+import type { AiProviderConfig, AiChatMessage, AiToolCall, AiChatThread, AiCopilotMode, AiThreadCompaction, HostCopilotMemory } from '../types/index.js';
 import { streamChat, maskSensitiveData, stripToolCallsFromText } from '../services/aiAdapters.js';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { inspectCommandRisk, isBlockedSshOrKeyCommand, isBlockedKeyPath, injectNodeModulesExclusion } from '../services/commandExplainer.js';
@@ -9,6 +9,25 @@ import { useVaultStore } from './vaultStore.js';
 import { useDialogStore } from './dialogStore.js';
 import { safeSetItem } from '../utils/safeStorage';
 import { loadChatArchive, scheduleChatArchiveSave, flushChatArchive } from '../utils/chatArchive';
+import {
+  type CopilotMemoryStoreData,
+  type MemoryPromptResult,
+  createEmptyHostMemory,
+  createEmptyMemoryStore,
+  deleteHostMemoryItem,
+  extractFactsFromToolOutputs,
+  extractSecurityIncidentFromTurn,
+  flushCopilotMemory,
+  formatMemoryForPrompt,
+  isSecurityQuery,
+  loadCopilotMemory,
+  markIncidentsChecked,
+  normalizeHostKey,
+  recordSecurityIncident,
+  recordSuccessfulPlaybook,
+  scheduleCopilotMemorySave,
+  upsertServerFact,
+} from '../utils/aiMemoryCache';
 import { DEFAULT_MAX_AUTO_STEPS, normalizeMaxAutoSteps, hasReachedAutoStepLimit } from '../utils/aiAutoSteps';
 import {
   DEFAULT_AUTO_COMPACT_TOKENS,
@@ -43,6 +62,14 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
   const pausedAtStepLimitThreadId = ref<string | null>(null);
   const autoCompactTokens = ref<number>(DEFAULT_AUTO_COMPACT_TOKENS);
   const isCompacting = ref<boolean>(false);
+  const copilotMemory = ref<CopilotMemoryStoreData>(createEmptyMemoryStore());
+  const lastMemoryPromptStats = ref<MemoryPromptResult & { hostKey: string | null }>({
+    text: '',
+    matchedPlaybooks: 0,
+    matchedIncidents: 0,
+    factCount: 0,
+    hostKey: null,
+  });
 
   function openProviderModal() {
     isProviderModalOpen.value = true;
@@ -211,6 +238,29 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
         messages.value = map;
       });
 
+      void loadCopilotMemory().then((loadedMem) => {
+        for (const [hostKey, incomingHost] of Object.entries(loadedMem.hosts)) {
+          const existing = copilotMemory.value.hosts[hostKey];
+          if (!existing) {
+            copilotMemory.value.hosts[hostKey] = incomingHost;
+          } else {
+            // Merge non-destructively if user already recorded something during startup
+            const knownFacts = new Set(existing.facts.map((f) => `${f.category}:${f.key.toLowerCase()}`));
+            for (const f of incomingHost.facts) {
+              if (!knownFacts.has(`${f.category}:${f.key.toLowerCase()}`)) existing.facts.push(f);
+            }
+            const knownPb = new Set(existing.playbooks.map((p) => p.id));
+            for (const p of incomingHost.playbooks) {
+              if (!knownPb.has(p.id)) existing.playbooks.push(p);
+            }
+            const knownInc = new Set(existing.incidents.map((i) => i.id));
+            for (const i of incomingHost.incidents) {
+              if (!knownInc.has(i.id)) existing.incidents.push(i);
+            }
+          }
+        }
+      });
+
       // Sync legacy messages map for backwards compatibility
       const legacyMap: Record<string, AiChatMessage[]> = {};
       for (const t of threads.value) {
@@ -234,12 +284,13 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
    * window goes away.
    */
   function flushState(): Promise<void> {
-    return flushChatArchive();
+    return Promise.all([flushChatArchive(), flushCopilotMemory()]).then(() => undefined);
   }
 
   if (typeof window !== 'undefined') {
     window.addEventListener('beforeunload', () => {
       void flushChatArchive();
+      void flushCopilotMemory();
     });
   }
 
@@ -1715,6 +1766,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
       const sidForLimit = sessionId || selectedSessionId.value || 'default';
       const pausedThread = getOrCreateActiveThread(sidForLimit);
       pausedAtStepLimitThreadId.value = pausedThread.id;
+      captureTurnMemory(sidForLimit, pausedThread);
       dialogStore.showToast(
         aiLanguage.value === 'id'
           ? `Batas ${limit} langkah otomatis tercapai. Klik Lanjutkan di panel chat untuk meneruskan.`
@@ -1766,7 +1818,16 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     thread.updatedAt = Date.now();
     saveState();
 
-    const systemPrompt = buildSystemPrompt(sid);
+    const lastUserMessage = [...chatList].reverse().find((m) => m.role === 'user');
+    const hostKey = getHostKeyForSession(sid);
+    const hostMem = hostKey ? copilotMemory.value.hosts[hostKey] : undefined;
+    const memPrompt = formatMemoryForPrompt(hostMem, lastUserMessage?.content || '', aiLanguage.value);
+    lastMemoryPromptStats.value = { ...memPrompt, hostKey };
+
+    const baseSystemPrompt = buildSystemPrompt(sid);
+    const systemPrompt = memPrompt.text
+      ? `${baseSystemPrompt}\n\n${memPrompt.text}`
+      : baseSystemPrompt;
 
     const contextMessages = buildContextMessagesForLlm(
       chatList.slice(0, -1),
@@ -1830,8 +1891,10 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
                 if (pendingCall) {
                   const cmd = (pendingCall.args?.command || pendingCall.args?.cmd || pendingCall.args?.bash || '').trim();
                   if (pendingCall.name === 'exec_command' && isDangerousCommand(cmd)) {
+                    captureTurnMemory(sid, thread);
                     dialogStore.showToast('Perintah berisiko tinggi memerlukan persetujuan manual', 'warning', 3000);
                   } else if (pendingCall.name === 'db_execute_query' && (isDbMutation(pendingCall.args?.query || '') || pendingCall.args?.include_data_for_ai)) {
+                    captureTurnMemory(sid, thread);
                     dialogStore.showToast(
                       isDbMutation(pendingCall.args?.query || '')
                         ? 'Query modifikasi/penghapusan database memerlukan persetujuan manual'
@@ -1840,6 +1903,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
                       3500
                     );
                   } else if (copilotMode.value === 'plan' && (pendingCall.name === 'write_file' || (pendingCall.name === 'db_execute_query' && isDbMutation(pendingCall.args?.query || '')))) {
+                    captureTurnMemory(sid, thread);
                     dialogStore.showToast('Modifikasi dicegah dalam Mode Plan (Read-Only)', 'warning', 3000);
                   } else {
                     let executed = false;
@@ -1905,6 +1969,8 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
                 }
                 dialogStore.showToast(aiLanguage.value === 'id' ? 'Respon AI Copilot selesai' : 'AI Copilot response completed', 'info', 2000);
               }
+              // Commit memory once when the full multi-step turn completes
+              captureTurnMemory(sid, thread);
             }
 
             thread.updatedAt = Date.now();
@@ -1928,6 +1994,148 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     }
   }
 
+  function getHostKeyForSession(sessionId?: string): string | null {
+    const targetSid = sessionId || selectedSessionId.value || 'default';
+    // 1. Database targets (`db_<id>` or raw database connection ID)
+    const dbRawId = targetSid.startsWith('db_') ? targetSid.slice(3) : targetSid;
+    const dbConn = (vaultStore.vault.databases || []).find((d) => d.id === dbRawId || d.id === targetSid);
+    if (dbConn?.host) return normalizeHostKey(dbConn.host);
+
+    // 2. SSH session configs from vault
+    const sshSession = vaultStore.vault.sessions.find((s) => s.id === targetSid);
+    if (sshSession?.host) return normalizeHostKey(sshSession.host);
+
+    // 3. Matching open tab (never fall back to an unrelated active tab when targetSid is explicit)
+    const matchedTab = sessionStore.tabs.find(
+      (t) =>
+        t.id === targetSid ||
+        t.sessionConfig?.id === targetSid ||
+        (t.dbConnection && (t.dbConnection.id === dbRawId || t.dbConnection.id === targetSid)),
+    );
+    if (matchedTab?.sessionConfig?.host) return normalizeHostKey(matchedTab.sessionConfig.host);
+    if (matchedTab?.dbConnection?.host) return normalizeHostKey(matchedTab.dbConnection.host);
+
+    if (targetSid === 'default' && activeTab.value) {
+      if (activeTab.value.sessionConfig?.host) return normalizeHostKey(activeTab.value.sessionConfig.host);
+      if (activeTab.value.dbConnection?.host) return normalizeHostKey(activeTab.value.dbConnection.host);
+    }
+    return null;
+  }
+
+  function getOrCreateHostMemory(hostKey: string): HostCopilotMemory {
+    let entry = copilotMemory.value.hosts[hostKey];
+    if (!entry) {
+      entry = createEmptyHostMemory(hostKey);
+      copilotMemory.value.hosts[hostKey] = entry;
+    }
+    return entry;
+  }
+
+  function captureTurnMemory(targetSid: string, targetThread: AiChatThread) {
+    const hostKey = getHostKeyForSession(targetSid);
+    if (!hostKey) return;
+    const msgs = targetThread.messages;
+    let lastUserIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx === -1) return;
+    const userMsg = msgs[lastUserIdx];
+    if (!userMsg?.content) return;
+
+    const turnAssistantMsgs = msgs.slice(lastUserIdx + 1).filter((m) => m.role === 'assistant');
+    const turnToolCalls: AiToolCall[] = [];
+    const assistantTexts: string[] = [];
+    for (const m of turnAssistantMsgs) {
+      if (m.content) assistantTexts.push(m.content);
+      if (m.toolCalls?.length) {
+        turnToolCalls.push(...m.toolCalls);
+      }
+    }
+
+    const existingMem = copilotMemory.value.hosts[hostKey];
+    const hostMem = existingMem || createEmptyHostMemory(hostKey);
+    const beforeUpdatedAt = hostMem.updatedAt;
+
+    if (turnToolCalls.length > 0) {
+      extractFactsFromToolOutputs(hostMem, turnToolCalls);
+      recordSuccessfulPlaybook(hostMem, userMsg.content, turnToolCalls, Date.now(), userMsg.id);
+    }
+    if (isSecurityQuery(userMsg.content) && hostMem.incidents.length > 0) {
+      markIncidentsChecked(hostMem);
+    }
+    extractSecurityIncidentFromTurn(hostMem, userMsg.content, assistantTexts.join('\n'), turnToolCalls);
+
+    const hasData = hostMem.facts.length > 0 || hostMem.playbooks.length > 0 || hostMem.incidents.length > 0;
+    if (hasData && (!existingMem || hostMem.updatedAt !== beforeUpdatedAt)) {
+      copilotMemory.value.hosts[hostKey] = hostMem;
+      scheduleCopilotMemorySave(copilotMemory.value);
+    }
+  }
+
+  function deleteHostMemoryEntry(kind: 'fact' | 'playbook' | 'incident', itemId: string, sessionId?: string): boolean {
+    const hostKey = getHostKeyForSession(sessionId);
+    if (!hostKey) return false;
+    const hostMem = copilotMemory.value.hosts[hostKey];
+    if (!hostMem) return false;
+    const deleted = deleteHostMemoryItem(hostMem, kind, itemId);
+    if (deleted) {
+      scheduleCopilotMemorySave(copilotMemory.value);
+      void flushCopilotMemory();
+    }
+    return deleted;
+  }
+
+  function getHostMemorySummary(sessionId?: string) {
+    const hostKey = getHostKeyForSession(sessionId);
+    const mem = hostKey ? copilotMemory.value.hosts[hostKey] : undefined;
+    return {
+      hostKey,
+      factsCount: mem?.facts.length || 0,
+      playbooksCount: mem?.playbooks.length || 0,
+      incidentsCount: mem?.incidents.length || 0,
+      facts: mem?.facts || [],
+      playbooks: mem?.playbooks || [],
+      incidents: mem?.incidents || [],
+    };
+  }
+
+  function clearHostMemory(sessionId?: string): boolean {
+    const hostKey = getHostKeyForSession(sessionId);
+    if (!hostKey || !copilotMemory.value.hosts[hostKey]) return false;
+    delete copilotMemory.value.hosts[hostKey];
+    scheduleCopilotMemorySave(copilotMemory.value);
+    void flushCopilotMemory();
+    return true;
+  }
+
+  function rememberHostNote(noteText: string, sessionId?: string): { ok: boolean; kind: 'incident' | 'fact' | null; hostKey: string | null } {
+    const hostKey = getHostKeyForSession(sessionId);
+    const trimmed = noteText.trim();
+    if (!hostKey || !trimmed) return { ok: false, kind: null, hostKey };
+    const entry = getOrCreateHostMemory(hostKey);
+    if (isSecurityQuery(trimmed)) {
+      recordSecurityIncident(entry, {
+        title: trimmed.slice(0, 120),
+        vector: 'User Reported Security History',
+        indicators: trimmed.match(/(?:\/[A-Za-z0-9._-]+)+/g) || [],
+        status: 'monitoring',
+      });
+      scheduleCopilotMemorySave(copilotMemory.value);
+      return { ok: true, kind: 'incident', hostKey };
+    }
+    upsertServerFact(entry, {
+      category: 'habit',
+      key: `Catatan ${entry.facts.length + 1}`,
+      value: trimmed,
+    });
+    scheduleCopilotMemorySave(copilotMemory.value);
+    return { ok: true, kind: 'fact', hostKey };
+  }
+
   return {
     providers,
     activeProviderId,
@@ -1943,6 +2151,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     pausedAtStepLimitThreadId,
     autoCompactTokens,
     isCompacting,
+    lastMemoryPromptStats,
     selectedSessionId,
     threads,
     activeThreadId,
@@ -1985,5 +2194,10 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     retryToolCall,
     stopThinking,
     flushState,
+    getHostKeyForSession,
+    getHostMemorySummary,
+    clearHostMemory,
+    deleteHostMemoryEntry,
+    rememberHostNote,
   };
 });

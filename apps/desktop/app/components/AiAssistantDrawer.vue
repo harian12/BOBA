@@ -146,12 +146,35 @@
         >
           ~{{ formattedActiveTokens }} tok
         </button>
+        <button
+          v-if="hostMemorySummary.hostKey"
+          @click="toggleMemoryPanel"
+          type="button"
+          :class="[
+            'px-1.5 py-0.5 rounded border text-[9.5px] font-mono transition shrink-0 cursor-pointer',
+            isMemoryOpen
+              ? 'bg-emerald-600/30 border-emerald-400 text-emerald-100'
+              : hostMemoryTotal > 0
+                ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/50'
+                : 'bg-boba-900/80 border-boba-800 text-slate-500 hover:text-slate-300 hover:border-boba-700'
+          ]"
+          :title="`Memori Host (${hostMemorySummary.hostKey}): ${hostMemorySummary.factsCount} fakta, ${hostMemorySummary.playbooksCount} cache step, ${hostMemorySummary.incidentsCount} riwayat insiden. Klik untuk kelola (/memory).`"
+        >
+          🧠 {{ hostMemoryTotal }}
+        </button>
+        <span
+          v-if="activeMemoryHitLabel"
+          class="px-1.5 py-0.5 rounded border text-[9.5px] font-mono shrink-0 bg-amber-950/40 border-amber-500/40 text-amber-300"
+          :title="`Smart Prompt aktif untuk ${hostMemorySummary.hostKey}: ${activeMemoryHitLabel}`"
+        >
+          {{ activeMemoryHitLabel }}
+        </span>
       </div>
 
       <div class="flex items-center space-x-1.5 shrink-0">
         <!-- Tombol Riwayat Chat -->
         <button
-          @click="isHistoryOpen = !isHistoryOpen"
+          @click="isHistoryOpen = !isHistoryOpen; if (isHistoryOpen) isMemoryOpen = false;"
           type="button"
           :class="[
             'px-2 py-0.8 rounded text-[10.5px] border transition flex items-center space-x-1 font-medium',
@@ -264,6 +287,158 @@
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Panel Memori & Step Cache Host -->
+    <div
+      v-else-if="isMemoryOpen"
+      class="flex-1 overflow-y-auto p-3 space-y-3 no-scrollbar bg-boba-950/70 text-xs text-slate-200"
+    >
+      <div class="flex items-center justify-between pb-2 border-b border-boba-800/80">
+        <div class="flex items-center space-x-1.5 truncate mr-2">
+          <span class="text-sm">🧠</span>
+          <span class="font-bold text-xs text-slate-200">Memori &amp; Cache Host</span>
+          <span v-if="hostMemorySummary.hostKey" class="text-[10px] text-emerald-300/90 font-mono truncate max-w-[130px]">
+            ({{ hostMemorySummary.hostKey }})
+          </span>
+        </div>
+        <div class="flex items-center space-x-1.5 shrink-0">
+          <button
+            v-if="hostMemoryTotal > 0"
+            @click="handleClearHostMemory"
+            type="button"
+            class="px-2 py-1 bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/40 text-rose-300 rounded text-[10px] transition"
+            title="Hapus semua memori untuk host ini"
+          >
+            Hapus Semua
+          </button>
+          <button
+            @click="isMemoryOpen = false"
+            type="button"
+            class="px-2 py-1 bg-boba-900 hover:bg-boba-800 border border-boba-750 text-slate-300 rounded text-[10px] transition"
+          >
+            Tutup
+          </button>
+        </div>
+      </div>
+
+      <!-- Quick Add Note / Security History -->
+      <div class="flex items-center space-x-1.5">
+        <input
+          v-model="memoryQuickInput"
+          @keydown.enter.prevent="handleQuickRemember"
+          type="text"
+          placeholder="Tambah catatan / riwayat hack (mis. pernah kena xmrig di /tmp/.x)"
+          class="flex-1 px-2.5 py-1.5 rounded-lg bg-boba-900 border border-boba-800 focus:border-emerald-500/60 focus:outline-none text-[11px] text-slate-200 placeholder-slate-500"
+        />
+        <button
+          @click="handleQuickRemember"
+          :disabled="!memoryQuickInput.trim()"
+          type="button"
+          class="px-2.5 py-1.5 rounded-lg bg-emerald-600/80 hover:bg-emerald-500 disabled:opacity-40 text-white text-[10.5px] font-semibold transition shrink-0"
+        >
+          Simpan
+        </button>
+      </div>
+
+      <div v-if="hostMemoryTotal === 0" class="py-10 text-center text-slate-500 text-xs space-y-1.5">
+        <div class="text-2xl">🧠</div>
+        <p>Belum ada memori, cache langkah, atau riwayat keamanan untuk host ini.</p>
+        <p class="text-[10.5px] text-slate-500">AI akan mencatat otomatis dari eksekusi yang berhasil, atau Anda bisa menambahkannya di atas / lewat <code class="text-emerald-300">/remember</code>.</p>
+      </div>
+
+      <template v-else>
+        <!-- Security Incident History -->
+        <div v-if="hostMemorySummary.incidents.length > 0" class="space-y-1.5">
+          <div class="text-[10.5px] font-semibold uppercase tracking-wider text-rose-300 flex items-center space-x-1">
+            <span>🛡️</span>
+            <span>Riwayat Insiden Keamanan ({{ hostMemorySummary.incidents.length }})</span>
+          </div>
+          <div
+            v-for="inc in hostMemorySummary.incidents"
+            :key="inc.id"
+            class="p-2.5 rounded-lg bg-rose-950/25 border border-rose-500/30 space-y-1 relative group"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="font-semibold text-[11px] text-rose-200 leading-snug">{{ inc.title }}</div>
+              <button
+                @click="handleDeleteMemoryItem('incident', inc.id)"
+                type="button"
+                class="text-slate-500 hover:text-rose-400 text-[11px] shrink-0"
+                title="Hapus riwayat insiden ini"
+              >
+                🗑️
+              </button>
+            </div>
+            <div class="text-[10px] text-slate-300 font-mono">Vektor: {{ inc.vector }}</div>
+            <div v-if="inc.indicators.length > 0" class="text-[10px] text-amber-300/90 font-mono break-all">
+              IOC: {{ inc.indicators.join(', ') }}
+            </div>
+            <div class="text-[9.5px] text-slate-500 font-mono">
+              Dicatat: {{ formatDateTime(inc.recordedAt) }}
+              <span v-if="inc.lastCheckedAt"> • Dicek ulang: {{ formatDateTime(inc.lastCheckedAt) }}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step Playbook Cache -->
+        <div v-if="hostMemorySummary.playbooks.length > 0" class="space-y-1.5">
+          <div class="text-[10.5px] font-semibold uppercase tracking-wider text-amber-300 flex items-center space-x-1">
+            <span>⚡</span>
+            <span>Cache Langkah Berhasil ({{ hostMemorySummary.playbooks.length }})</span>
+          </div>
+          <div
+            v-for="pb in hostMemorySummary.playbooks"
+            :key="pb.id"
+            class="p-2.5 rounded-lg bg-boba-900/80 border border-boba-800 space-y-1"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="font-semibold text-[11px] text-slate-200 leading-snug">
+                {{ pb.intent }}
+                <span class="ml-1 text-[9.5px] font-mono text-amber-300/90">({{ pb.successCount }}x)</span>
+              </div>
+              <button
+                @click="handleDeleteMemoryItem('playbook', pb.id)"
+                type="button"
+                class="text-slate-500 hover:text-rose-400 text-[11px] shrink-0"
+                title="Hapus cache langkah ini"
+              >
+                🗑️
+              </button>
+            </div>
+            <div class="text-[10px] text-slate-400 font-mono break-all">
+              {{ pb.steps.map(s => s.commandOrQuery).join(' → ') }}
+            </div>
+          </div>
+        </div>
+
+        <!-- Server Facts -->
+        <div v-if="hostMemorySummary.facts.length > 0" class="space-y-1.5">
+          <div class="text-[10.5px] font-semibold uppercase tracking-wider text-emerald-300 flex items-center space-x-1">
+            <span>📌</span>
+            <span>Fakta Environment &amp; Kebiasaan ({{ hostMemorySummary.facts.length }})</span>
+          </div>
+          <div
+            v-for="fact in hostMemorySummary.facts"
+            :key="fact.id"
+            class="px-2.5 py-2 rounded-lg bg-boba-900/70 border border-boba-800 flex items-start justify-between gap-2"
+          >
+            <div class="text-[10.5px] leading-snug">
+              <span class="px-1 py-0.2 rounded bg-boba-800 text-emerald-300 font-mono text-[9.5px] mr-1">{{ fact.category }}</span>
+              <span class="font-semibold text-slate-200">{{ fact.key }}:</span>
+              <span class="text-slate-300 ml-1">{{ fact.value }}</span>
+            </div>
+            <button
+              @click="handleDeleteMemoryItem('fact', fact.id)"
+              type="button"
+              class="text-slate-500 hover:text-rose-400 text-[11px] shrink-0"
+              title="Hapus fakta ini"
+            >
+              🗑️
+            </button>
+          </div>
+        </div>
+      </template>
     </div>
 
     <!-- Chat Messages Feed -->
@@ -1003,6 +1178,8 @@ function formatToolStatus(status: string): string {
 const promptInput = ref('');
 const chatFeedRef = ref<HTMLElement | null>(null);
 const isHistoryOpen = ref(false);
+const isMemoryOpen = ref(false);
+const memoryQuickInput = ref('');
 
 const DEFAULT_WIDTH = 430;
 const MIN_WIDTH = 340;
@@ -1252,6 +1429,72 @@ const activeContextTokens = computed(() => {
 
 const formattedActiveTokens = computed(() => formatTokenCount(activeContextTokens.value));
 
+const hostMemorySummary = computed(() => {
+  const sid = aiStore.selectedSessionId || 'default';
+  void aiStore.lastMemoryPromptStats.hostKey;
+  return aiStore.getHostMemorySummary(sid);
+});
+
+const hostMemoryTotal = computed(() => {
+  const s = hostMemorySummary.value;
+  return s.factsCount + s.playbooksCount + s.incidentsCount;
+});
+
+const activeMemoryHitLabel = computed(() => {
+  const stats = aiStore.lastMemoryPromptStats;
+  const currentHost = hostMemorySummary.value.hostKey;
+  if (!currentHost || stats.hostKey !== currentHost) return '';
+  const parts: string[] = [];
+  if (stats.matchedIncidents > 0) parts.push(`🛡️ ${stats.matchedIncidents} insiden`);
+  if (stats.matchedPlaybooks > 0) parts.push(`⚡ ${stats.matchedPlaybooks} step`);
+  return parts.join(' • ');
+});
+
+function toggleMemoryPanel() {
+  if (!hostMemorySummary.value.hostKey) {
+    dialogStore.showToast('Pilih sesi/host terlebih dahulu untuk melihat memori.', 'info', 2500);
+    return;
+  }
+  isMemoryOpen.value = !isMemoryOpen.value;
+  if (isMemoryOpen.value) {
+    isHistoryOpen.value = false;
+  }
+}
+
+function handleQuickRemember() {
+  const note = memoryQuickInput.value.trim();
+  if (!note) return;
+  const res = aiStore.rememberHostNote(note, aiStore.selectedSessionId || undefined);
+  if (!res.ok) {
+    dialogStore.showToast('Pilih target host terlebih dahulu sebelum menyimpan memori.', 'warning', 2500);
+    return;
+  }
+  memoryQuickInput.value = '';
+  dialogStore.showToast(
+    res.kind === 'incident'
+      ? `Riwayat insiden keamanan disimpan untuk host ${res.hostKey}.`
+      : `Catatan memori disimpan untuk host ${res.hostKey}.`,
+    'success',
+    2500
+  );
+}
+
+function handleDeleteMemoryItem(kind: 'fact' | 'playbook' | 'incident', itemId: string) {
+  const ok = aiStore.deleteHostMemoryEntry(kind, itemId, aiStore.selectedSessionId || undefined);
+  if (ok) {
+    dialogStore.showToast('Item memori berhasil dihapus.', 'info', 1800);
+  }
+}
+
+function handleClearHostMemory() {
+  const cleared = aiStore.clearHostMemory(aiStore.selectedSessionId || undefined);
+  dialogStore.showToast(
+    cleared ? 'Seluruh memori & step cache host ini berhasil dihapus.' : 'Belum ada memori tersimpan untuk host ini.',
+    'info',
+    2500
+  );
+}
+
 const compactDividerAfterMessageId = computed(() => {
   const sid = aiStore.selectedSessionId || 'default';
   const thread = aiStore.activeThread;
@@ -1337,6 +1580,7 @@ function handleNewChat() {
   }
   aiStore.createNewThread(aiStore.selectedSessionId);
   isHistoryOpen.value = false;
+  isMemoryOpen.value = false;
   dialogStore.showToast('Percakapan baru dibuat', 'info', 1500);
   scrollToBottom();
 }
@@ -1345,6 +1589,7 @@ function handleSelectThread(threadId: string) {
   isCompactionSummaryExpanded.value = false;
   aiStore.switchThread(threadId);
   isHistoryOpen.value = false;
+  isMemoryOpen.value = false;
   scrollToBottom();
 }
 
@@ -1464,6 +1709,42 @@ function handleSend() {
     return;
   }
 
+  const memoryMatch = text.match(/^\/memory(?:\s+(clear|reset))?$/i);
+  if (memoryMatch) {
+    promptInput.value = '';
+    const sub = memoryMatch[1]?.toLowerCase();
+    if (sub === 'clear' || sub === 'reset') {
+      handleClearHostMemory();
+    } else {
+      isHistoryOpen.value = false;
+      isMemoryOpen.value = true;
+    }
+    return;
+  }
+
+  const rememberMatch = text.match(/^\/remember(?:\s+([\s\S]+))?$/i);
+  if (rememberMatch) {
+    const note = rememberMatch[1]?.trim();
+    if (!note) {
+      dialogStore.showToast('Contoh: /remember server pernah kena hack cryptominer di /tmp/.x', 'info', 3000);
+      return;
+    }
+    promptInput.value = '';
+    const res = aiStore.rememberHostNote(note, aiStore.selectedSessionId || undefined);
+    if (!res.ok) {
+      dialogStore.showToast('Pilih target host terlebih dahulu sebelum menyimpan memori.', 'warning', 2500);
+    } else {
+      dialogStore.showToast(
+        res.kind === 'incident'
+          ? `Riwayat insiden keamanan disimpan untuk host ${res.hostKey}.`
+          : `Catatan memori disimpan untuk host ${res.hostKey}.`,
+        'success',
+        2800
+      );
+    }
+    return;
+  }
+
   if (!hasConfiguredProvider.value) {
     dialogStore.alert({
       title: 'Provider AI Belum Dikonfigurasi',
@@ -1492,6 +1773,8 @@ function handleSend() {
     }
   }
   promptInput.value = '';
+  isMemoryOpen.value = false;
+  isHistoryOpen.value = false;
   aiStore.sendMessage(text);
   scrollToBottom();
 }

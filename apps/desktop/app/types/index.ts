@@ -319,3 +319,55 @@ export interface TunnelConfig {
   remotePort: number;
   autoStart?: boolean;
 }
+
+export type ServerMemoryFactCategory =
+  | 'os'
+  | 'service'
+  | 'path'
+  | 'network'
+  | 'database'
+  | 'habit'
+  | 'note';
+
+export interface ServerMemoryFact {
+  id: string;
+  category: ServerMemoryFactCategory;
+  key: string;
+  value: string;
+  updatedAt: number;
+}
+
+export interface CachedStepItem {
+  toolName: string;
+  commandOrQuery: string;
+  summary?: string;
+}
+
+export interface CachedStepPlaybook {
+  id: string;
+  intent: string;
+  keywords: string[];
+  steps: CachedStepItem[];
+  successCount: number;
+  lastUsedAt: number;
+  sourceMessageId?: string;
+}
+
+export interface SecurityIncidentRecord {
+  id: string;
+  title: string;
+  vector: string;
+  indicators: string[];
+  checkCommands: string[];
+  status: 'resolved' | 'monitoring';
+  recordedAt: number;
+  lastCheckedAt?: number;
+}
+
+export interface HostCopilotMemory {
+  hostKey: string;
+  facts: ServerMemoryFact[];
+  playbooks: CachedStepPlaybook[];
+  incidents: SecurityIncidentRecord[];
+  updatedAt: number;
+}
