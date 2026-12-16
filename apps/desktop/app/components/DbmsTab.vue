@@ -4791,6 +4791,97 @@ function resetMultiFilter() {
   handlePageChange(1);
 }
 
+function extractStatementAtCursor(sql: string, cursor: number): string {
+  if (!sql.trim()) return '';
+  const statements: { start: number; end: number; text: string }[] = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === "'" && next === "'") { i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"' && next === '"') { i++; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '`') { inBacktick = true; continue; }
+
+    if (ch === ';') {
+      const text = sql.slice(start, i + 1).trim();
+      if (text) statements.push({ start, end: i + 1, text });
+      start = i + 1;
+    }
+  }
+
+  if (start < sql.length) {
+    const text = sql.slice(start).trim();
+    if (text) statements.push({ start, end: sql.length, text });
+  }
+
+  if (statements.length === 0) return '';
+  const hit = statements.find((s) => cursor >= s.start && cursor <= s.end);
+  if (hit) return hit.text;
+  const prev = [...statements].reverse().find((s) => s.end <= cursor);
+  return prev ? prev.text : statements[0]!.text;
+}
+
+function executeStatementAtCursor() {
+  const textarea = sqlEditorTextareaRef.value;
+  if (!textarea) {
+    executeQuery();
+    return;
+  }
+  if (textarea.selectionStart !== textarea.selectionEnd) {
+    executeQuery();
+    return;
+  }
+  const stmt = extractStatementAtCursor(textarea.value, textarea.selectionStart);
+  if (stmt) {
+    executeQuery(stmt);
+  }
+}
+
 async function executeQuery(customQuery?: string) {
   if (!props.tab.dbConnection) return;
 
@@ -5141,6 +5232,12 @@ function handleEditorKeyDown(e: KeyboardEvent) {
     e.preventDefault();
     e.stopPropagation();
     refreshData();
+    return;
+  }
+
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Enter') {
+    e.preventDefault();
+    executeStatementAtCursor();
     return;
   }
 
