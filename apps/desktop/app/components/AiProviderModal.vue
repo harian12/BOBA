@@ -93,106 +93,8 @@
             </div>
           </div>
 
-          <!-- Preferences in Sidebar -->
-          <div class="mt-auto space-y-2">
-            <!-- AI Language Preference -->
-            <div class="p-2.5 rounded-lg bg-boba-900/90 border border-boba-800 space-y-1.5 select-none">
-              <div class="flex items-center justify-between text-[11px] font-semibold text-slate-300">
-                <span class="flex items-center space-x-1.5">
-                  <Icon icon="lucide:languages" class="w-3.5 h-3.5 text-sky-400" />
-                  <span>Bahasa Respon AI</span>
-                </span>
-              </div>
-              <select
-                :value="aiStore.aiLanguage || 'id'"
-                @change="handleLanguageChange(($event.target as HTMLSelectElement).value)"
-                class="w-full bg-boba-950 border border-boba-800 text-sky-300 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
-              >
-                <option value="id">Bahasa Indonesia (Default)</option>
-                <option value="en">English</option>
-                <option value="es">Español</option>
-                <option value="zh">中文 (Chinese)</option>
-                <option value="ja">日本語 (Japanese)</option>
-              </select>
-              <div class="text-[9.5px] text-slate-400 leading-tight">
-                Bahasa yang digunakan AI saat menganalisis & membuat kesimpulan.
-              </div>
-            </div>
-
-            <!-- Auto-Step Limit Preference -->
-            <div class="p-2.5 rounded-lg bg-boba-900/90 border border-boba-800 space-y-1.5 select-none">
-              <div class="flex items-center justify-between text-[11px] font-semibold text-slate-300">
-                <span class="flex items-center space-x-1.5">
-                  <Icon icon="lucide:repeat" class="w-3.5 h-3.5 text-amber-400" />
-                  <span>Batas Langkah Otomatis</span>
-                </span>
-              </div>
-              <select
-                :value="stepPresetSelectValue"
-                @change="handleMaxStepsSelect(($event.target as HTMLSelectElement).value)"
-                class="w-full bg-boba-950 border border-boba-800 text-amber-300 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
-              >
-                <option value="15">15 langkah</option>
-                <option value="30">30 langkah</option>
-                <option value="50">50 langkah (Default)</option>
-                <option value="100">100 langkah</option>
-                <option value="0">Tanpa Batas (∞)</option>
-                <option value="custom">Custom...</option>
-              </select>
-              <div v-if="isCustomStepMode" class="flex items-center space-x-1.5 pt-0.5">
-                <input
-                  v-model.number="customStepInput"
-                  type="number"
-                  min="1"
-                  :max="MAX_CUSTOM_AUTO_STEPS"
-                  @keydown.enter.prevent="applyCustomAutoSteps"
-                  class="w-full bg-boba-950 border border-boba-700 text-amber-200 rounded px-2 py-1 text-[11px] font-mono focus:outline-none focus:border-boba-accent"
-                  placeholder="1 - 500"
-                />
-                <button
-                  type="button"
-                  @click="applyCustomAutoSteps"
-                  class="px-2 py-1 bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/50 rounded text-[10px] font-semibold shrink-0 transition"
-                >
-                  Terapkan
-                </button>
-              </div>
-              <div class="text-[9.5px] text-slate-400 leading-tight">
-                {{
-                  aiStore.maxAutoSteps === 0
-                    ? 'Mode Auto berjalan terus sampai tugas selesai atau dihentikan manual.'
-                    : 'Maksimal eksekusi tool otomatis berturut-turut di Mode Auto sebelum jeda.'
-                }}
-              </div>
-            </div>
-
-            <!-- Auto-Compact Context Preference -->
-            <div class="p-2.5 rounded-lg bg-boba-900/90 border border-boba-800 space-y-1.5 select-none">
-              <div class="flex items-center justify-between text-[11px] font-semibold text-slate-300">
-                <span class="flex items-center space-x-1.5">
-                  <Icon icon="lucide:layers" class="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Auto-Compact Konteks</span>
-                </span>
-              </div>
-              <select
-                :value="String(aiStore.autoCompactTokens)"
-                @change="handleAutoCompactChange(($event.target as HTMLSelectElement).value)"
-                class="w-full bg-boba-950 border border-boba-800 text-emerald-300 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
-              >
-                <option value="0">Nonaktif (Manual saja)</option>
-                <option value="12000">Otomatis di ~12k token</option>
-                <option value="24000">Otomatis di ~24k token (Default)</option>
-                <option value="48000">Otomatis di ~48k token</option>
-                <option value="80000">Otomatis di ~80k token</option>
-              </select>
-              <div class="text-[9.5px] text-slate-400 leading-tight">
-                Otomatis meringkas riwayat lama saat token konteks tinggi. Bisa juga manual via tombol Compact atau ketik <code class="text-emerald-300 font-mono">/compact</code>.
-              </div>
-            </div>
-          </div>
-
           <!-- Bottom: Panduan Penggunaan Button -->
-          <div class="pt-2 border-t border-boba-800">
+          <div class="pt-2 border-t border-boba-800 mt-auto">
             <button
               @click="openGuide"
               :class="[
@@ -211,8 +113,189 @@
           </div>
         </div>
 
-        <!-- Right Column: Content Area (Guide or Provider Form) -->
+        <!-- Right Column: Content Area (Guide, Scan Results, Provider Form, or Copilot Preferences) -->
         <div class="flex-1 p-5 overflow-y-auto no-scrollbar space-y-4 bg-boba-950">
+          <!-- Top Segmented Tabs (when not viewing Guide or Scan Results) -->
+          <div
+            v-if="!isGuideActive && !isScanResultActive"
+            class="flex items-center space-x-1 p-1 rounded-xl bg-boba-900 border border-boba-800 w-fit"
+          >
+            <button
+              type="button"
+              @click="activeRightTab = 'provider'"
+              :class="[
+                'px-3 py-1.5 rounded-lg text-[11px] font-semibold transition flex items-center space-x-1.5',
+                activeRightTab === 'provider'
+                  ? 'bg-boba-accent text-white shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-boba-850'
+              ]"
+            >
+              <Icon icon="lucide:cpu" class="w-3.5 h-3.5" />
+              <span>Konfigurasi Provider</span>
+            </button>
+            <button
+              type="button"
+              @click="activeRightTab = 'preferences'"
+              :class="[
+                'px-3 py-1.5 rounded-lg text-[11px] font-semibold transition flex items-center space-x-1.5',
+                activeRightTab === 'preferences'
+                  ? 'bg-boba-accent text-white shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-boba-850'
+              ]"
+            >
+              <Icon icon="lucide:sliders-horizontal" class="w-3.5 h-3.5" />
+              <span>Preferensi Copilot</span>
+            </button>
+          </div>
+
+          <!-- 0. COPILOT PREFERENCES VIEW -->
+          <div
+            v-if="!isGuideActive && !isScanResultActive && activeRightTab === 'preferences'"
+            class="space-y-4 animate-in fade-in duration-150"
+          >
+            <div class="border-b border-boba-800 pb-3">
+              <h3 class="text-sm font-bold text-slate-100 flex items-center space-x-2">
+                <Icon icon="lucide:sliders-horizontal" class="w-4 h-4 text-sky-400" />
+                <span>Preferensi &amp; Batas Eksekusi AI Copilot</span>
+              </h3>
+              <p class="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                Atur bahasa respon, batas langkah otomatis, ringkasan konteks, dan batas waktu eksekusi perintah server.
+              </p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              <!-- AI Language Preference -->
+              <div class="p-3.5 rounded-xl bg-boba-900/90 border border-boba-800 space-y-2">
+                <div class="flex items-center space-x-2 text-[11.5px] font-semibold text-slate-200">
+                  <Icon icon="lucide:languages" class="w-4 h-4 text-sky-400" />
+                  <span>Bahasa Respon AI</span>
+                </div>
+                <select
+                  :value="aiStore.aiLanguage || 'id'"
+                  @change="handleLanguageChange(($event.target as HTMLSelectElement).value)"
+                  class="w-full bg-boba-950 border border-boba-800 text-sky-300 rounded-lg px-2.5 py-1.5 text-[11.5px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
+                >
+                  <option value="id">Bahasa Indonesia (Default)</option>
+                  <option value="en">English</option>
+                  <option value="es">Español</option>
+                  <option value="zh">中文 (Chinese)</option>
+                  <option value="ja">日本語 (Japanese)</option>
+                </select>
+                <p class="text-[10px] text-slate-400 leading-relaxed">
+                  Bahasa yang digunakan AI saat menganalisis &amp; membuat kesimpulan.
+                </p>
+              </div>
+
+              <!-- Auto-Step Limit Preference -->
+              <div class="p-3.5 rounded-xl bg-boba-900/90 border border-boba-800 space-y-2">
+                <div class="flex items-center space-x-2 text-[11.5px] font-semibold text-slate-200">
+                  <Icon icon="lucide:repeat" class="w-4 h-4 text-amber-400" />
+                  <span>Batas Langkah Otomatis</span>
+                </div>
+                <select
+                  :value="stepPresetSelectValue"
+                  @change="handleMaxStepsSelect(($event.target as HTMLSelectElement).value)"
+                  class="w-full bg-boba-950 border border-boba-800 text-amber-300 rounded-lg px-2.5 py-1.5 text-[11.5px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
+                >
+                  <option value="15">15 langkah</option>
+                  <option value="30">30 langkah</option>
+                  <option value="50">50 langkah (Default)</option>
+                  <option value="100">100 langkah</option>
+                  <option value="0">Tanpa Batas (∞)</option>
+                  <option value="custom">Custom...</option>
+                </select>
+                <div v-if="isCustomStepMode" class="flex items-center space-x-1.5 pt-0.5">
+                  <input
+                    v-model.number="customStepInput"
+                    type="number"
+                    min="1"
+                    :max="MAX_CUSTOM_AUTO_STEPS"
+                    @keydown.enter.prevent="applyCustomAutoSteps"
+                    class="w-full bg-boba-950 border border-boba-700 text-amber-200 rounded-lg px-2.5 py-1 text-[11px] font-mono focus:outline-none focus:border-boba-accent"
+                    placeholder="1 - 500"
+                  />
+                  <button
+                    type="button"
+                    @click="applyCustomAutoSteps"
+                    class="px-2.5 py-1 bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/50 rounded-lg text-[10.5px] font-semibold shrink-0 transition"
+                  >
+                    Terapkan
+                  </button>
+                </div>
+                <p class="text-[10px] text-slate-400 leading-relaxed">
+                  {{
+                    aiStore.maxAutoSteps === 0
+                      ? 'Mode Auto berjalan terus sampai tugas selesai atau dihentikan manual.'
+                      : 'Maksimal eksekusi tool otomatis berturut-turut di Mode Auto sebelum jeda.'
+                  }}
+                </p>
+              </div>
+
+              <!-- Auto-Compact Context Preference -->
+              <div class="p-3.5 rounded-xl bg-boba-900/90 border border-boba-800 space-y-2">
+                <div class="flex items-center space-x-2 text-[11.5px] font-semibold text-slate-200">
+                  <Icon icon="lucide:layers" class="w-4 h-4 text-emerald-400" />
+                  <span>Auto-Compact Konteks</span>
+                </div>
+                <select
+                  :value="String(aiStore.autoCompactTokens)"
+                  @change="handleAutoCompactChange(($event.target as HTMLSelectElement).value)"
+                  class="w-full bg-boba-950 border border-boba-800 text-emerald-300 rounded-lg px-2.5 py-1.5 text-[11.5px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
+                >
+                  <option value="0">Nonaktif (Manual saja)</option>
+                  <option value="12000">Otomatis di ~12k token</option>
+                  <option value="24000">Otomatis di ~24k token (Default)</option>
+                  <option value="48000">Otomatis di ~48k token</option>
+                  <option value="80000">Otomatis di ~80k token</option>
+                </select>
+                <p class="text-[10px] text-slate-400 leading-relaxed">
+                  Otomatis meringkas riwayat lama saat token konteks tinggi. Bisa juga manual via <code class="text-emerald-300 font-mono">/compact</code>.
+                </p>
+              </div>
+
+              <!-- Max Command Timeout Preference -->
+              <div class="p-3.5 rounded-xl bg-boba-900/90 border border-boba-800 space-y-2">
+                <div class="flex items-center space-x-2 text-[11.5px] font-semibold text-slate-200">
+                  <Icon icon="lucide:timer" class="w-4 h-4 text-purple-400" />
+                  <span>Max Timeout Eksekusi</span>
+                </div>
+                <select
+                  :value="timeoutPresetSelectValue"
+                  @change="handleTimeoutSelect(($event.target as HTMLSelectElement).value)"
+                  class="w-full bg-boba-950 border border-boba-800 text-purple-300 rounded-lg px-2.5 py-1.5 text-[11.5px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
+                >
+                  <option value="30">30 detik</option>
+                  <option value="60">60 detik (Default)</option>
+                  <option value="120">120 detik (2 menit)</option>
+                  <option value="300">300 detik (5 menit)</option>
+                  <option value="600">600 detik (10 menit)</option>
+                  <option value="custom">Custom...</option>
+                </select>
+                <div v-if="isCustomTimeoutMode" class="flex items-center space-x-1.5 pt-0.5">
+                  <input
+                    v-model.number="customTimeoutInput"
+                    type="number"
+                    min="10"
+                    max="3600"
+                    @keydown.enter.prevent="applyCustomTimeout"
+                    class="w-full bg-boba-950 border border-boba-700 text-purple-200 rounded-lg px-2.5 py-1 text-[11px] font-mono focus:outline-none focus:border-boba-accent"
+                    placeholder="10 - 3600 detik"
+                  />
+                  <button
+                    type="button"
+                    @click="applyCustomTimeout"
+                    class="px-2.5 py-1 bg-purple-600/30 hover:bg-purple-600/50 text-purple-200 border border-purple-500/50 rounded-lg text-[10.5px] font-semibold shrink-0 transition"
+                  >
+                    Terapkan
+                  </button>
+                </div>
+                <p class="text-[10px] text-slate-400 leading-relaxed">
+                  Batas waktu maksimal untuk setiap perintah terminal/SSH yang dijalankan AI sebelum dihentikan otomatis.
+                </p>
+              </div>
+            </div>
+          </div>
+
           <!-- 1. USER GUIDE VIEW -->
           <div v-if="isGuideActive" class="space-y-4 animate-in fade-in duration-150">
             <div class="border-b border-boba-800 pb-3">
@@ -420,7 +503,7 @@
           </div>
 
           <!-- 3. PROVIDER FORM VIEW -->
-          <div v-else-if="form" class="space-y-3.5 animate-in fade-in duration-150">
+          <div v-else-if="activeRightTab === 'provider' && form" class="space-y-3.5 animate-in fade-in duration-150">
             <!-- Helper Banner with Link to Guide -->
             <div class="p-2.5 rounded-lg bg-boba-900 border border-boba-800 flex items-center justify-between text-[11px]">
               <div class="flex items-center space-x-2 text-slate-300">
@@ -605,6 +688,7 @@ const providerTypes = [
 
 const selectedId = ref<string>('');
 const isGuideActive = ref(false);
+const activeRightTab = ref<'provider' | 'preferences'>('provider');
 const showKey = ref(false);
 const isFetchingModels = ref(false);
 const availableModels = ref<string[]>([]);
@@ -630,6 +714,42 @@ function openGuide() {
   isGuideActive.value = true;
   isScanResultActive.value = false;
   selectedId.value = '';
+}
+
+const TIMEOUT_PRESETS = [30, 60, 120, 300, 600] as const;
+const isCustomTimeoutMode = ref(
+  !(TIMEOUT_PRESETS as readonly number[]).includes(aiStore.commandTimeoutSeconds),
+);
+const customTimeoutInput = ref<number>(aiStore.commandTimeoutSeconds || 60);
+
+const timeoutPresetSelectValue = computed(() => {
+  if (isCustomTimeoutMode.value) return 'custom';
+  return String(aiStore.commandTimeoutSeconds);
+});
+
+function handleTimeoutSelect(rawVal: string) {
+  if (rawVal === 'custom') {
+    isCustomTimeoutMode.value = true;
+    customTimeoutInput.value = aiStore.commandTimeoutSeconds || 60;
+    return;
+  }
+  isCustomTimeoutMode.value = false;
+  const parsed = Number(rawVal);
+  if (Number.isFinite(parsed) && parsed >= 10) {
+    aiStore.setCommandTimeoutSeconds(parsed);
+    dialogStore.showToast(`Max timeout eksekusi diatur ke ${parsed} detik.`, 'info', 2200);
+  }
+}
+
+function applyCustomTimeout() {
+  const parsed = Number(customTimeoutInput.value);
+  if (!Number.isFinite(parsed) || parsed < 10 || parsed > 3600) {
+    dialogStore.showToast('Masukkan timeout antara 10 hingga 3600 detik.', 'warning', 2500);
+    return;
+  }
+  aiStore.setCommandTimeoutSeconds(parsed);
+  customTimeoutInput.value = aiStore.commandTimeoutSeconds;
+  dialogStore.showToast(`Max timeout eksekusi diatur ke ${aiStore.commandTimeoutSeconds} detik.`, 'info', 2200);
 }
 
 const isCustomStepMode = ref(

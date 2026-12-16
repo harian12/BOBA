@@ -62,6 +62,7 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
   const pausedAtStepLimitThreadId = ref<string | null>(null);
   const autoCompactTokens = ref<number>(DEFAULT_AUTO_COMPACT_TOKENS);
   const isCompacting = ref<boolean>(false);
+  const commandTimeoutSeconds = ref<number>(60);
   const copilotMemory = ref<CopilotMemoryStoreData>(createEmptyMemoryStore());
   const lastMemoryPromptStats = ref<MemoryPromptResult & { hostKey: string | null }>({
     text: '',
@@ -91,6 +92,16 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
 
   function setAutoCompactTokens(tokens: number) {
     autoCompactTokens.value = normalizeAutoCompactTokens(tokens);
+    saveState();
+  }
+
+  function setCommandTimeoutSeconds(seconds: number) {
+    const parsed = Number(seconds);
+    if (!Number.isFinite(parsed)) {
+      commandTimeoutSeconds.value = 60;
+    } else {
+      commandTimeoutSeconds.value = Math.min(3600, Math.max(10, Math.floor(parsed)));
+    }
     saveState();
   }
   const selectedSessionId = ref<string>('');
@@ -188,6 +199,14 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
       const savedAutoCompact = localStorage.getItem('boba_ai_auto_compact_tokens');
       if (savedAutoCompact !== null) {
         autoCompactTokens.value = normalizeAutoCompactTokens(savedAutoCompact);
+      }
+
+      const savedCmdTimeout = localStorage.getItem('boba_ai_command_timeout_sec');
+      if (savedCmdTimeout !== null) {
+        const parsed = Number(savedCmdTimeout);
+        if (Number.isFinite(parsed) && parsed >= 10) {
+          commandTimeoutSeconds.value = Math.min(3600, Math.floor(parsed));
+        }
       }
 
       // Thread history lives in its own file under the app data dir, not in
@@ -304,6 +323,7 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
     safeSetItem('boba_ai_language', aiLanguage.value);
     safeSetItem('boba_ai_max_auto_steps', String(maxAutoSteps.value));
     safeSetItem('boba_ai_auto_compact_tokens', String(autoCompactTokens.value));
+    safeSetItem('boba_ai_command_timeout_sec', String(commandTimeoutSeconds.value));
 
     // History is stored as-is with no size or count limit: the user deletes what
     // they no longer want, rather than having whole conversations silently
@@ -859,7 +879,7 @@ ${channelContext}`;
 
         cmd = injectNodeModulesExclusion(cmd);
         toolCall.args.command = cmd;
-        const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, 60);
+        const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, commandTimeoutSeconds.value);
         const finalResult = output && output.trim().length > 0 ? output : '(Perintah selesai dieksekusi tanpa output / kosong)';
         const sanitizedResult = maskSensitiveData(finalResult);
         toolCall.result = sanitizedResult;
@@ -929,7 +949,7 @@ ${channelContext}`;
           throw new Error('Nama service tidak valid.');
         }
         const cmd = `systemctl status '${svc}' --no-pager -l && echo "--- RECENT LOGS ---" && journalctl -u '${svc}' -n ${lines} --no-pager`;
-        const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, 60);
+        const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, commandTimeoutSeconds.value);
         const sanitized = maskSensitiveData(output);
         toolCall.result = sanitized;
         toolCall.status = 'completed';
@@ -949,7 +969,7 @@ ${channelContext}`;
         } else {
           cmd = `echo "=== 1. KONFIGURASI SSH ===" && (grep -E "^(PermitRootLogin|PasswordAuthentication|Port|PubkeyAuthentication)" /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* 2>/dev/null || echo "Default") && echo "=== 2. PORT TERBUKA ===" && (ss -tulpn 2>/dev/null | grep LISTEN || netstat -tulpn 2>/dev/null | grep LISTEN) && echo "=== 3. FIREWALL ===" && (ufw status 2>/dev/null || echo "UFW tidak aktif") && echo "=== 4. CRON JOBS ===" && (ls -la /etc/cron* /var/spool/cron/crontabs 2>/dev/null | head -n 15) && echo "=== 5. USER DENGAN SHELL ===" && (grep -v "/nologin\\|/false" /etc/passwd | cut -d: -f1,3,7)`;
         }
-        const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, 60);
+        const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, commandTimeoutSeconds.value);
         const sanitized = maskSensitiveData(output);
         toolCall.result = sanitized;
         toolCall.status = 'completed';
@@ -958,7 +978,7 @@ ${channelContext}`;
       } else if (toolCall.name === 'check_auth_failures') {
         const limit = Number(toolCall.args?.limit) || 10;
         const cmd = `(grep "Failed password" /var/log/auth.log 2>/dev/null || journalctl -u ssh -u sshd --no-pager 2>/dev/null | grep "Failed password") | awk '{for(i=1;i<=NF;i++) if($i=="from") print $(i+1)}' | sort | uniq -c | sort -nr | head -n ${limit}`;
-        const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, 60);
+        const output = await runSshCommandWithTimeout(realSessionId, cmd, toolCall.id, commandTimeoutSeconds.value);
         const formatted = output && output.trim().length > 0
           ? `Daftar IP Percobaan Serangan Brute-force Teratas (Jumlah Upaya | IP):\n${output}`
           : 'Tidak ditemukan aktivitas failed login password yang mencurigakan di log.';
@@ -978,7 +998,7 @@ ${channelContext}`;
         if (installFail2ban) {
           script += ` && (which fail2ban-client >/dev/null 2>&1 || (apt-get update -y && apt-get install -y fail2ban) || yum install -y fail2ban || true) && systemctl enable --now fail2ban && echo "Service Fail2ban telah aktif."`;
         }
-        const output = await runSshCommandWithTimeout(realSessionId, script, toolCall.id, 90);
+        const output = await runSshCommandWithTimeout(realSessionId, script, toolCall.id, Math.max(commandTimeoutSeconds.value, 90));
         const sanitized = maskSensitiveData(output);
         toolCall.result = sanitized;
         toolCall.status = 'completed';
@@ -2151,6 +2171,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     pausedAtStepLimitThreadId,
     autoCompactTokens,
     isCompacting,
+    commandTimeoutSeconds,
     lastMemoryPromptStats,
     selectedSessionId,
     threads,
@@ -2173,6 +2194,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     setAiLanguage,
     setMaxAutoSteps,
     setAutoCompactTokens,
+    setCommandTimeoutSeconds,
     saveState,
     getActiveContextTokens,
     clearThreadCompaction,

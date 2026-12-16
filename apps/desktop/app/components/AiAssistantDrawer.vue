@@ -445,7 +445,8 @@
     <div
       v-else
       ref="chatFeedRef"
-      class="flex-1 overflow-y-auto p-3 space-y-3.5 text-xs text-slate-200"
+      @scroll="handleChatScroll"
+      class="flex-1 overflow-y-auto p-3 space-y-3.5 text-xs text-slate-200 relative"
     >
       <!-- Empty State with Quick Starter Chips -->
       <div
@@ -1006,6 +1007,22 @@
           Hentikan
         </button>
       </div>
+
+      <!-- Tombol Scroll ke Bawah saat user scroll ke atas -->
+      <div
+        v-if="isUserScrolledUp && currentMessages.length > 0"
+        class="sticky bottom-2 flex justify-end pointer-events-none z-10"
+      >
+        <button
+          @click="scrollToBottom(true)"
+          type="button"
+          class="pointer-events-auto px-2.5 py-1.5 rounded-full bg-boba-900/95 hover:bg-boba-800 border border-boba-700 text-slate-200 shadow-lg flex items-center space-x-1 text-[10.5px] font-medium transition backdrop-blur-sm"
+          title="Gulir ke pesan paling bawah"
+        >
+          <Icon icon="lucide:arrow-down" class="w-3.5 h-3.5 text-sky-400" />
+          <span>Ke Bawah</span>
+        </button>
+      </div>
     </div>
 
     <!-- Input Footer (Revamped Chat Form) -->
@@ -1180,6 +1197,7 @@ const chatFeedRef = ref<HTMLElement | null>(null);
 const isHistoryOpen = ref(false);
 const isMemoryOpen = ref(false);
 const memoryQuickInput = ref('');
+const isUserScrolledUp = ref(false);
 
 const DEFAULT_WIDTH = 430;
 const MIN_WIDTH = 340;
@@ -1674,22 +1692,46 @@ async function retryConnection() {
   await aiStore.continueAgentLoop(thread.sessionId || aiStore.selectedSessionId);
 }
 
-function scrollToBottom() {
+function handleChatScroll() {
+  const el = chatFeedRef.value;
+  if (!el) return;
+  const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  isUserScrolledUp.value = distanceFromBottom > 80;
+}
+
+function scrollToBottom(force = false) {
+  if (!force && isUserScrolledUp.value) return;
   nextTick(() => {
     if (chatFeedRef.value) {
       chatFeedRef.value.scrollTop = chatFeedRef.value.scrollHeight;
+      isUserScrolledUp.value = false;
     }
   });
 }
 
 watch(
   () => currentMessages.value.length,
-  () => scrollToBottom()
+  () => scrollToBottom(false)
 );
 
 watch(
   () => currentMessages.value[currentMessages.value.length - 1]?.content,
-  () => scrollToBottom()
+  () => scrollToBottom(false)
+);
+
+watch(
+  () => aiStore.isDrawerOpen,
+  (open) => {
+    if (open) scrollToBottom(true);
+  },
+  { immediate: true }
+);
+
+watch(
+  () => [aiStore.selectedSessionId, aiStore.activeThread?.id],
+  () => {
+    if (aiStore.isDrawerOpen) scrollToBottom(true);
+  }
 );
 
 function formatTime(timestamp: number): string {
@@ -1776,6 +1818,7 @@ function handleSend() {
   isMemoryOpen.value = false;
   isHistoryOpen.value = false;
   aiStore.sendMessage(text);
+  scrollToBottom(true);
   scrollToBottom();
 }
 
