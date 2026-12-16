@@ -261,11 +261,21 @@ export interface AiChatMessage {
   createdAt: number;
 }
 
+export interface AiThreadCompaction {
+  summary: string;
+  compactedUpToMessageId: string;
+  compactedMessageCount: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  compactedAt: number;
+}
+
 export interface AiChatThread {
   id: string;
   sessionId: string;
   title: string;
   messages: AiChatMessage[];
+  compaction?: AiThreadCompaction;
   createdAt: number;
   updatedAt: number;
 }

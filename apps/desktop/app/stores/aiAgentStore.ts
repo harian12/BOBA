@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed, reactive } from 'vue';
-import type { AiProviderConfig, AiChatMessage, AiToolCall, AiChatThread, AiCopilotMode } from '../types/index.js';
+import type { AiProviderConfig, AiChatMessage, AiToolCall, AiChatThread, AiCopilotMode, AiThreadCompaction } from '../types/index.js';
 import { streamChat, maskSensitiveData, stripToolCallsFromText } from '../services/aiAdapters.js';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { inspectCommandRisk, isBlockedSshOrKeyCommand, isBlockedKeyPath, injectNodeModulesExclusion } from '../services/commandExplainer.js';
@@ -9,6 +9,22 @@ import { useVaultStore } from './vaultStore.js';
 import { useDialogStore } from './dialogStore.js';
 import { safeSetItem } from '../utils/safeStorage';
 import { loadChatArchive, scheduleChatArchiveSave, flushChatArchive } from '../utils/chatArchive';
+import { DEFAULT_MAX_AUTO_STEPS, normalizeMaxAutoSteps, hasReachedAutoStepLimit } from '../utils/aiAutoSteps';
+import {
+  DEFAULT_AUTO_COMPACT_TOKENS,
+  MIN_MESSAGES_TO_COMPACT,
+  normalizeAutoCompactTokens,
+  estimateMessagesTokens,
+  formatTokenCount,
+  stripReasoningBlocks,
+  buildContextMessagesForLlm,
+  selectCompactionBoundary,
+  countNewUncompactedMessages,
+  buildCompactionTranscript,
+  buildCompactionPrompt,
+  buildFallbackCompactionSummary,
+  shouldAutoCompact,
+} from '../utils/aiCompaction';
 
 export const useAiAgentStore = defineStore('aiAgent', () => {
   const sessionStore = useSessionStore();
@@ -23,6 +39,10 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
   const executionMode = ref<'confirm' | 'auto'>('confirm');
   const copilotMode = ref<AiCopilotMode>('build');
   const aiLanguage = ref<string>('id');
+  const maxAutoSteps = ref<number>(DEFAULT_MAX_AUTO_STEPS);
+  const pausedAtStepLimitThreadId = ref<string | null>(null);
+  const autoCompactTokens = ref<number>(DEFAULT_AUTO_COMPACT_TOKENS);
+  const isCompacting = ref<boolean>(false);
 
   function openProviderModal() {
     isProviderModalOpen.value = true;
@@ -36,6 +56,16 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
     aiLanguage.value = lang || 'id';
     saveState();
   }
+
+  function setMaxAutoSteps(limit: number) {
+    maxAutoSteps.value = normalizeMaxAutoSteps(limit);
+    saveState();
+  }
+
+  function setAutoCompactTokens(tokens: number) {
+    autoCompactTokens.value = normalizeAutoCompactTokens(tokens);
+    saveState();
+  }
   const selectedSessionId = ref<string>('');
   const threads = ref<AiChatThread[]>([]);
   const activeThreadId = ref<string>('');
@@ -45,6 +75,7 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
   const isExecutingTool = ref<boolean>(false);
   const activeToolCancelMap = new Map<string, (err: Error) => void>();
   let activeAbortController: AbortController | null = null;
+  let compactAbortController: AbortController | null = null;
 
   // Load persisted configuration
   function init() {
@@ -120,6 +151,16 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
       const savedLang = localStorage.getItem('boba_ai_language');
       if (savedLang) {
         aiLanguage.value = savedLang;
+      }
+
+      const savedMaxSteps = localStorage.getItem('boba_ai_max_auto_steps');
+      if (savedMaxSteps !== null) {
+        maxAutoSteps.value = normalizeMaxAutoSteps(savedMaxSteps);
+      }
+
+      const savedAutoCompact = localStorage.getItem('boba_ai_auto_compact_tokens');
+      if (savedAutoCompact !== null) {
+        autoCompactTokens.value = normalizeAutoCompactTokens(savedAutoCompact);
       }
 
       // Thread history lives in its own file under the app data dir, not in
@@ -210,6 +251,8 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
     safeSetItem('boba_ai_exec_mode', executionMode.value);
     safeSetItem('boba_ai_copilot_mode', copilotMode.value);
     safeSetItem('boba_ai_language', aiLanguage.value);
+    safeSetItem('boba_ai_max_auto_steps', String(maxAutoSteps.value));
+    safeSetItem('boba_ai_auto_compact_tokens', String(autoCompactTokens.value));
 
     // History is stored as-is with no size or count limit: the user deletes what
     // they no longer want, rather than having whole conversations silently
@@ -573,6 +616,9 @@ ${channelContext}`;
   function deleteThread(threadId: string) {
     const idx = threads.value.findIndex(t => t.id === threadId);
     if (idx === -1) return;
+    if (pausedAtStepLimitThreadId.value === threadId) {
+      pausedAtStepLimitThreadId.value = null;
+    }
     const deleted = threads.value.splice(idx, 1)[0];
     if (!deleted) return;
     const sid = deleted.sessionId;
@@ -597,9 +643,13 @@ ${channelContext}`;
   }
 
   function clearThreadMessages(threadId: string) {
+    if (pausedAtStepLimitThreadId.value === threadId) {
+      pausedAtStepLimitThreadId.value = null;
+    }
     const thread = threads.value.find(t => t.id === threadId);
     if (thread) {
       thread.messages = [];
+      thread.compaction = undefined;
       thread.title = 'Percakapan Baru';
       thread.updatedAt = Date.now();
       saveState();
@@ -612,11 +662,45 @@ ${channelContext}`;
     return thread ? thread.messages : [];
   }
 
+  function getActiveContextTokens(sessionId?: string): number {
+    const sid = sessionId || selectedSessionId.value || 'default';
+    const currentId = activeThreadPerSession.value[sid];
+    const thread =
+      (currentId ? threads.value.find(t => t.id === currentId && t.sessionId === sid) : null) ||
+      threads.value.find(t => t.sessionId === sid) ||
+      null;
+    if (!thread) return 0;
+    return estimateMessagesTokens(
+      buildContextMessagesForLlm(thread.messages, thread.compaction, aiLanguage.value)
+    );
+  }
+
+  function clearThreadCompaction(threadId?: string) {
+    const thread = threadId
+      ? threads.value.find(t => t.id === threadId)
+      : activeThread.value;
+    if (!thread || !thread.compaction) return;
+    thread.compaction = undefined;
+    thread.updatedAt = Date.now();
+    saveState();
+    dialogStore.showToast(
+      aiLanguage.value === 'id'
+        ? 'Ringkasan compact dibatalkan, seluruh riwayat akan dikirim penuh kembali.'
+        : 'Compaction cleared, full history will be sent again.',
+      'info',
+      2500
+    );
+  }
+
   function clearMessages(sessionId: string) {
     const sid = sessionId || selectedSessionId.value || 'default';
     const thread = getOrCreateActiveThread(sid);
     if (thread) {
+      if (pausedAtStepLimitThreadId.value === thread.id) {
+        pausedAtStepLimitThreadId.value = null;
+      }
       thread.messages = [];
+      thread.compaction = undefined;
       thread.title = 'Percakapan Baru';
       thread.updatedAt = Date.now();
       saveState();
@@ -1134,7 +1218,13 @@ ${channelContext}`;
   }
 
   function stopThinking() {
+    pausedAtStepLimitThreadId.value = null;
     loopEpoch++;
+    if (compactAbortController) {
+      compactAbortController.abort();
+      compactAbortController = null;
+    }
+    isCompacting.value = false;
     if (activeAbortController) {
       activeAbortController.abort();
       activeAbortController = null;
@@ -1421,8 +1511,154 @@ ${instructionsBody}
 ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Seluruh kalimat pembuka, uraian observasi awal, penalaran sebelum memanggil perintah, analisis hasil perintah, dan kesimpulan akhir WAJIB ditulis dalam Bahasa Indonesia. DILARANG menggunakan kalimat pembuka, catatan observasi, atau narasi berbahasa Inggris.' : 'REMEMBER: All responses must adhere strictly to the selected language preference.'}`;
   }
 
+  async function compactThread(
+    sessionId?: string,
+    focusInstruction?: string,
+    options?: { silent?: boolean; auto?: boolean }
+  ): Promise<boolean> {
+    if (isCompacting.value) return false;
+    if (!options?.auto && isThinking.value) {
+      if (!options?.silent) {
+        dialogStore.showToast('Tunggu hingga proses AI saat ini selesai sebelum melakukan compact.', 'warning', 2500);
+      }
+      return false;
+    }
+
+    const sid = sessionId || selectedSessionId.value || 'default';
+    const thread = getOrCreateActiveThread(sid);
+    const { toCompact, boundaryMessage } = selectCompactionBoundary(thread.messages);
+    const newCount = countNewUncompactedMessages(toCompact, thread.compaction);
+
+    if (!boundaryMessage || (newCount < MIN_MESSAGES_TO_COMPACT && !focusInstruction?.trim())) {
+      if (!options?.silent) {
+        dialogStore.showToast(
+          newCount === 0 && thread.compaction
+            ? (aiLanguage.value === 'id'
+                ? 'Konteks percakapan sudah dalam kondisi ringkas (compact).'
+                : 'Conversation context is already compacted.')
+            : (aiLanguage.value === 'id'
+                ? 'Percakapan masih terlalu singkat untuk di-compact.'
+                : 'Conversation is still too short to compact.'),
+          'info',
+          2500
+        );
+      }
+      return false;
+    }
+
+    const tokensBefore = estimateMessagesTokens(
+      buildContextMessagesForLlm(thread.messages, thread.compaction, aiLanguage.value)
+    );
+    const transcript = buildCompactionTranscript(toCompact, thread.compaction, aiLanguage.value);
+    const { systemPrompt, userPrompt } = buildCompactionPrompt(transcript, aiLanguage.value, focusInstruction);
+
+    const myEpoch = loopEpoch;
+    isCompacting.value = true;
+    let summary = '';
+    const abort = new AbortController();
+    compactAbortController = abort;
+
+    try {
+      const provider = await getProviderWithSecret(activeProvider.value);
+      if (abort.signal.aborted || myEpoch !== loopEpoch) {
+        return false;
+      }
+      const canUseProvider = Boolean(
+        provider && (provider.apiKey || provider.type === 'ollama' || provider.type === 'opencode')
+      );
+
+      if (provider && canUseProvider) {
+        try {
+          let streamed = '';
+          let streamErr = false;
+          const summaryMsgReq: AiChatMessage = {
+            id: `compact_req_${Date.now()}`,
+            role: 'user',
+            content: userPrompt,
+            createdAt: Date.now(),
+          };
+          await streamChat(
+            provider,
+            [summaryMsgReq],
+            systemPrompt,
+            {
+              onToken: (token: string) => { streamed += token; },
+              onToolCalls: () => {},
+              onError: () => { streamErr = true; },
+              onFinish: () => {},
+            },
+            abort.signal,
+            'plan',
+            aiLanguage.value,
+            { disableTools: true }
+          );
+          if (abort.signal.aborted || myEpoch !== loopEpoch) {
+            return false;
+          }
+          if (!streamErr) {
+            summary = stripReasoningBlocks(streamed);
+          }
+        } catch {
+          if (abort.signal.aborted || myEpoch !== loopEpoch) {
+            return false;
+          }
+          summary = '';
+        }
+      }
+
+      if (abort.signal.aborted || myEpoch !== loopEpoch) {
+        return false;
+      }
+
+      if (!summary) {
+        summary = buildFallbackCompactionSummary(toCompact, thread.compaction, aiLanguage.value);
+      }
+
+      const now = Date.now();
+      const provisional: AiThreadCompaction = {
+        summary,
+        compactedUpToMessageId: boundaryMessage.id,
+        compactedMessageCount: toCompact.length,
+        tokensBefore,
+        tokensAfter: 0,
+        compactedAt: now,
+      };
+      const tokensAfter = estimateMessagesTokens(
+        buildContextMessagesForLlm(thread.messages, provisional, aiLanguage.value)
+      );
+      provisional.tokensAfter = tokensAfter;
+
+      thread.compaction = provisional;
+      thread.updatedAt = now;
+      saveState();
+      void flushChatArchive();
+
+      if (!options?.silent) {
+        const savedPct = tokensBefore > 0
+          ? Math.max(0, Math.round((1 - tokensAfter / tokensBefore) * 100))
+          : 0;
+        const prefix = options?.auto
+          ? (aiLanguage.value === 'id' ? 'Auto-Compact' : 'Auto-Compact')
+          : (aiLanguage.value === 'id' ? 'Compact berhasil' : 'Compacted');
+        dialogStore.showToast(
+          aiLanguage.value === 'id'
+            ? `${prefix}: ~${formatTokenCount(tokensBefore)} → ~${formatTokenCount(tokensAfter)} token (hemat ${savedPct}%)`
+            : `${prefix}: ~${formatTokenCount(tokensBefore)} → ~${formatTokenCount(tokensAfter)} tokens (saved ${savedPct}%)`,
+          'success',
+          3500
+        );
+      }
+      return true;
+    } finally {
+      if (compactAbortController === abort) {
+        compactAbortController = null;
+      }
+      isCompacting.value = false;
+    }
+  }
+
   async function sendMessage(promptText: string) {
-    if (isThinking.value) {
+    if (isThinking.value || isCompacting.value) {
       dialogStore.showToast('AI sedang memproses respon, mohon tunggu hingga selesai atau klik Stop.', 'warning', 3000);
       return;
     }
@@ -1450,6 +1686,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
 
     const sid = selectedSessionId.value || 'default';
     const thread = getOrCreateActiveThread(sid);
+    pausedAtStepLimitThreadId.value = null;
 
     // Auto-update judul thread jika masih default 'Percakapan Baru'
     if (thread.title === 'Percakapan Baru' || thread.messages.length === 0) {
@@ -1471,19 +1708,24 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
   }
 
   async function continueAgentLoop(sessionId: string, stepCount = 0) {
-    const MAX_AUTO_STEPS = 15;
-    if (stepCount >= MAX_AUTO_STEPS) {
+    const limit = normalizeMaxAutoSteps(maxAutoSteps.value);
+    if (hasReachedAutoStepLimit(stepCount, limit)) {
       isThinking.value = false;
       activeAbortController = null;
+      const sidForLimit = sessionId || selectedSessionId.value || 'default';
+      const pausedThread = getOrCreateActiveThread(sidForLimit);
+      pausedAtStepLimitThreadId.value = pausedThread.id;
       dialogStore.showToast(
         aiLanguage.value === 'id'
-          ? `Batas ${MAX_AUTO_STEPS} langkah otomatis tercapai. Klik Lanjutkan jika ingin meneruskan.`
-          : `Reached limit of ${MAX_AUTO_STEPS} automatic steps. Click Continue to proceed.`,
+          ? `Batas ${limit} langkah otomatis tercapai. Klik Lanjutkan di panel chat untuk meneruskan.`
+          : `Reached limit of ${limit} automatic steps. Click Continue in the chat panel to proceed.`,
         'warning',
-        4000
+        5000
       );
       return;
     }
+
+    pausedAtStepLimitThreadId.value = null;
 
     const myEpoch = loopEpoch;
     const provider = await getProviderWithSecret(activeProvider.value);
@@ -1500,6 +1742,11 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
         dialogStore.showToast('Setujui atau tolak perintah terminal yang sedang menunggu izin terlebih dahulu.', 'warning', 3000);
         return;
       }
+    }
+
+    if (shouldAutoCompact(chatList, thread.compaction, autoCompactTokens.value, aiLanguage.value)) {
+      await compactThread(sid, undefined, { auto: true });
+      if (myEpoch !== loopEpoch) return;
     }
 
     isThinking.value = true;
@@ -1521,10 +1768,16 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
 
     const systemPrompt = buildSystemPrompt(sid);
 
+    const contextMessages = buildContextMessagesForLlm(
+      chatList.slice(0, -1),
+      thread.compaction,
+      aiLanguage.value
+    );
+
     try {
       await streamChat(
         provider,
-        chatList.slice(0, -1), // exclude current empty assistant message
+        contextMessages, // compacted context + recent tail, excluding current empty assistant message
         systemPrompt,
         {
           onToken: (token: string) => {
@@ -1686,6 +1939,10 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     executionMode,
     copilotMode,
     aiLanguage,
+    maxAutoSteps,
+    pausedAtStepLimitThreadId,
+    autoCompactTokens,
+    isCompacting,
     selectedSessionId,
     threads,
     activeThreadId,
@@ -1705,7 +1962,12 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     setExecutionMode,
     setCopilotMode,
     setAiLanguage,
+    setMaxAutoSteps,
+    setAutoCompactTokens,
     saveState,
+    getActiveContextTokens,
+    clearThreadCompaction,
+    compactThread,
     createNewThread,
     switchThread,
     deleteThread,

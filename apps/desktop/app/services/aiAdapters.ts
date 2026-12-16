@@ -757,6 +757,10 @@ export interface StreamCallbacks {
   onFinish: () => void;
 }
 
+export interface StreamChatOptions {
+  disableTools?: boolean;
+}
+
 function getPostToolLanguageReminder(aiLanguage: string): string {
   switch (aiLanguage) {
     case 'id':
@@ -780,20 +784,21 @@ export async function streamChat(
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
   copilotMode: AiCopilotMode = 'build',
-  aiLanguage: string = 'id'
+  aiLanguage: string = 'id',
+  options?: StreamChatOptions
 ): Promise<void> {
   const type = provider.type;
   const baseUrl = provider.baseUrl.trim().replace(/\/+$/, '');
 
   if (type === 'opencode') {
-    await streamOpencode(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage);
+    await streamOpencode(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
   } else if (type === 'anthropic') {
-    await streamAnthropic(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage);
+    await streamAnthropic(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
   } else if (type === 'gemini') {
-    await streamGemini(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage);
+    await streamGemini(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
   } else {
     // OpenAI, Ollama, DeepSeek, OpenRouter, Custom
-    await streamOpenAiCompatible(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage);
+    await streamOpenAiCompatible(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
   }
 }
 
@@ -809,7 +814,8 @@ async function streamOpencode(
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
   _copilotMode: AiCopilotMode = 'build',
-  aiLanguage: string = 'id'
+  aiLanguage: string = 'id',
+  options?: StreamChatOptions
 ): Promise<void> {
   const streamId = `opencode_stream_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   let accumulatedText = '';
@@ -819,8 +825,9 @@ async function streamOpencode(
     prompt += `[System Instructions]\n${systemPrompt}\n\n`;
   }
   const isId = aiLanguage === 'id';
-  if (isId) {
-    prompt += `[Instruksi Format Eksekusi Tool - WAJIB]:
+  if (!options?.disableTools) {
+    if (isId) {
+      prompt += `[Instruksi Format Eksekusi Tool - WAJIB]:
 PERHATIAN PENTING: Anda berfungsi sebagai perencana & penganalisis inferensi AI untuk BOBA (bukan agen coding lokal PC ini). Anda TIDAK perlu mengeksekusi tool lokal sendiri. Runtime BOBA di sisi klien yang akan mengeksekusi perintah terminal ke server target melalui SSH berdasarkan blok JSON yang Anda hasilkan. Jangan pernah menolak perintah dengan alasan tool lokal tidak tersedia atau tidak terhubung ke remote server; cukup keluarkan blok JSON 'exec_command'!
 ATURAN BAHASA MUTLAK:
 - SELURUH respon Anda (termasuk kalimat pembuka, penalaran, atau uraian sebelum blok JSON) WAJIB 100% menggunakan BAHASA INDONESIA.
@@ -842,8 +849,8 @@ Jika ada tindakan atau pemeriksaan server (misal: cek status Nginx, baca log, ce
 }
 \`\`\`
 DILARANG merespon hanya dengan kalimat janji ("Saya akan memeriksa...") tanpa menyertakan blok JSON di atas!\n\n`;
-  } else {
-    prompt += `[Tool Execution Format Instructions - MANDATORY]:
+    } else {
+      prompt += `[Tool Execution Format Instructions - MANDATORY]:
 IMPORTANT NOTICE: You are acting as the AI Inference Planner & Analyzer for BOBA (not a local PC coding agent). You DO NOT execute local tools yourself. The client BOBA runtime executes terminal commands on the remote server over SSH based on the JSON block you generate. NEVER refuse commands or claim local tools/runtime connections are missing; simply output the 'exec_command' JSON block!
 You are ALREADY connected to the target server via BOBA runtime.
 DO NOT attempt direct SSH connections (do not call 'ssh ...').
@@ -860,6 +867,7 @@ When suggesting an inspection or action on the server, you MUST directly include
 }
 \`\`\`
 DO NOT respond with empty promises without including the JSON block above!\n\n`;
+    }
   }
 
   for (const m of messages) {
@@ -958,11 +966,13 @@ DO NOT return an empty response!\n\n`;
             finished = true;
             cleanup();
 
-            // Extract any tool calls from text
-            const parsedToolCalls = extractToolCallsFromText(accumulatedText);
-            const [firstTool] = parsedToolCalls;
-            if (firstTool) {
-              callbacks.onToolCalls([firstTool]);
+            if (!options?.disableTools) {
+              // Extract any tool calls from text
+              const parsedToolCalls = extractToolCallsFromText(accumulatedText);
+              const [firstTool] = parsedToolCalls;
+              if (firstTool) {
+                callbacks.onToolCalls([firstTool]);
+              }
             }
 
             callbacks.onFinish();
@@ -1229,7 +1239,8 @@ async function streamOpenAiCompatible(
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
   copilotMode: AiCopilotMode = 'build',
-  aiLanguage: string = 'id'
+  aiLanguage: string = 'id',
+  options?: StreamChatOptions
 ) {
   let endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
   // Hanya tambahkan query key jika endpoint menuju Google Generative Language API
@@ -1247,14 +1258,17 @@ async function streamOpenAiCompatible(
     headers['Authorization'] = `Bearer ${apiKey}`;
   }
 
-  const reqBody = JSON.stringify({
+  const openAiPayload: Record<string, any> = {
     model,
     messages: formattedMessages,
-    tools: getAgentTools(copilotMode, aiLanguage),
-    tool_choice: 'auto',
-    parallel_tool_calls: false, // Mutlak false agar AI hanya mengajukan 1 perintah per giliran
     stream: true,
-  });
+  };
+  if (!options?.disableTools) {
+    openAiPayload.tools = getAgentTools(copilotMode, aiLanguage);
+    openAiPayload.tool_choice = 'auto';
+    openAiPayload.parallel_tool_calls = false; // Mutlak false agar AI hanya mengajukan 1 perintah per giliran
+  }
+  const reqBody = JSON.stringify(openAiPayload);
 
   let buffer = '';
   let accumulatedText = '';
@@ -1375,7 +1389,7 @@ async function streamOpenAiCompatible(
         finalToolCalls.length = 1;
       }
       callbacks.onToolCalls(finalToolCalls);
-    } else {
+    } else if (!options?.disableTools) {
       // Fallback: Jika model mengeluarkan tool call berbasis teks/markdown (misal model lokal atau open-source)
       const textTools = extractToolCallsFromText(accumulatedText);
       const [firstTextTool] = textTools;
@@ -1406,7 +1420,8 @@ async function streamAnthropic(
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
   copilotMode: AiCopilotMode = 'build',
-  aiLanguage: string = 'id'
+  aiLanguage: string = 'id',
+  options?: StreamChatOptions
 ) {
   const endpoint = `${baseUrl || 'https://api.anthropic.com'}/v1/messages`;
 
@@ -1523,14 +1538,17 @@ async function streamAnthropic(
     effectiveSystemPrompt += getPostToolLanguageReminder(aiLanguage);
   }
 
-  const reqBody = JSON.stringify({
+  const anthropicPayload: Record<string, any> = {
     model,
     max_tokens: 4096,
     system: effectiveSystemPrompt,
     messages: normalizedMessages,
-    tools: anthropicTools,
     stream: true,
-  });
+  };
+  if (!options?.disableTools) {
+    anthropicPayload.tools = anthropicTools;
+  }
+  const reqBody = JSON.stringify(anthropicPayload);
 
   let buffer = '';
   const accumulatedTools: Record<number, { id: string; name: string; jsonStr: string }> = {};
@@ -1623,7 +1641,8 @@ async function streamGemini(
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
   copilotMode: AiCopilotMode = 'build',
-  aiLanguage: string = 'id'
+  aiLanguage: string = 'id',
+  options?: StreamChatOptions
 ) {
   const root = baseUrl || 'https://generativelanguage.googleapis.com';
   const cleanModel = model.replace(/^models\//, '');
@@ -1703,11 +1722,14 @@ async function streamGemini(
   }
 
   const headers = { 'Content-Type': 'application/json' };
-  const reqBody = JSON.stringify({
+  const geminiPayload: Record<string, any> = {
     systemInstruction: { parts: [{ text: effectiveSystemPrompt }] },
     contents,
-    tools: geminiTools,
-  });
+  };
+  if (!options?.disableTools) {
+    geminiPayload.tools = geminiTools;
+  }
+  const reqBody = JSON.stringify(geminiPayload);
 
   let buffer = '';
   const finalToolCalls: AiToolCall[] = [];

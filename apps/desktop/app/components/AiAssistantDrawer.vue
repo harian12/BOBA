@@ -34,6 +34,16 @@
           <Icon icon="lucide:settings" class="w-3.5 h-3.5" />
         </button>
 
+        <!-- Compact Context Button -->
+        <button
+          @click="handleCompactChat()"
+          :disabled="!canCompactNow"
+          class="p-1 rounded text-slate-400 hover:text-amber-300 hover:bg-boba-800 text-xs transition disabled:opacity-35 disabled:hover:text-slate-400 disabled:cursor-not-allowed"
+          title="Ringkas (Compact) konteks chat untuk hemat token (/compact)"
+        >
+          <Icon icon="lucide:layers" :class="['w-3.5 h-3.5', aiStore.isCompacting ? 'animate-spin text-amber-400' : '']" />
+        </button>
+
         <!-- Export Runbook Dropdown / Button -->
         <button
           @click="handleExportRunbook"
@@ -120,6 +130,22 @@
         <span class="text-[10px] text-slate-500 font-mono hidden sm:inline">
           ({{ currentMessages.length }} pesan)
         </span>
+        <button
+          v-if="currentMessages.length > 0"
+          @click="canCompactNow && handleCompactChat()"
+          type="button"
+          :disabled="!canCompactNow"
+          :class="[
+            'px-1.5 py-0.5 rounded border text-[9.5px] font-mono transition shrink-0',
+            aiStore.autoCompactTokens > 0 && activeContextTokens >= aiStore.autoCompactTokens * 0.75
+              ? 'bg-amber-950/50 border-amber-500/50 text-amber-300 hover:bg-amber-900/60'
+              : 'bg-boba-900/80 border-boba-800 text-slate-400 hover:text-slate-200 hover:border-boba-700',
+            !canCompactNow ? 'opacity-60 cursor-default' : 'cursor-pointer'
+          ]"
+          :title="`Estimasi konteks aktif: ~${activeContextTokens} token. Klik atau ketik /compact untuk meringkas.`"
+        >
+          ~{{ formattedActiveTokens }} tok
+        </button>
       </div>
 
       <div class="flex items-center space-x-1.5 shrink-0">
@@ -290,9 +316,46 @@
 
       <!-- Messages Stream -->
       <template v-else>
+        <!-- Fallback Compaction Divider if boundary message is not visible -->
         <div
-          v-for="msg in currentMessages"
-          :key="msg.id"
+          v-if="aiStore.activeThread?.compaction && !compactDividerAfterMessageId"
+          class="p-2.5 rounded-xl bg-emerald-950/25 border border-emerald-500/40 text-[11px] space-y-2"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center space-x-1.5 text-emerald-300 font-medium min-w-0">
+              <Icon icon="lucide:layers" class="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+              <span class="truncate">
+                Konteks Diringkas • ~{{ formatTokenCount(aiStore.activeThread.compaction.tokensBefore) }} → ~{{ formatTokenCount(aiStore.activeThread.compaction.tokensAfter) }} tok (hemat {{ compactionSavedPercent }}%)
+              </span>
+            </div>
+            <div class="flex items-center space-x-1.5 shrink-0 text-[10px]">
+              <button
+                @click="isCompactionSummaryExpanded = !isCompactionSummaryExpanded"
+                type="button"
+                class="px-2 py-0.5 rounded bg-boba-900 hover:bg-boba-800 text-emerald-200 border border-emerald-700/60 transition"
+              >
+                {{ isCompactionSummaryExpanded ? 'Sembunyikan' : 'Lihat Ringkasan' }}
+              </button>
+              <button
+                @click="aiStore.clearThreadCompaction(aiStore.activeThread?.id)"
+                type="button"
+                class="px-2 py-0.5 rounded bg-boba-900 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 border border-boba-700 transition"
+                title="Batalkan ringkasan dan kirim ulang riwayat penuh pada permintaan berikutnya"
+              >
+                Batalkan
+              </button>
+            </div>
+          </div>
+          <div
+            v-if="isCompactionSummaryExpanded"
+            class="p-2.5 rounded-lg bg-boba-950/90 border border-boba-800 text-[10.5px] text-slate-300 whitespace-pre-wrap max-h-52 overflow-y-auto font-sans leading-relaxed"
+          >
+            {{ aiStore.activeThread.compaction.summary }}
+          </div>
+        </div>
+
+        <template v-for="msg in currentMessages" :key="msg.id">
+        <div
           :class="[
             'flex flex-col space-y-1.5',
             msg.role === 'user' ? 'items-end' : 'items-start'
@@ -630,11 +693,80 @@
             {{ formatTime(msg.createdAt) }}
           </span>
         </div>
+
+        <!-- Inline Compaction Divider Card -->
+        <div
+          v-if="aiStore.activeThread?.compaction && msg.id === compactDividerAfterMessageId"
+          class="p-2.5 rounded-xl bg-emerald-950/25 border border-emerald-500/40 text-[11px] space-y-2"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center space-x-1.5 text-emerald-300 font-medium min-w-0">
+              <Icon icon="lucide:layers" class="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+              <span class="truncate">
+                Konteks Diringkas • ~{{ formatTokenCount(aiStore.activeThread.compaction.tokensBefore) }} → ~{{ formatTokenCount(aiStore.activeThread.compaction.tokensAfter) }} tok (hemat {{ compactionSavedPercent }}%)
+              </span>
+            </div>
+            <div class="flex items-center space-x-1.5 shrink-0 text-[10px]">
+              <button
+                @click="isCompactionSummaryExpanded = !isCompactionSummaryExpanded"
+                type="button"
+                class="px-2 py-0.5 rounded bg-boba-900 hover:bg-boba-800 text-emerald-200 border border-emerald-700/60 transition"
+              >
+                {{ isCompactionSummaryExpanded ? 'Sembunyikan' : 'Lihat Ringkasan' }}
+              </button>
+              <button
+                @click="aiStore.clearThreadCompaction(aiStore.activeThread?.id)"
+                type="button"
+                class="px-2 py-0.5 rounded bg-boba-900 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 border border-boba-700 transition"
+                title="Batalkan ringkasan dan kirim ulang riwayat penuh pada permintaan berikutnya"
+              >
+                Batalkan
+              </button>
+            </div>
+          </div>
+          <div
+            v-if="isCompactionSummaryExpanded"
+            class="p-2.5 rounded-lg bg-boba-950/90 border border-boba-800 text-[10.5px] text-slate-300 whitespace-pre-wrap max-h-52 overflow-y-auto font-sans leading-relaxed"
+          >
+            {{ aiStore.activeThread.compaction.summary }}
+          </div>
+        </div>
+        </template>
       </template>
+
+      <!-- Banner Jeda Batas Langkah Otomatis -->
+      <div
+        v-if="isPausedAtStepLimit"
+        class="p-3 rounded-xl bg-amber-950/35 border border-amber-500/50 text-xs space-y-2 shadow-sm"
+      >
+        <div class="flex items-start space-x-2 text-amber-200">
+          <Icon icon="lucide:pause-circle" class="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div class="leading-relaxed">
+            Batas <strong class="font-mono text-amber-100">{{ aiStore.maxAutoSteps }}</strong> langkah otomatis tercapai. Proses AI dijeda sementara.
+          </div>
+        </div>
+        <div class="flex items-center justify-end space-x-2">
+          <button
+            @click="aiStore.openProviderModal()"
+            type="button"
+            class="px-2.5 py-1 bg-boba-900 hover:bg-boba-800 text-slate-300 border border-boba-700 rounded-lg text-[10.5px] font-medium transition"
+          >
+            Atur Batas
+          </button>
+          <button
+            @click="handleResumeAutoSteps"
+            type="button"
+            class="px-3 py-1 bg-amber-600/35 hover:bg-amber-600/55 text-amber-100 border border-amber-500/60 rounded-lg text-[10.5px] font-semibold transition flex items-center space-x-1 shadow"
+          >
+            <span>▶</span>
+            <span>Lanjutkan Proses</span>
+          </button>
+        </div>
+      </div>
 
       <!-- Tombol Generate Balasan / Lanjutkan Analisis jika AI berhenti -->
       <div
-        v-if="!aiStore.isThinking && currentMessages.length > 0"
+        v-if="!aiStore.isThinking && currentMessages.length > 0 && !isPausedAtStepLimit"
         class="flex items-center justify-end pt-1"
       >
         <button
@@ -648,6 +780,16 @@
         </button>
 
         <button
+          v-else-if="hasUnansweredToolResult"
+          @click="handleResumeAutoSteps"
+          type="button"
+          class="px-3 py-1 bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/50 rounded-lg text-[10.5px] font-semibold transition flex items-center space-x-1.5 shadow"
+        >
+          <span>✨</span>
+          <span>Lanjutkan Proses AI</span>
+        </button>
+
+        <button
           v-else-if="canContinueAnalysis"
           @click="handleContinueAnalysis"
           type="button"
@@ -658,8 +800,24 @@
         </button>
       </div>
 
+      <!-- Compacting Context Indicator -->
+      <div v-if="aiStore.isCompacting" class="flex items-center justify-between text-xs p-2.5 bg-emerald-950/30 border border-emerald-700/50 rounded-xl animate-pulse text-emerald-300">
+        <div class="flex items-center space-x-2">
+          <Icon icon="lucide:layers" class="w-4 h-4 animate-spin shrink-0 text-emerald-400" />
+          <span class="font-medium">Meringkas (compact) konteks percakapan untuk hemat token...</span>
+        </div>
+        <button
+          @click="aiStore.stopThinking"
+          type="button"
+          class="px-2 py-0.5 bg-rose-600/30 hover:bg-rose-600/50 text-rose-200 border border-rose-500/50 rounded text-[10px] font-semibold transition"
+          title="Batalkan proses compact"
+        >
+          Batalkan
+        </button>
+      </div>
+
       <!-- Thinking / Token Streaming Indicator -->
-      <div v-if="aiStore.isThinking" class="flex items-center justify-between text-xs p-2.5 bg-boba-900/80 border border-boba-800/80 rounded-xl animate-pulse">
+      <div v-else-if="aiStore.isThinking" class="flex items-center justify-between text-xs p-2.5 bg-boba-900/80 border border-boba-800/80 rounded-xl animate-pulse">
         <div class="flex items-center space-x-2 text-sky-400">
           <span class="text-sm">✨</span>
           <span class="font-medium">{{ aiStore.isExecutingTool ? 'Sedang mengeksekusi perintah di server remote...' : 'AI sedang berpikir & menganalisis server...' }}</span>
@@ -681,9 +839,9 @@
         <textarea
           v-model="promptInput"
           @keydown.enter.exact.prevent="handleSend"
-          :disabled="aiStore.isThinking"
+          :disabled="aiStore.isThinking || aiStore.isCompacting"
           rows="2"
-          placeholder="Ketik instruksi untuk server... (cth: Cek penggunaan CPU dan RAM, analisa error log Nginx)"
+          placeholder="Ketik instruksi untuk server... (ketik /compact untuk ringkas konteks)"
           class="w-full bg-transparent border-none focus:outline-none text-xs text-slate-100 placeholder-slate-500 resize-none font-sans leading-relaxed"
         ></textarea>
 
@@ -744,7 +902,7 @@
                   ? 'bg-amber-950/80 border-amber-600 text-amber-300 shadow-[0_0_8px_rgba(245,158,11,0.25)]'
                   : 'bg-boba-850 border-boba-700 text-sky-300 hover:border-boba-600'
               ]"
-              :title="aiStore.executionMode === 'auto' ? 'Mode Otomatis: Perintah non-berbahaya langsung dieksekusi' : 'Mode Konfirmasi: AI meminta persetujuan sebelum mengeksekusi perintah'"
+              :title="aiStore.executionMode === 'auto' ? `Mode Otomatis: Perintah non-berbahaya langsung dieksekusi (Batas: ${aiStore.maxAutoSteps === 0 ? 'Tanpa Batas' : aiStore.maxAutoSteps + ' langkah'})` : 'Mode Konfirmasi: AI meminta persetujuan sebelum mengeksekusi perintah'"
             >
               <Icon :icon="aiStore.executionMode === 'auto' ? 'lucide:zap' : 'lucide:shield-alert'" class="w-3 h-3" />
               <span>{{ aiStore.executionMode === 'auto' ? 'Auto' : 'Confirm' }}</span>
@@ -787,7 +945,7 @@
             <button
               v-else
               @click="handleSend"
-              :disabled="!promptInput.trim()"
+              :disabled="!promptInput.trim() || aiStore.isCompacting"
               class="px-3 py-1 bg-boba-accent hover:bg-boba-accent-hover disabled:opacity-40 disabled:hover:bg-boba-accent text-white rounded-lg text-xs font-semibold transition shadow flex items-center space-x-1.5"
             >
               <span>Kirim</span>
@@ -810,6 +968,8 @@ import { useDialogStore } from '../stores/dialogStore.js';
 import { explainBashCommand } from '../services/commandExplainer.js';
 import { stripToolCallsFromText } from '../services/aiAdapters.js';
 import { safeSetItem } from '../utils/safeStorage';
+import { hasPendingToolResult } from '../utils/aiAutoSteps';
+import { formatTokenCount, findCompactionDividerMessageId } from '../utils/aiCompaction';
 
 const aiStore = useAiAgentStore();
 const sessionStore = useSessionStore();
@@ -1081,6 +1241,66 @@ function formatMessageText(text: string): string {
     .trim();
 }
 
+const isCompactionSummaryExpanded = ref(false);
+
+const activeContextTokens = computed(() => {
+  const sid = aiStore.selectedSessionId || 'default';
+  const thread = aiStore.activeThread;
+  void thread?.updatedAt;
+  return aiStore.getActiveContextTokens(sid);
+});
+
+const formattedActiveTokens = computed(() => formatTokenCount(activeContextTokens.value));
+
+const compactDividerAfterMessageId = computed(() => {
+  const sid = aiStore.selectedSessionId || 'default';
+  const thread = aiStore.activeThread;
+  void thread?.updatedAt;
+  const rawList = aiStore.getSessionMessages(sid);
+  return findCompactionDividerMessageId(rawList, currentMessages.value, thread?.compaction);
+});
+
+const compactionSavedPercent = computed(() => {
+  const comp = aiStore.activeThread?.compaction;
+  if (!comp || !comp.tokensBefore || comp.tokensBefore <= 0) return 0;
+  return Math.max(0, Math.round((1 - comp.tokensAfter / comp.tokensBefore) * 100));
+});
+
+const canCompactNow = computed(() => {
+  return !aiStore.isThinking && !aiStore.isCompacting && currentMessages.value.length >= 2;
+});
+
+async function handleCompactChat(focus?: string) {
+  if (aiStore.isThinking || aiStore.isCompacting) return;
+  const sid = aiStore.activeThread?.sessionId || aiStore.selectedSessionId;
+  await aiStore.compactThread(sid, focus);
+}
+
+const hasRunningOrPendingTool = computed(() => {
+  return currentMessages.value.some(m =>
+    Boolean(m.toolCalls?.some(tc => tc.status === 'running' || tc.status === 'pending_approval'))
+  );
+});
+
+const isPausedAtStepLimit = computed(() => {
+  return !aiStore.isThinking && Boolean(aiStore.activeThread && aiStore.pausedAtStepLimitThreadId === aiStore.activeThread.id);
+});
+
+const hasUnansweredToolResult = computed(() => {
+  if (aiStore.isThinking || hasRunningOrPendingTool.value) return false;
+  const sid = aiStore.selectedSessionId || 'default';
+  const thread = aiStore.activeThread;
+  void thread?.updatedAt;
+  return hasPendingToolResult(aiStore.getSessionMessages(sid));
+});
+
+function handleResumeAutoSteps() {
+  if (aiStore.isThinking) return;
+  const sid = aiStore.activeThread?.sessionId || aiStore.selectedSessionId;
+  if (!sid) return;
+  void aiStore.continueAgentLoop(sid, 0);
+}
+
 const canContinueAnalysis = computed(() => {
   if (currentMessages.value.length === 0) return false;
   if (aiStore.isThinking) return false;
@@ -1122,6 +1342,7 @@ function handleNewChat() {
 }
 
 function handleSelectThread(threadId: string) {
+  isCompactionSummaryExpanded.value = false;
   aiStore.switchThread(threadId);
   isHistoryOpen.value = false;
   scrollToBottom();
@@ -1193,7 +1414,10 @@ async function retryConnection() {
         last.content = lastContent.replace(/\n*⚠️ (Connection Error|Error):[\s\S]*$/, '').trim();
         break;
       } else {
-        thread.messages.pop();
+        const popped = thread.messages.pop();
+        if (popped && thread.compaction?.compactedUpToMessageId === popped.id) {
+          thread.compaction = undefined;
+        }
       }
     } else {
       break;
@@ -1231,7 +1455,14 @@ function formatTime(timestamp: number): string {
 
 function handleSend() {
   const text = promptInput.value.trim();
-  if (!text || aiStore.isThinking) return;
+  if (!text || aiStore.isThinking || aiStore.isCompacting) return;
+
+  const compactMatch = text.match(/^\/compact(?:\s+([\s\S]*))?$/i);
+  if (compactMatch) {
+    promptInput.value = '';
+    void handleCompactChat(compactMatch[1]?.trim() || undefined);
+    return;
+  }
 
   if (!hasConfiguredProvider.value) {
     dialogStore.alert({

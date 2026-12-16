@@ -93,27 +93,101 @@
             </div>
           </div>
 
-          <!-- AI Language Preference in Sidebar -->
-          <div class="p-2.5 rounded-lg bg-boba-900/90 border border-boba-800 space-y-1.5 select-none mt-auto">
-            <div class="flex items-center justify-between text-[11px] font-semibold text-slate-300">
-              <span class="flex items-center space-x-1.5">
-                <Icon icon="lucide:languages" class="w-3.5 h-3.5 text-sky-400" />
-                <span>Bahasa Respon AI</span>
-              </span>
+          <!-- Preferences in Sidebar -->
+          <div class="mt-auto space-y-2">
+            <!-- AI Language Preference -->
+            <div class="p-2.5 rounded-lg bg-boba-900/90 border border-boba-800 space-y-1.5 select-none">
+              <div class="flex items-center justify-between text-[11px] font-semibold text-slate-300">
+                <span class="flex items-center space-x-1.5">
+                  <Icon icon="lucide:languages" class="w-3.5 h-3.5 text-sky-400" />
+                  <span>Bahasa Respon AI</span>
+                </span>
+              </div>
+              <select
+                :value="aiStore.aiLanguage || 'id'"
+                @change="handleLanguageChange(($event.target as HTMLSelectElement).value)"
+                class="w-full bg-boba-950 border border-boba-800 text-sky-300 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
+              >
+                <option value="id">Bahasa Indonesia (Default)</option>
+                <option value="en">English</option>
+                <option value="es">Español</option>
+                <option value="zh">中文 (Chinese)</option>
+                <option value="ja">日本語 (Japanese)</option>
+              </select>
+              <div class="text-[9.5px] text-slate-400 leading-tight">
+                Bahasa yang digunakan AI saat menganalisis & membuat kesimpulan.
+              </div>
             </div>
-            <select
-              :value="aiStore.aiLanguage || 'id'"
-              @change="handleLanguageChange(($event.target as HTMLSelectElement).value)"
-              class="w-full bg-boba-950 border border-boba-800 text-sky-300 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
-            >
-              <option value="id">Bahasa Indonesia (Default)</option>
-              <option value="en">English</option>
-              <option value="es">Español</option>
-              <option value="zh">中文 (Chinese)</option>
-              <option value="ja">日本語 (Japanese)</option>
-            </select>
-            <div class="text-[9.5px] text-slate-400 leading-tight">
-              Bahasa yang digunakan AI saat menganalisis & membuat kesimpulan.
+
+            <!-- Auto-Step Limit Preference -->
+            <div class="p-2.5 rounded-lg bg-boba-900/90 border border-boba-800 space-y-1.5 select-none">
+              <div class="flex items-center justify-between text-[11px] font-semibold text-slate-300">
+                <span class="flex items-center space-x-1.5">
+                  <Icon icon="lucide:repeat" class="w-3.5 h-3.5 text-amber-400" />
+                  <span>Batas Langkah Otomatis</span>
+                </span>
+              </div>
+              <select
+                :value="stepPresetSelectValue"
+                @change="handleMaxStepsSelect(($event.target as HTMLSelectElement).value)"
+                class="w-full bg-boba-950 border border-boba-800 text-amber-300 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
+              >
+                <option value="15">15 langkah</option>
+                <option value="30">30 langkah</option>
+                <option value="50">50 langkah (Default)</option>
+                <option value="100">100 langkah</option>
+                <option value="0">Tanpa Batas (∞)</option>
+                <option value="custom">Custom...</option>
+              </select>
+              <div v-if="isCustomStepMode" class="flex items-center space-x-1.5 pt-0.5">
+                <input
+                  v-model.number="customStepInput"
+                  type="number"
+                  min="1"
+                  :max="MAX_CUSTOM_AUTO_STEPS"
+                  @keydown.enter.prevent="applyCustomAutoSteps"
+                  class="w-full bg-boba-950 border border-boba-700 text-amber-200 rounded px-2 py-1 text-[11px] font-mono focus:outline-none focus:border-boba-accent"
+                  placeholder="1 - 500"
+                />
+                <button
+                  type="button"
+                  @click="applyCustomAutoSteps"
+                  class="px-2 py-1 bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/50 rounded text-[10px] font-semibold shrink-0 transition"
+                >
+                  Terapkan
+                </button>
+              </div>
+              <div class="text-[9.5px] text-slate-400 leading-tight">
+                {{
+                  aiStore.maxAutoSteps === 0
+                    ? 'Mode Auto berjalan terus sampai tugas selesai atau dihentikan manual.'
+                    : 'Maksimal eksekusi tool otomatis berturut-turut di Mode Auto sebelum jeda.'
+                }}
+              </div>
+            </div>
+
+            <!-- Auto-Compact Context Preference -->
+            <div class="p-2.5 rounded-lg bg-boba-900/90 border border-boba-800 space-y-1.5 select-none">
+              <div class="flex items-center justify-between text-[11px] font-semibold text-slate-300">
+                <span class="flex items-center space-x-1.5">
+                  <Icon icon="lucide:layers" class="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Auto-Compact Konteks</span>
+                </span>
+              </div>
+              <select
+                :value="String(aiStore.autoCompactTokens)"
+                @change="handleAutoCompactChange(($event.target as HTMLSelectElement).value)"
+                class="w-full bg-boba-950 border border-boba-800 text-emerald-300 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-boba-accent font-sans cursor-pointer transition"
+              >
+                <option value="0">Nonaktif (Manual saja)</option>
+                <option value="12000">Otomatis di ~12k token</option>
+                <option value="24000">Otomatis di ~24k token (Default)</option>
+                <option value="48000">Otomatis di ~48k token</option>
+                <option value="80000">Otomatis di ~80k token</option>
+              </select>
+              <div class="text-[9.5px] text-slate-400 leading-tight">
+                Otomatis meringkas riwayat lama saat token konteks tinggi. Bisa juga manual via tombol Compact atau ketik <code class="text-emerald-300 font-mono">/compact</code>.
+              </div>
             </div>
           </div>
 
@@ -507,13 +581,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import { Icon } from '@iconify/vue';
 import type { AiProviderConfig, AiProviderType } from '../types/index.js';
 import { useAiAgentStore } from '../stores/aiAgentStore.js';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { fetchAvailableModels } from '../services/aiAdapters.js';
 import { tauriBridge } from '../services/tauriBridge.js';
+import { AUTO_STEP_PRESETS, DEFAULT_MAX_AUTO_STEPS, MAX_CUSTOM_AUTO_STEPS, normalizeMaxAutoSteps } from '../utils/aiAutoSteps';
+import { normalizeAutoCompactTokens, formatTokenCount } from '../utils/aiCompaction';
 
 const aiStore = useAiAgentStore();
 const dialogStore = useDialogStore();
@@ -556,10 +632,73 @@ function openGuide() {
   selectedId.value = '';
 }
 
+const isCustomStepMode = ref(
+  !(AUTO_STEP_PRESETS as readonly number[]).includes(aiStore.maxAutoSteps)
+);
+const customStepInput = ref<number>(aiStore.maxAutoSteps || DEFAULT_MAX_AUTO_STEPS);
+
+const stepPresetSelectValue = computed(() => {
+  if (isCustomStepMode.value) return 'custom';
+  return String(aiStore.maxAutoSteps);
+});
+
+watch(
+  () => aiStore.maxAutoSteps,
+  (val) => {
+    const isPreset = (AUTO_STEP_PRESETS as readonly number[]).includes(val);
+    if (!isPreset) {
+      isCustomStepMode.value = true;
+      customStepInput.value = val;
+    } else {
+      customStepInput.value = val || DEFAULT_MAX_AUTO_STEPS;
+    }
+  }
+);
+
 function handleLanguageChange(lang: string) {
   aiStore.setAiLanguage(lang);
   dialogStore.showToast(
     lang === 'id' ? 'Bahasa Respon AI diubah ke Bahasa Indonesia' : `AI Response Language set to ${lang.toUpperCase()}`,
+    'info',
+    2000
+  );
+}
+
+function handleMaxStepsSelect(rawValue: string) {
+  if (rawValue === 'custom') {
+    isCustomStepMode.value = true;
+    customStepInput.value = aiStore.maxAutoSteps > 0 ? aiStore.maxAutoSteps : DEFAULT_MAX_AUTO_STEPS;
+    return;
+  }
+  isCustomStepMode.value = false;
+  const normalized = normalizeMaxAutoSteps(rawValue);
+  aiStore.setMaxAutoSteps(normalized);
+  dialogStore.showToast(
+    normalized === 0
+      ? 'Batas langkah otomatis: Tanpa Batas (∞)'
+      : `Batas langkah otomatis diubah ke ${normalized} langkah`,
+    'info',
+    2000
+  );
+}
+
+function applyCustomAutoSteps() {
+  const raw = Number(customStepInput.value);
+  const clamped = !Number.isFinite(raw) || raw < 1
+    ? 1
+    : Math.min(MAX_CUSTOM_AUTO_STEPS, Math.floor(raw));
+  customStepInput.value = clamped;
+  aiStore.setMaxAutoSteps(clamped);
+  dialogStore.showToast(`Batas langkah otomatis diubah ke ${clamped} langkah`, 'info', 2000);
+}
+
+function handleAutoCompactChange(rawValue: string) {
+  const threshold = normalizeAutoCompactTokens(rawValue);
+  aiStore.setAutoCompactTokens(threshold);
+  dialogStore.showToast(
+    threshold === 0
+      ? 'Auto-Compact dinonaktifkan (hanya mode manual)'
+      : `Auto-Compact diatur ke ~${formatTokenCount(threshold)} token`,
     'info',
     2000
   );
@@ -756,6 +895,8 @@ watch(
     if (isOpen) {
       isGuideActive.value = false;
       isScanResultActive.value = false;
+      isCustomStepMode.value = !(AUTO_STEP_PRESETS as readonly number[]).includes(aiStore.maxAutoSteps);
+      customStepInput.value = aiStore.maxAutoSteps || DEFAULT_MAX_AUTO_STEPS;
       const active = aiStore.activeProvider;
       if (active) {
         selectProvider(active);
