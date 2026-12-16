@@ -1,0 +1,16 @@
+# Graphify output & caches
+graphify-out/
+
+# Tauri auto-generated JSON schemas (~340 KB) & binary icons
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/icons/
+
+# Static branding & release manifest
+apps/desktop/public/
+apps/desktop/app-icon.svg
+apps/desktop/app-mark.svg
+latest.json
+
+# Lockfiles
+bun.lock
+**/Cargo.lock

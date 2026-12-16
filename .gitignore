@@ -17,4 +17,5 @@ target/
 *.sqlite-shm
 docs/
 .mytermin/
+graphify-out/
 
