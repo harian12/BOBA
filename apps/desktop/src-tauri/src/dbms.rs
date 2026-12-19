@@ -118,10 +118,58 @@ pub const MONGO_UNSUPPORTED_EXEC: &str =
 pub const MONGO_UNSUPPORTED_SCHEMA: &str =
     "MongoDB belum didukung untuk pembacaan skema. Koneksi TCP diuji, tetapi tidak ada driver MongoDB yang aktif.";
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDumpWindowContext {
+    pub window_key: String,
+    pub config: DbConnectionConfig,
+    pub active_db: Option<String>,
+    pub tables: Vec<DbTableMeta>,
+    pub initial_selected_table: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDumpJobInfo {
+    pub id: String,
+    pub connection_name: String,
+    pub engine: String,
+    pub database_name: String,
+    pub split_mode: String,
+    pub compress_gzip: bool,
+    pub current_table: String,
+    pub completed_tables: usize,
+    pub total_tables: usize,
+    pub dumped_rows: u64,
+    pub estimated_total_rows: u64,
+    pub bytes_written: u64,
+    pub elapsed_ms: u64,
+    pub rows_per_sec: u64,
+    pub percent: u8,
+    pub status: String,
+    pub retry_attempt: u32,
+    pub max_retries: u32,
+    pub can_resume: bool,
+    pub output_path: String,
+    pub message: String,
+    pub reveal_when_done: bool,
+    pub started_at_ms: u64,
+}
+
+#[derive(Clone)]
+struct StoredDumpJob {
+    pub info: DbDumpJobInfo,
+    pub config: DbConnectionConfig,
+    pub request: crate::dbms_dump::DbDumpRequest,
+}
+
 pub struct DbmsManager {
     mysql_pools: Arc<Mutex<HashMap<String, sqlx::MySqlPool>>>,
     pg_pools: Arc<Mutex<HashMap<String, sqlx::PgPool>>>,
     sqlite_pools: Arc<Mutex<HashMap<String, sqlx::SqlitePool>>>,
+    active_dumps: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU8>>>>,
+    dump_window_contexts: Arc<Mutex<HashMap<String, DbDumpWindowContext>>>,
+    dump_jobs: Arc<Mutex<Vec<StoredDumpJob>>>,
 }
 
 fn decimal_to_json_number_or_string(s: String) -> Value {
@@ -252,6 +300,170 @@ impl DbmsManager {
             mysql_pools: Arc::new(Mutex::new(HashMap::new())),
             pg_pools: Arc::new(Mutex::new(HashMap::new())),
             sqlite_pools: Arc::new(Mutex::new(HashMap::new())),
+            active_dumps: Arc::new(Mutex::new(HashMap::new())),
+            dump_window_contexts: Arc::new(Mutex::new(HashMap::new())),
+            dump_jobs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn set_dump_window_context(&self, key: String, ctx: DbDumpWindowContext) {
+        self.dump_window_contexts.lock().insert(key, ctx);
+    }
+
+    pub fn get_dump_window_context(&self, key: &str) -> Option<DbDumpWindowContext> {
+        self.dump_window_contexts.lock().get(key).cloned()
+    }
+
+    pub fn list_dump_jobs(&self) -> Vec<DbDumpJobInfo> {
+        self.dump_jobs.lock().iter().map(|j| j.info.clone()).collect()
+    }
+
+    pub fn get_stored_dump_job(
+        &self,
+        dump_id: &str,
+    ) -> Option<(DbDumpJobInfo, DbConnectionConfig, crate::dbms_dump::DbDumpRequest)> {
+        self.dump_jobs
+            .lock()
+            .iter()
+            .find(|j| j.info.id == dump_id)
+            .map(|j| (j.info.clone(), j.config.clone(), j.request.clone()))
+    }
+
+    pub fn upsert_dump_job(
+        &self,
+        info: DbDumpJobInfo,
+        config: DbConnectionConfig,
+        request: crate::dbms_dump::DbDumpRequest,
+    ) {
+        let mut guard = self.dump_jobs.lock();
+        if let Some(existing) = guard.iter_mut().find(|j| j.info.id == info.id) {
+            existing.info = info;
+            existing.config = config;
+            existing.request = request;
+        } else {
+            guard.insert(
+                0,
+                StoredDumpJob {
+                    info,
+                    config,
+                    request,
+                },
+            );
+        }
+    }
+
+    pub fn update_dump_job_from_event(&self, evt: &crate::dbms_dump::DbDumpProgressEvent) {
+        let mut guard = self.dump_jobs.lock();
+        if let Some(job) = guard.iter_mut().find(|j| j.info.id == evt.dump_id) {
+            if !evt.current_table.is_empty() {
+                job.info.current_table = evt.current_table.clone();
+            }
+            job.info.completed_tables = evt.completed_tables;
+            if evt.total_tables > 0 {
+                job.info.total_tables = evt.total_tables;
+            }
+            job.info.dumped_rows = evt.dumped_rows;
+            if evt.estimated_total_rows > 0 {
+                job.info.estimated_total_rows = evt.estimated_total_rows;
+            }
+            job.info.bytes_written = evt.bytes_written;
+            job.info.elapsed_ms = evt.elapsed_ms;
+            job.info.rows_per_sec = evt.rows_per_sec;
+            job.info.percent = evt.percent;
+            job.info.status = evt.status.clone();
+            job.info.retry_attempt = evt.retry_attempt;
+            job.info.max_retries = evt.max_retries;
+            job.info.can_resume = evt.can_resume;
+            if !evt.output_path.is_empty() {
+                job.info.output_path = evt.output_path.clone();
+                job.request.output_path = evt.output_path.clone();
+            }
+            job.info.message = evt.message.clone();
+        }
+    }
+
+    pub fn remove_dump_job(&self, dump_id: &str, delete_checkpoint: bool) -> bool {
+        if self.active_dumps.lock().contains_key(dump_id) {
+            self.cancel_streaming_dump(dump_id);
+        }
+        let mut guard = self.dump_jobs.lock();
+        if let Some(pos) = guard.iter().position(|j| j.info.id == dump_id) {
+            let removed = guard.remove(pos);
+            if delete_checkpoint {
+                let ckpt = crate::dbms_dump::checkpoint_file_path(
+                    &removed.request.split_mode,
+                    &removed.info.output_path,
+                );
+                let _ = std::fs::remove_file(ckpt);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_finished_dump_jobs(&self) {
+        self.dump_jobs.lock().retain(|j| {
+            matches!(
+                j.info.status.as_str(),
+                "running" | "reconnecting" | "paused" | "interrupted"
+            )
+        });
+    }
+
+    pub async fn start_streaming_dump(
+        &self,
+        resolve_config: crate::dbms_dump::ConfigResolver,
+        req: crate::dbms_dump::DbDumpRequest,
+        on_progress: Option<crate::dbms_dump::ProgressCallback>,
+    ) -> Result<crate::dbms_dump::DbDumpSummary, String> {
+        let dump_id = req.dump_id.clone();
+        let stop_signal = Arc::new(std::sync::atomic::AtomicU8::new(crate::dbms_dump::STOP_NONE));
+        self.active_dumps
+            .lock()
+            .insert(dump_id.clone(), stop_signal.clone());
+
+        let result =
+            crate::dbms_dump::run_streaming_dump(resolve_config, req, stop_signal, on_progress)
+                .await;
+        self.active_dumps.lock().remove(&dump_id);
+        result
+    }
+
+    pub fn pause_streaming_dump(&self, dump_id: &str) -> bool {
+        if let Some(sig) = self.active_dumps.lock().get(dump_id) {
+            sig.store(
+                crate::dbms_dump::STOP_PAUSE,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_streaming_dump(&self, dump_id: &str) -> bool {
+        if let Some(sig) = self.active_dumps.lock().get(dump_id) {
+            sig.store(
+                crate::dbms_dump::STOP_CANCEL,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            true
+        } else {
+            // If job is currently paused or interrupted (not actively running), clean up its checkpoint & mark cancelled
+            let mut guard = self.dump_jobs.lock();
+            if let Some(job) = guard.iter_mut().find(|j| j.info.id == dump_id) {
+                let ckpt = crate::dbms_dump::checkpoint_file_path(
+                    &job.request.split_mode,
+                    &job.info.output_path,
+                );
+                let _ = std::fs::remove_file(ckpt);
+                job.info.status = "cancelled".to_string();
+                job.info.can_resume = false;
+                job.info.message = "Proses dump dibatalkan dan checkpoint dihapus.".to_string();
+                return true;
+            }
+            false
         }
     }
 

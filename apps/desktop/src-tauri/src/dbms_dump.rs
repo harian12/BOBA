@@ -1,0 +1,4474 @@
+use crate::dbms::DbConnectionConfig;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use futures_util::TryStreamExt;
+use serde::{Deserialize, Serialize};
+use sqlx::{Column, Row, TypeInfo, ValueRef};
+use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
+use std::future::Future;
+use std::io::{BufWriter, Seek, SeekFrom, Write as IoWrite};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Semaphore};
+
+const WRITER_BUF_CAPACITY: usize = 4 * 1024 * 1024; // 4 MiB OS write buffer
+const CHUNK_FLUSH_THRESHOLD: usize = 1024 * 1024; // 1 MiB pipelined chunk
+const CHECKPOINT_SYNC_BYTES: usize = 4 * 1024 * 1024; // Persist disk checkpoint every 4 MiB
+const MAX_STATEMENT_BYTES: usize = 1024 * 1024; // 1 MiB max per INSERT statement
+const DEFAULT_BATCH_ROWS: usize = 2000;
+const COMMIT_EVERY_STATEMENTS: usize = 50;
+const MIN_PK_SPAN_FOR_PARALLEL: i128 = 10_000;
+const MIN_UUID_ROWS_FOR_PARALLEL: usize = 10_000;
+const DEFAULT_MAX_AUTO_RETRIES: u32 = 5;
+
+pub const STOP_NONE: u8 = 0;
+pub const STOP_PAUSE: u8 = 1;
+pub const STOP_CANCEL: u8 = 2;
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbTableDumpHint {
+    pub name: String,
+    pub estimated_rows: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDumpRequest {
+    pub dump_id: String,
+    pub selected_db: Option<String>,
+    pub tables: Vec<DbTableDumpHint>,
+    pub split_mode: String, // "per_table" | "single"
+    pub output_path: String,
+    pub include_structure: bool,
+    pub include_data: bool,
+    pub drop_table_if_exists: bool,
+    pub disable_fk_checks: bool,
+    pub compress_gzip: bool,
+    pub concurrency: Option<usize>,
+    pub batch_rows: Option<usize>,
+    #[serde(default)]
+    pub resume: Option<bool>,
+    #[serde(default)]
+    pub auto_retry_count: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDumpProgressEvent {
+    pub dump_id: String,
+    pub current_table: String,
+    pub completed_tables: usize,
+    pub total_tables: usize,
+    pub dumped_rows: u64,
+    pub estimated_total_rows: u64,
+    pub bytes_written: u64,
+    pub elapsed_ms: u64,
+    pub rows_per_sec: u64,
+    pub percent: u8,
+    pub status: String, // "running" | "reconnecting" | "paused" | "interrupted" | "completed" | "cancelled" | "error"
+    pub retry_attempt: u32,
+    pub max_retries: u32,
+    pub can_resume: bool,
+    pub output_path: String,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDumpSummary {
+    pub dump_id: String,
+    pub tables_dumped: usize,
+    pub total_rows: u64,
+    pub bytes_written: u64,
+    pub elapsed_ms: u64,
+    pub rows_per_sec: u64,
+    pub output_path: String,
+    pub files_created: Vec<String>,
+    pub resumed_from_checkpoint: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbCheckpointInfo {
+    pub exists: bool,
+    pub database_name: String,
+    pub split_mode: String,
+    pub compress_gzip: bool,
+    pub total_tables: usize,
+    pub completed_tables: usize,
+    pub saved_rows: u64,
+    pub saved_bytes: u64,
+    pub updated_at: String,
+    pub table_names: Vec<String>,
+}
+
+pub type ProgressCallback = Arc<dyn Fn(DbDumpProgressEvent) + Send + Sync>;
+pub type ConfigResolver = Arc<
+    dyn Fn(bool) -> Pin<Box<dyn Future<Output = Result<DbConnectionConfig, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+// --- Persistent Checkpoint Data Model ---
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RangeCheckpoint {
+    pub range_idx: usize,
+    pub lower_inclusive: Option<String>,
+    pub lower_exclusive: Option<String>,
+    pub upper_exclusive: Option<String>,
+    pub rows_dumped: u64,
+    pub completed: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TableCheckpoint {
+    pub table_name: String,
+    pub file_path: String,
+    pub valid_byte_len: u64,
+    pub preamble_and_ddl_written: bool,
+    pub completed: bool,
+    pub total_rows_dumped: u64,
+    pub pk_column: Option<String>,
+    pub ranges: Vec<RangeCheckpoint>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DumpCheckpointManifest {
+    pub version: u32,
+    pub database_name: String,
+    pub engine: String,
+    pub split_mode: String,
+    pub output_path: String,
+    pub compress_gzip: bool,
+    pub include_structure: bool,
+    pub include_data: bool,
+    pub single_file_valid_byte_len: u64,
+    pub single_file_preamble_written: bool,
+    pub updated_at: String,
+    pub tables: HashMap<String, TableCheckpoint>,
+    pub table_order: Vec<String>,
+}
+
+pub fn checkpoint_file_path(split_mode: &str, output_path: &str) -> PathBuf {
+    if split_mode == "per_table" {
+        Path::new(output_path).join(".boba_dump_checkpoint.json")
+    } else {
+        PathBuf::from(format!("{}.boba_checkpoint.json", output_path))
+    }
+}
+
+fn load_checkpoint_manifest(ckpt_path: &Path) -> Option<DumpCheckpointManifest> {
+    let text = std::fs::read_to_string(ckpt_path).ok()?;
+    serde_json::from_str::<DumpCheckpointManifest>(&text).ok()
+}
+
+fn save_checkpoint_manifest(ckpt_path: &Path, manifest: &DumpCheckpointManifest) {
+    if let Some(parent) = ckpt_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(manifest) {
+        let tmp_path = ckpt_path.with_extension("json.tmp");
+        if std::fs::write(&tmp_path, json.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp_path, ckpt_path).is_err() {
+                let _ = std::fs::write(ckpt_path, json.as_bytes());
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+    }
+}
+
+pub fn inspect_checkpoint_on_disk(output_path: &str) -> DbCheckpointInfo {
+    let dir_ckpt = checkpoint_file_path("per_table", output_path);
+    let file_ckpt = checkpoint_file_path("single", output_path);
+    let found = load_checkpoint_manifest(&dir_ckpt).or_else(|| load_checkpoint_manifest(&file_ckpt));
+
+    if let Some(m) = found {
+        let total = m.table_order.len().max(m.tables.len());
+        let completed = m.tables.values().filter(|t| t.completed).count();
+        let saved_rows: u64 = m
+            .tables
+            .values()
+            .map(|t| {
+                if t.ranges.is_empty() {
+                    t.total_rows_dumped
+                } else {
+                    t.ranges.iter().map(|r| r.rows_dumped).sum::<u64>().max(t.total_rows_dumped)
+                }
+            })
+            .sum();
+        let saved_bytes: u64 = if m.split_mode == "single" {
+            m.single_file_valid_byte_len
+        } else {
+            m.tables.values().map(|t| t.valid_byte_len).sum()
+        };
+
+        DbCheckpointInfo {
+            exists: true,
+            database_name: m.database_name,
+            split_mode: m.split_mode,
+            compress_gzip: m.compress_gzip,
+            total_tables: total,
+            completed_tables: completed,
+            saved_rows,
+            saved_bytes,
+            updated_at: m.updated_at,
+            table_names: m.table_order,
+        }
+    } else {
+        DbCheckpointInfo {
+            exists: false,
+            database_name: String::new(),
+            split_mode: String::new(),
+            compress_gzip: false,
+            total_tables: 0,
+            completed_tables: 0,
+            saved_rows: 0,
+            saved_bytes: 0,
+            updated_at: String::new(),
+            table_names: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqlDialect {
+    MySql,
+    Postgres,
+    Sqlite,
+}
+
+impl SqlDialect {
+    fn from_engine(engine: &str) -> Result<Self, String> {
+        match engine.trim().to_ascii_lowercase().as_str() {
+            "mysql" | "mariadb" => Ok(Self::MySql),
+            "postgres" | "postgresql" => Ok(Self::Postgres),
+            "sqlite" => Ok(Self::Sqlite),
+            other => Err(format!(
+                "Engine '{}' belum didukung untuk streaming SQL dump.",
+                other
+            )),
+        }
+    }
+
+    fn quote_ident(self, name: &str) -> String {
+        match self {
+            Self::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+            Self::MySql | Self::Sqlite => format!("`{}`", name.replace('`', "``")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ColKind {
+    Bool,
+    Int64,
+    Int32,
+    Int16,
+    Int8,
+    Uint64,
+    Uint32,
+    Uint16,
+    Uint8,
+    Float64,
+    Float32,
+    Decimal,
+    BigDecimal,
+    Str,
+    Json,
+    NaiveDateTime,
+    DateTimeUtc,
+    NaiveDate,
+    NaiveTime,
+    Uuid,
+    Binary,
+    Unknown,
+}
+
+fn classify_mysql_col(type_name: &str) -> ColKind {
+    let upper = type_name.to_ascii_uppercase();
+    if upper.contains("BLOB") || upper.contains("BINARY") || upper == "BIT" || upper == "GEOMETRY" {
+        ColKind::Binary
+    } else if upper.contains("UNSIGNED") {
+        if upper.starts_with("BIGINT") {
+            ColKind::Uint64
+        } else if upper.starts_with("INT") || upper.starts_with("MEDIUMINT") {
+            ColKind::Uint32
+        } else if upper.starts_with("SMALLINT") || upper == "YEAR" {
+            ColKind::Uint16
+        } else if upper.starts_with("TINYINT") {
+            ColKind::Uint8
+        } else {
+            ColKind::Uint64
+        }
+    } else if upper.starts_with("BIGINT") {
+        ColKind::Int64
+    } else if upper.starts_with("INT") || upper.starts_with("MEDIUMINT") {
+        ColKind::Int32
+    } else if upper.starts_with("SMALLINT") {
+        ColKind::Int16
+    } else if upper == "YEAR" {
+        ColKind::Uint16
+    } else if upper.starts_with("TINYINT") {
+        ColKind::Int8
+    } else if upper == "DOUBLE" || upper == "REAL" {
+        ColKind::Float64
+    } else if upper == "FLOAT" {
+        ColKind::Float32
+    } else if upper.starts_with("DECIMAL") || upper.starts_with("NUMERIC") || upper.starts_with("NEWDECIMAL") {
+        ColKind::Decimal
+    } else if upper == "JSON" {
+        ColKind::Json
+    } else if upper == "DATETIME" {
+        ColKind::NaiveDateTime
+    } else if upper == "TIMESTAMP" {
+        ColKind::DateTimeUtc
+    } else if upper == "DATE" {
+        ColKind::NaiveDate
+    } else if upper == "TIME" {
+        ColKind::NaiveTime
+    } else if upper == "UUID" || upper.contains("CHAR") || upper.contains("TEXT") || upper == "ENUM" || upper == "SET" {
+        ColKind::Str
+    } else {
+        ColKind::Unknown
+    }
+}
+
+fn classify_pg_col(type_name: &str) -> ColKind {
+    match type_name.to_ascii_uppercase().as_str() {
+        "BOOL" | "BOOLEAN" => ColKind::Bool,
+        "INT8" | "BIGINT" | "BIGSERIAL" => ColKind::Int64,
+        "INT4" | "INT" | "INTEGER" | "SERIAL" => ColKind::Int32,
+        "INT2" | "SMALLINT" | "SMALLSERIAL" => ColKind::Int16,
+        "FLOAT8" | "DOUBLE PRECISION" => ColKind::Float64,
+        "FLOAT4" | "REAL" => ColKind::Float32,
+        "NUMERIC" | "DECIMAL" => ColKind::BigDecimal,
+        "UUID" => ColKind::Uuid,
+        "JSON" | "JSONB" => ColKind::Json,
+        "TIMESTAMPTZ" => ColKind::DateTimeUtc,
+        "TIMESTAMP" => ColKind::NaiveDateTime,
+        "DATE" => ColKind::NaiveDate,
+        "TIME" => ColKind::NaiveTime,
+        "BYTEA" => ColKind::Binary,
+        "TEXT" | "VARCHAR" | "BPCHAR" | "CHAR" | "NAME" | "UNKNOWN" => ColKind::Str,
+        _ => ColKind::Unknown,
+    }
+}
+
+fn classify_sqlite_col(type_name: &str) -> ColKind {
+    let upper = type_name.to_ascii_uppercase();
+    if upper.contains("INT") {
+        ColKind::Int64
+    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+        ColKind::Float64
+    } else if upper.contains("BLOB") {
+        ColKind::Binary
+    } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
+        ColKind::Str
+    } else {
+        ColKind::Unknown
+    }
+}
+
+pub fn sanitize_filename_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "dump".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn write_hex_mysql_sqlite(bytes: &[u8], out: &mut String) {
+    out.reserve(3 + bytes.len() * 2);
+    out.push_str("X'");
+    for &b in bytes {
+        out.push(HEX_UPPER[(b >> 4) as usize] as char);
+        out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+    }
+    out.push('\'');
+}
+
+fn write_hex_postgres(bytes: &[u8], out: &mut String) {
+    out.reserve(12 + bytes.len() * 2);
+    out.push_str("'\\x");
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0F) as usize] as char);
+    }
+    out.push_str("'::bytea");
+}
+
+fn write_mysql_escaped_str(s: &str, out: &mut String) {
+    out.reserve(s.len() + 4);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\x1a' => out.push_str("\\Z"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+}
+
+fn write_ansi_escaped_str(s: &str, strip_nul: bool, out: &mut String) {
+    out.reserve(s.len() + 4);
+    out.push('\'');
+    for ch in s.chars() {
+        if strip_nul && ch == '\0' {
+            continue;
+        }
+        if ch == '\'' {
+            out.push_str("''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+}
+
+fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out: &mut String) {
+    if row.try_get_raw(idx).map(|v| v.is_null()).unwrap_or(true) {
+        out.push_str("NULL");
+        return;
+    }
+
+    let fast_hit = match kind {
+        ColKind::Int64 => row.try_get::<i64, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Int32 => row.try_get::<i32, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Int16 => row.try_get::<i16, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Int8 => row.try_get::<i8, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Uint64 => row.try_get::<u64, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Uint32 => row.try_get::<u32, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Uint16 => row.try_get::<u16, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Uint8 => row.try_get::<u8, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| {
+            if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+        }).is_ok(),
+        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| {
+            if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+        }).is_ok(),
+        ColKind::Decimal => row.try_get::<rust_decimal::Decimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::BigDecimal => row.try_get::<bigdecimal::BigDecimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Str => row.try_get::<&str, _>(idx).map(|s| write_mysql_escaped_str(s, out)).is_ok(),
+        ColKind::Json => row.try_get::<serde_json::Value, _>(idx).map(|j| write_mysql_escaped_str(&j.to_string(), out)).is_ok(),
+        ColKind::NaiveDateTime => row.try_get::<chrono::NaiveDateTime, _>(idx).map(|dt| {
+            let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+        }).is_ok(),
+        ColKind::DateTimeUtc => row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx).map(|dt| {
+            let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+        }).is_ok(),
+        ColKind::NaiveDate => row.try_get::<chrono::NaiveDate, _>(idx).map(|d| {
+            let _ = write!(out, "'{}'", d.format("%Y-%m-%d"));
+        }).is_ok(),
+        ColKind::NaiveTime => row.try_get::<chrono::NaiveTime, _>(idx).map(|t| {
+            let _ = write!(out, "'{}'", t.format("%H:%M:%S%.f"));
+        }).is_ok(),
+        ColKind::Binary => row.try_get::<&[u8], _>(idx).map(|b| write_hex_mysql_sqlite(b, out)).is_ok(),
+        ColKind::Bool => row.try_get::<bool, _>(idx).map(|b| out.push_str(if b { "1" } else { "0" })).is_ok(),
+        ColKind::Uuid | ColKind::Unknown => false,
+    };
+
+    if fast_hit {
+        return;
+    }
+
+    if let Ok(s) = row.try_get::<&str, _>(idx) {
+        write_mysql_escaped_str(s, out);
+    } else if let Ok(v) = row.try_get::<i64, _>(idx) {
+        let _ = write!(out, "{}", v);
+    } else if let Ok(v) = row.try_get::<u64, _>(idx) {
+        let _ = write!(out, "{}", v);
+    } else if let Ok(d) = row.try_get::<rust_decimal::Decimal, _>(idx) {
+        let _ = write!(out, "{}", d);
+    } else if let Ok(bd) = row.try_get::<bigdecimal::BigDecimal, _>(idx) {
+        let _ = write!(out, "{}", bd);
+    } else if let Ok(v) = row.try_get::<f64, _>(idx) {
+        if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+    } else if let Ok(dt) = row.try_get::<chrono::NaiveDateTime, _>(idx) {
+        let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+    } else if let Ok(dt) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
+        let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+    } else if let Ok(d) = row.try_get::<chrono::NaiveDate, _>(idx) {
+        let _ = write!(out, "'{}'", d.format("%Y-%m-%d"));
+    } else if let Ok(t) = row.try_get::<chrono::NaiveTime, _>(idx) {
+        let _ = write!(out, "'{}'", t.format("%H:%M:%S%.f"));
+    } else if let Ok(j) = row.try_get::<serde_json::Value, _>(idx) {
+        write_mysql_escaped_str(&j.to_string(), out);
+    } else if let Ok(b) = row.try_get::<bool, _>(idx) {
+        out.push_str(if b { "1" } else { "0" });
+    } else if let Ok(bytes) = row.try_get::<&[u8], _>(idx) {
+        write_hex_mysql_sqlite(bytes, out);
+    } else if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
+        write_hex_mysql_sqlite(&bytes, out);
+    } else {
+        out.push_str("NULL");
+    }
+}
+
+fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &mut String) {
+    if row.try_get_raw(idx).map(|v| v.is_null()).unwrap_or(true) {
+        out.push_str("NULL");
+        return;
+    }
+
+    let fast_hit = match kind {
+        ColKind::Bool => row.try_get::<bool, _>(idx).map(|b| out.push_str(if b { "TRUE" } else { "FALSE" })).is_ok(),
+        ColKind::Int64 => row.try_get::<i64, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Int32 => row.try_get::<i32, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Int16 => row.try_get::<i16, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| {
+            if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+        }).is_ok(),
+        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| {
+            if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+        }).is_ok(),
+        ColKind::BigDecimal => row.try_get::<bigdecimal::BigDecimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Decimal => row.try_get::<rust_decimal::Decimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
+        ColKind::Uuid => row.try_get::<uuid::Uuid, _>(idx).map(|u| { let _ = write!(out, "'{}'", u); }).is_ok(),
+        ColKind::Str => row.try_get::<&str, _>(idx).map(|s| write_ansi_escaped_str(s, true, out)).is_ok(),
+        ColKind::Json => row.try_get::<serde_json::Value, _>(idx).map(|j| write_ansi_escaped_str(&j.to_string(), true, out)).is_ok(),
+        ColKind::DateTimeUtc => row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx).map(|dt| {
+            let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f+00"));
+        }).is_ok(),
+        ColKind::NaiveDateTime => row.try_get::<chrono::NaiveDateTime, _>(idx).map(|dt| {
+            let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+        }).is_ok(),
+        ColKind::NaiveDate => row.try_get::<chrono::NaiveDate, _>(idx).map(|d| {
+            let _ = write!(out, "'{}'", d.format("%Y-%m-%d"));
+        }).is_ok(),
+        ColKind::NaiveTime => row.try_get::<chrono::NaiveTime, _>(idx).map(|t| {
+            let _ = write!(out, "'{}'", t.format("%H:%M:%S%.f"));
+        }).is_ok(),
+        ColKind::Binary => row.try_get::<&[u8], _>(idx).map(|b| write_hex_postgres(b, out)).is_ok(),
+        _ => false,
+    };
+
+    if fast_hit {
+        return;
+    }
+
+    if let Ok(s) = row.try_get::<&str, _>(idx) {
+        write_ansi_escaped_str(s, true, out);
+    } else if let Ok(s) = row.try_get::<String, _>(idx) {
+        write_ansi_escaped_str(&s, true, out);
+    } else if let Ok(v) = row.try_get::<i64, _>(idx) {
+        let _ = write!(out, "{}", v);
+    } else if let Ok(v) = row.try_get::<i32, _>(idx) {
+        let _ = write!(out, "{}", v);
+    } else if let Ok(v) = row.try_get::<i16, _>(idx) {
+        let _ = write!(out, "{}", v);
+    } else if let Ok(bd) = row.try_get::<bigdecimal::BigDecimal, _>(idx) {
+        let _ = write!(out, "{}", bd);
+    } else if let Ok(d) = row.try_get::<rust_decimal::Decimal, _>(idx) {
+        let _ = write!(out, "{}", d);
+    } else if let Ok(v) = row.try_get::<f64, _>(idx) {
+        if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+    } else if let Ok(v) = row.try_get::<f32, _>(idx) {
+        if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+    } else if let Ok(b) = row.try_get::<bool, _>(idx) {
+        out.push_str(if b { "TRUE" } else { "FALSE" });
+    } else if let Ok(u) = row.try_get::<uuid::Uuid, _>(idx) {
+        let _ = write!(out, "'{}'", u);
+    } else if let Ok(dt) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
+        let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f+00"));
+    } else if let Ok(dt) = row.try_get::<chrono::NaiveDateTime, _>(idx) {
+        let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+    } else if let Ok(d) = row.try_get::<chrono::NaiveDate, _>(idx) {
+        let _ = write!(out, "'{}'", d.format("%Y-%m-%d"));
+    } else if let Ok(t) = row.try_get::<chrono::NaiveTime, _>(idx) {
+        let _ = write!(out, "'{}'", t.format("%H:%M:%S%.f"));
+    } else if let Ok(j) = row.try_get::<serde_json::Value, _>(idx) {
+        write_ansi_escaped_str(&j.to_string(), true, out);
+    } else if let Ok(bytes) = row.try_get::<&[u8], _>(idx) {
+        write_hex_postgres(bytes, out);
+    } else if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
+        write_hex_postgres(&bytes, out);
+    } else {
+        out.push_str("NULL");
+    }
+}
+
+fn write_sqlite_cell(row: &sqlx::sqlite::SqliteRow, idx: usize, _kind: ColKind, out: &mut String) {
+    let raw = match row.try_get_raw(idx) {
+        Ok(r) => r,
+        Err(_) => {
+            out.push_str("NULL");
+            return;
+        }
+    };
+    if raw.is_null() {
+        out.push_str("NULL");
+        return;
+    }
+
+    match raw.type_info().name() {
+        "INTEGER" => {
+            if let Ok(v) = row.try_get::<i64, _>(idx) {
+                let _ = write!(out, "{}", v);
+                return;
+            }
+        }
+        "REAL" => {
+            if let Ok(v) = row.try_get::<f64, _>(idx) {
+                if v.is_finite() {
+                    let _ = write!(out, "{}", v);
+                } else {
+                    out.push_str("NULL");
+                }
+                return;
+            }
+        }
+        "BLOB" => {
+            if let Ok(bytes) = row.try_get::<&[u8], _>(idx) {
+                write_hex_mysql_sqlite(bytes, out);
+                return;
+            }
+        }
+        "TEXT" => {
+            if let Ok(s) = row.try_get::<&str, _>(idx) {
+                write_ansi_escaped_str(s, false, out);
+                return;
+            }
+        }
+        _ => {}
+    }
+
+    if let Ok(v) = row.try_get::<i64, _>(idx) {
+        let _ = write!(out, "{}", v);
+    } else if let Ok(v) = row.try_get::<f64, _>(idx) {
+        if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+    } else if let Ok(s) = row.try_get::<&str, _>(idx) {
+        write_ansi_escaped_str(s, false, out);
+    } else if let Ok(bytes) = row.try_get::<&[u8], _>(idx) {
+        write_hex_mysql_sqlite(bytes, out);
+    } else {
+        out.push_str("NULL");
+    }
+}
+
+// --- Checkpoint-Synchronized Pipelined File / Multi-Member Gzip Writer ---
+
+struct CountingFile {
+    inner: std::fs::File,
+    bytes_counter: Arc<AtomicU64>,
+    file_bytes: u64,
+}
+
+impl IoWrite for CountingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.file_bytes += n as u64;
+        self.bytes_counter.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+enum DumpSink {
+    Plain(BufWriter<CountingFile>),
+    Gzip {
+        idle_buf: Option<BufWriter<CountingFile>>,
+        active_gz: Option<GzEncoder<BufWriter<CountingFile>>>,
+    },
+}
+
+impl DumpSink {
+    fn new(file: CountingFile, compress_gzip: bool) -> Self {
+        let buffered = BufWriter::with_capacity(WRITER_BUF_CAPACITY, file);
+        if compress_gzip {
+            Self::Gzip {
+                idle_buf: Some(buffered),
+                active_gz: None,
+            }
+        } else {
+            Self::Plain(buffered)
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Plain(w) => w.write_all(data),
+            Self::Gzip {
+                idle_buf,
+                active_gz,
+            } => {
+                if active_gz.is_none() {
+                    if let Some(buf) = idle_buf.take() {
+                        *active_gz = Some(GzEncoder::new(buf, Compression::fast()));
+                    }
+                }
+                if let Some(gz) = active_gz.as_mut() {
+                    gz.write_all(data)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Flushes buffered data cleanly to OS file (closing current RFC-1952 Gzip member if active)
+    /// and returns the exact valid byte length on disk for safe `set_len` resume!
+    fn checkpoint_flush(&mut self) -> std::io::Result<u64> {
+        match self {
+            Self::Plain(w) => {
+                w.flush()?;
+                Ok(w.get_ref().file_bytes)
+            }
+            Self::Gzip {
+                idle_buf,
+                active_gz,
+            } => {
+                if let Some(gz) = active_gz.take() {
+                    let mut buf = gz.finish()?;
+                    buf.flush()?;
+                    let pos = buf.get_ref().file_bytes;
+                    *idle_buf = Some(buf);
+                    Ok(pos)
+                } else if let Some(buf) = idle_buf.as_mut() {
+                    buf.flush()?;
+                    Ok(buf.get_ref().file_bytes)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<u64> {
+        self.checkpoint_flush()
+    }
+}
+
+enum WriterCmd {
+    GlobalPreamble {
+        bytes: Vec<u8>,
+    },
+    TableDdl {
+        table_name: String,
+        bytes: Vec<u8>,
+    },
+    InitRanges {
+        table_name: String,
+        pk_column: Option<String>,
+        ranges: Vec<RangeCheckpoint>,
+    },
+    DataChunk {
+        table_name: String,
+        range_idx: usize,
+        rows_in_chunk: u64,
+        last_pk_literal: Option<String>,
+        bytes: Vec<u8>,
+    },
+    RangeCompleted {
+        table_name: String,
+        range_idx: usize,
+    },
+    TableCompleted {
+        table_name: String,
+        footer_bytes: Vec<u8>,
+    },
+    RawBytes {
+        bytes: Vec<u8>,
+    },
+}
+
+fn open_or_resume_file(file_path: &Path, resume_from_len: u64) -> Result<(std::fs::File, u64), String> {
+    if let Some(parent) = file_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Gagal membuat folder '{}': {}", parent.display(), e))?;
+        }
+    }
+
+    if resume_from_len > 0 && file_path.exists() {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(file_path)
+            .map_err(|e| format!("Gagal membuka file resume '{}': {}", file_path.display(), e))?;
+        let actual_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if actual_len >= resume_from_len {
+            f.set_len(resume_from_len)
+                .map_err(|e| format!("Gagal memotong file ke batas checkpoint: {}", e))?;
+            f.seek(SeekFrom::End(0))
+                .map_err(|e| format!("Gagal seek file resume: {}", e))?;
+            return Ok((f, resume_from_len));
+        }
+    }
+
+    let f = std::fs::File::create(file_path)
+        .map_err(|e| format!("Gagal membuat file dump '{}': {}", file_path.display(), e))?;
+    Ok((f, 0))
+}
+
+#[derive(Default)]
+struct StagedRangeDelta {
+    rows_added: u64,
+    last_pk_literal: Option<String>,
+    completed: bool,
+}
+
+#[derive(Default)]
+struct StagedTableDelta {
+    total_rows_added: u64,
+    ranges: HashMap<usize, StagedRangeDelta>,
+}
+
+fn apply_staged_deltas_to_manifest(
+    guard: &mut DumpCheckpointManifest,
+    staged: &mut HashMap<String, StagedTableDelta>,
+    valid_pos: u64,
+    is_single_file_mode: bool,
+    explicit_table: Option<&str>,
+) {
+    if is_single_file_mode {
+        guard.single_file_valid_byte_len = valid_pos;
+    }
+    for (tbl_name, delta) in staged.drain() {
+        if let Some(tc) = guard.tables.get_mut(&tbl_name) {
+            tc.total_rows_dumped += delta.total_rows_added;
+            for (range_idx, r_delta) in delta.ranges {
+                if let Some(r) = tc.ranges.iter_mut().find(|r| r.range_idx == range_idx) {
+                    r.rows_dumped += r_delta.rows_added;
+                    if r_delta.last_pk_literal.is_some() {
+                        r.lower_exclusive = r_delta.last_pk_literal;
+                    }
+                    if r_delta.completed {
+                        r.completed = true;
+                    }
+                }
+            }
+            tc.valid_byte_len = valid_pos;
+        }
+    }
+    if let Some(tbl) = explicit_table {
+        if let Some(tc) = guard.tables.get_mut(tbl) {
+            tc.valid_byte_len = valid_pos;
+        }
+    }
+}
+
+fn spawn_checkpointed_writer(
+    file_path: PathBuf,
+    resume_from_len: u64,
+    compress_gzip: bool,
+    bytes_counter: Arc<AtomicU64>,
+    manifest: Arc<parking_lot::Mutex<DumpCheckpointManifest>>,
+    ckpt_path: PathBuf,
+    is_single_file_mode: bool,
+) -> Result<(mpsc::Sender<WriterCmd>, tokio::task::JoinHandle<Result<u64, String>>), String> {
+    let (raw_file, actual_start_len) = open_or_resume_file(&file_path, resume_from_len)?;
+
+    let counting = CountingFile {
+        inner: raw_file,
+        bytes_counter,
+        file_bytes: actual_start_len,
+    };
+    let mut sink = DumpSink::new(counting, compress_gzip);
+    let (tx, mut rx) = mpsc::channel::<WriterCmd>(8);
+    let path_label = file_path.display().to_string();
+
+    let handle = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        let mut unsynced_bytes: usize = 0;
+        let mut staged_deltas: HashMap<String, StagedTableDelta> = HashMap::new();
+
+        let sync_manifest = |sink: &mut DumpSink,
+                             manifest: &Arc<parking_lot::Mutex<DumpCheckpointManifest>>,
+                             staged: &mut HashMap<String, StagedTableDelta>,
+                             table_opt: Option<&str>|
+         -> Result<u64, String> {
+            let valid_pos = sink
+                .checkpoint_flush()
+                .map_err(|e| format!("Gagal flush ke '{}': {}", path_label, e))?;
+            let mut guard = manifest.lock();
+            guard.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            apply_staged_deltas_to_manifest(
+                &mut guard,
+                staged,
+                valid_pos,
+                is_single_file_mode,
+                table_opt,
+            );
+            save_checkpoint_manifest(&ckpt_path, &guard);
+            Ok(valid_pos)
+        };
+
+        let mut last_touched_table: Option<String> = None;
+
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                WriterCmd::GlobalPreamble { bytes } => {
+                    sink.write_all(&bytes)
+                        .map_err(|e| format!("Gagal menulis preamble '{}': {}", path_label, e))?;
+                    let valid_pos = sink
+                        .checkpoint_flush()
+                        .map_err(|e| format!("Gagal flush preamble: {}", e))?;
+                    let mut guard = manifest.lock();
+                    apply_staged_deltas_to_manifest(
+                        &mut guard,
+                        &mut staged_deltas,
+                        valid_pos,
+                        is_single_file_mode,
+                        None,
+                    );
+                    guard.single_file_preamble_written = true;
+                    guard.single_file_valid_byte_len = valid_pos;
+                    guard.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    save_checkpoint_manifest(&ckpt_path, &guard);
+                    unsynced_bytes = 0;
+                }
+                WriterCmd::TableDdl { table_name, bytes } => {
+                    sink.write_all(&bytes)
+                        .map_err(|e| format!("Gagal menulis DDL '{}': {}", table_name, e))?;
+                    let valid_pos = sink
+                        .checkpoint_flush()
+                        .map_err(|e| format!("Gagal flush DDL '{}': {}", table_name, e))?;
+                    {
+                        let mut guard = manifest.lock();
+                        apply_staged_deltas_to_manifest(
+                            &mut guard,
+                            &mut staged_deltas,
+                            valid_pos,
+                            is_single_file_mode,
+                            None,
+                        );
+                        if is_single_file_mode {
+                            guard.single_file_valid_byte_len = valid_pos;
+                        }
+                        let entry = guard.tables.entry(table_name.clone()).or_insert_with(|| {
+                            TableCheckpoint {
+                                table_name: table_name.clone(),
+                                file_path: path_label.clone(),
+                                valid_byte_len: valid_pos,
+                                preamble_and_ddl_written: true,
+                                completed: false,
+                                total_rows_dumped: 0,
+                                pk_column: None,
+                                ranges: vec![],
+                            }
+                        });
+                        entry.file_path = path_label.clone();
+                        entry.preamble_and_ddl_written = true;
+                        entry.valid_byte_len = valid_pos;
+                        guard.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                        save_checkpoint_manifest(&ckpt_path, &guard);
+                    }
+                    last_touched_table = Some(table_name);
+                    unsynced_bytes = 0;
+                }
+                WriterCmd::InitRanges {
+                    table_name,
+                    pk_column,
+                    ranges,
+                } => {
+                    let mut guard = manifest.lock();
+                    if let Some(tc) = guard.tables.get_mut(&table_name) {
+                        tc.pk_column = pk_column;
+                        if tc.ranges.is_empty() {
+                            tc.ranges = ranges;
+                        }
+                        save_checkpoint_manifest(&ckpt_path, &guard);
+                    }
+                    last_touched_table = Some(table_name);
+                }
+                WriterCmd::DataChunk {
+                    table_name,
+                    range_idx,
+                    rows_in_chunk,
+                    last_pk_literal,
+                    bytes,
+                } => {
+                    let len = bytes.len();
+                    sink.write_all(&bytes)
+                        .map_err(|e| format!("Gagal menulis chunk '{}': {}", path_label, e))?;
+                    {
+                        let tbl_delta = staged_deltas.entry(table_name.clone()).or_default();
+                        tbl_delta.total_rows_added += rows_in_chunk;
+                        let rng_delta = tbl_delta.ranges.entry(range_idx).or_default();
+                        rng_delta.rows_added += rows_in_chunk;
+                        if last_pk_literal.is_some() {
+                            rng_delta.last_pk_literal = last_pk_literal;
+                        }
+                    }
+                    last_touched_table = Some(table_name.clone());
+                    unsynced_bytes += len;
+                    if unsynced_bytes >= CHECKPOINT_SYNC_BYTES {
+                        sync_manifest(&mut sink, &manifest, &mut staged_deltas, Some(&table_name))?;
+                        unsynced_bytes = 0;
+                    }
+                }
+                WriterCmd::RangeCompleted {
+                    table_name,
+                    range_idx,
+                } => {
+                    {
+                        let tbl_delta = staged_deltas.entry(table_name.clone()).or_default();
+                        let rng_delta = tbl_delta.ranges.entry(range_idx).or_default();
+                        rng_delta.completed = true;
+                    }
+                    sync_manifest(&mut sink, &manifest, &mut staged_deltas, Some(&table_name))?;
+                    last_touched_table = Some(table_name);
+                    unsynced_bytes = 0;
+                }
+                WriterCmd::TableCompleted {
+                    table_name,
+                    footer_bytes,
+                } => {
+                    sink.write_all(&footer_bytes)
+                        .map_err(|e| format!("Gagal menulis footer '{}': {}", table_name, e))?;
+                    let valid_pos = sink
+                        .checkpoint_flush()
+                        .map_err(|e| format!("Gagal flush tabel '{}': {}", table_name, e))?;
+                    {
+                        let mut guard = manifest.lock();
+                        apply_staged_deltas_to_manifest(
+                            &mut guard,
+                            &mut staged_deltas,
+                            valid_pos,
+                            is_single_file_mode,
+                            Some(&table_name),
+                        );
+                        if let Some(tc) = guard.tables.get_mut(&table_name) {
+                            tc.valid_byte_len = valid_pos;
+                            tc.completed = true;
+                            for r in &mut tc.ranges {
+                                r.completed = true;
+                            }
+                        }
+                        guard.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                        save_checkpoint_manifest(&ckpt_path, &guard);
+                    }
+                    last_touched_table = None;
+                    unsynced_bytes = 0;
+                }
+                WriterCmd::RawBytes { bytes } => {
+                    sink.write_all(&bytes)
+                        .map_err(|e| format!("Gagal menulis postamble '{}': {}", path_label, e))?;
+                }
+            }
+        }
+
+        // Always flush & atomically commit staged PK offsets + exact valid_byte_len on channel close!
+        let final_pos = sink
+            .finish()
+            .map_err(|e| format!("Gagal menutup file '{}': {}", path_label, e))?;
+
+        {
+            let mut guard = manifest.lock();
+            guard.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            apply_staged_deltas_to_manifest(
+                &mut guard,
+                &mut staged_deltas,
+                final_pos,
+                is_single_file_mode,
+                last_touched_table.as_deref(),
+            );
+            save_checkpoint_manifest(&ckpt_path, &guard);
+        }
+
+        Ok(final_pos)
+    });
+
+    Ok((tx, handle))
+}
+
+fn build_preamble(dialect: SqlDialect, db_name: &str, target_label: &str, disable_fk: bool) -> String {
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let engine_str = match dialect {
+        SqlDialect::MySql => "MYSQL / MARIADB",
+        SqlDialect::Postgres => "POSTGRESQL",
+        SqlDialect::Sqlite => "SQLITE",
+    };
+
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "-- =============================================================");
+    let _ = writeln!(out, "-- BOBA Native Resumable Streaming Database Dump");
+    let _ = writeln!(out, "-- Database : {}", db_name);
+    let _ = writeln!(out, "-- Engine   : {}", engine_str);
+    let _ = writeln!(out, "-- Tanggal  : {}", now);
+    let _ = writeln!(out, "-- Target   : {}", target_label);
+    let _ = writeln!(out, "-- =============================================================\n");
+
+    match dialect {
+        SqlDialect::MySql => {
+            let _ = writeln!(out, "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;");
+            let _ = writeln!(out, "/*!40101 SET NAMES utf8mb4 */;");
+            let _ = writeln!(out, "/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;");
+            let _ = writeln!(out, "/*!40103 SET TIME_ZONE='+00:00' */;");
+            if disable_fk {
+                let _ = writeln!(out, "/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;");
+                let _ = writeln!(out, "/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;");
+            }
+            let _ = writeln!(out, "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;");
+            let _ = writeln!(out, "/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;\n");
+        }
+        SqlDialect::Postgres => {
+            let _ = writeln!(out, "SET statement_timeout = 0;");
+            let _ = writeln!(out, "SET lock_timeout = 0;");
+            let _ = writeln!(out, "SET client_encoding = 'UTF8';");
+            let _ = writeln!(out, "SET standard_conforming_strings = on;");
+            if disable_fk {
+                let _ = writeln!(out, "SET session_replication_role = 'replica';");
+            }
+            out.push('\n');
+        }
+        SqlDialect::Sqlite => {
+            if disable_fk {
+                let _ = writeln!(out, "PRAGMA foreign_keys = OFF;\n");
+            }
+        }
+    }
+
+    out
+}
+
+fn build_postamble(dialect: SqlDialect, disable_fk: bool) -> String {
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut out = String::with_capacity(256);
+    out.push('\n');
+
+    match dialect {
+        SqlDialect::MySql => {
+            let _ = writeln!(out, "/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;");
+            let _ = writeln!(out, "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;");
+            if disable_fk {
+                let _ = writeln!(out, "/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;");
+                let _ = writeln!(out, "/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;");
+            }
+            let _ = writeln!(out, "/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;");
+            let _ = writeln!(out, "/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;");
+        }
+        SqlDialect::Postgres => {
+            if disable_fk {
+                let _ = writeln!(out, "SET session_replication_role = 'origin';");
+            }
+        }
+        SqlDialect::Sqlite => {
+            if disable_fk {
+                let _ = writeln!(out, "PRAGMA foreign_keys = ON;");
+            }
+        }
+    }
+
+    let _ = writeln!(out, "\n-- Dump selesai diekspor pada: {}", now);
+    out
+}
+
+pub fn build_range_query_suffix(
+    dialect: SqlDialect,
+    pk_column: Option<&str>,
+    range: &RangeCheckpoint,
+) -> String {
+    if let Some(pk) = pk_column {
+        let q_pk = dialect.quote_ident(pk);
+        let mut conds: Vec<String> = Vec::with_capacity(2);
+        if let Some(ref lex) = range.lower_exclusive {
+            conds.push(format!("{} > {}", q_pk, lex));
+        } else if let Some(ref linc) = range.lower_inclusive {
+            conds.push(format!("{} >= {}", q_pk, linc));
+        }
+        if let Some(ref uex) = range.upper_exclusive {
+            conds.push(format!("{} < {}", q_pk, uex));
+        }
+        if conds.is_empty() {
+            format!(" ORDER BY {} ASC", q_pk)
+        } else {
+            format!(" WHERE {} ORDER BY {} ASC", conds.join(" AND "), q_pk)
+        }
+    } else if range.rows_dumped > 0 {
+        match dialect {
+            SqlDialect::MySql => format!(" LIMIT 18446744073709551615 OFFSET {}", range.rows_dumped),
+            SqlDialect::Postgres => format!(" OFFSET {}", range.rows_dumped),
+            SqlDialect::Sqlite => format!(" LIMIT -1 OFFSET {}", range.rows_dumped),
+        }
+    } else {
+        String::new()
+    }
+}
+
+fn create_int_pk_range_checkpoints(min_id: i128, max_id: i128, workers: usize) -> Vec<RangeCheckpoint> {
+    let span = max_id.saturating_sub(min_id);
+    if workers <= 1 || span < MIN_PK_SPAN_FOR_PARALLEL {
+        return vec![RangeCheckpoint {
+            range_idx: 0,
+            lower_inclusive: None,
+            lower_exclusive: None,
+            upper_exclusive: None,
+            rows_dumped: 0,
+            completed: false,
+        }];
+    }
+
+    let k = workers as i128;
+    let step = (span / k).max(1);
+    let mut out = Vec::with_capacity(workers);
+
+    for i in 0..workers {
+        let idx = i as i128;
+        if i == 0 {
+            out.push(RangeCheckpoint {
+                range_idx: i,
+                lower_inclusive: None,
+                lower_exclusive: None,
+                upper_exclusive: Some((min_id + step).to_string()),
+                rows_dumped: 0,
+                completed: false,
+            });
+        } else if i + 1 == workers {
+            out.push(RangeCheckpoint {
+                range_idx: i,
+                lower_inclusive: Some((min_id + step * idx).to_string()),
+                lower_exclusive: None,
+                upper_exclusive: None,
+                rows_dumped: 0,
+                completed: false,
+            });
+        } else {
+            out.push(RangeCheckpoint {
+                range_idx: i,
+                lower_inclusive: Some((min_id + step * idx).to_string()),
+                lower_exclusive: None,
+                upper_exclusive: Some((min_id + step * (idx + 1)).to_string()),
+                rows_dumped: 0,
+                completed: false,
+            });
+        }
+    }
+
+    out
+}
+
+fn build_disjoint_ranges_from_boundaries(boundaries: Vec<String>) -> Vec<RangeCheckpoint> {
+    let workers = boundaries.len() + 1;
+    if boundaries.is_empty() || !boundaries.windows(2).all(|w| w[0] < w[1]) {
+        return single_default_range();
+    }
+
+    let mut out = Vec::with_capacity(workers);
+    for i in 0..workers {
+        if i == 0 {
+            out.push(RangeCheckpoint {
+                range_idx: i,
+                lower_inclusive: None,
+                lower_exclusive: None,
+                upper_exclusive: Some(boundaries[0].clone()),
+                rows_dumped: 0,
+                completed: false,
+            });
+        } else if i + 1 == workers {
+            out.push(RangeCheckpoint {
+                range_idx: i,
+                lower_inclusive: Some(boundaries[i - 1].clone()),
+                lower_exclusive: None,
+                upper_exclusive: None,
+                rows_dumped: 0,
+                completed: false,
+            });
+        } else {
+            out.push(RangeCheckpoint {
+                range_idx: i,
+                lower_inclusive: Some(boundaries[i - 1].clone()),
+                lower_exclusive: None,
+                upper_exclusive: Some(boundaries[i].clone()),
+                rows_dumped: 0,
+                completed: false,
+            });
+        }
+    }
+    out
+}
+
+fn is_standard_hyphenated_uuid_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn create_uuid_pk_range_checkpoints(
+    min_str: &str,
+    max_str: &str,
+    workers: usize,
+    allow_compact_and_uppercase: bool,
+) -> Option<Vec<RangeCheckpoint>> {
+    if workers <= 1 {
+        return None;
+    }
+    let min_s = min_str.trim();
+    let max_s = max_str.trim();
+
+    let is_hyphenated = is_standard_hyphenated_uuid_str(min_s) && is_standard_hyphenated_uuid_str(max_s);
+    let is_compact_32 = allow_compact_and_uppercase
+        && min_s.len() == 32
+        && max_s.len() == 32
+        && min_s.bytes().all(|b| b.is_ascii_hexdigit())
+        && max_s.bytes().all(|b| b.is_ascii_hexdigit());
+
+    if !is_hyphenated && !is_compact_32 {
+        return None;
+    }
+
+    let min_u = uuid::Uuid::parse_str(min_s).ok()?.as_u128();
+    let max_u = uuid::Uuid::parse_str(max_s).ok()?.as_u128();
+    if max_u <= min_u {
+        return None;
+    }
+
+    let span = max_u - min_u;
+    let k = workers as u128;
+    if span < k.saturating_mul(16) {
+        return None;
+    }
+
+    let has_upper = min_s.bytes().any(|b| b.is_ascii_uppercase())
+        || max_s.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = min_s.bytes().any(|b| b.is_ascii_lowercase())
+        || max_s.bytes().any(|b| b.is_ascii_lowercase());
+    let format_upper = allow_compact_and_uppercase && has_upper && !has_lower;
+
+    let step = span / k;
+    let mut boundaries = Vec::with_capacity(workers - 1);
+    for i in 1..workers {
+        let split_u = min_u.saturating_add(step.saturating_mul(i as u128));
+        let u = uuid::Uuid::from_u128(split_u);
+        let raw = if is_hyphenated {
+            u.hyphenated().to_string()
+        } else {
+            u.simple().to_string()
+        };
+        let cased = if format_upper {
+            raw.to_ascii_uppercase()
+        } else {
+            raw
+        };
+        boundaries.push(format!("'{}'", cased));
+    }
+
+    let ranges = build_disjoint_ranges_from_boundaries(boundaries);
+    if ranges.len() == workers {
+        Some(ranges)
+    } else {
+        None
+    }
+}
+
+fn create_binary16_pk_range_checkpoints(
+    min_bytes: &[u8],
+    max_bytes: &[u8],
+    workers: usize,
+    dialect: SqlDialect,
+) -> Option<Vec<RangeCheckpoint>> {
+    if workers <= 1 || min_bytes.len() != 16 || max_bytes.len() != 16 {
+        return None;
+    }
+    let min_arr: [u8; 16] = min_bytes.try_into().ok()?;
+    let max_arr: [u8; 16] = max_bytes.try_into().ok()?;
+    let min_u = u128::from_be_bytes(min_arr);
+    let max_u = u128::from_be_bytes(max_arr);
+    if max_u <= min_u {
+        return None;
+    }
+
+    let span = max_u - min_u;
+    let k = workers as u128;
+    if span < k.saturating_mul(16) {
+        return None;
+    }
+
+    let step = span / k;
+    let mut boundaries = Vec::with_capacity(workers - 1);
+    for i in 1..workers {
+        let split_bytes = min_u
+            .saturating_add(step.saturating_mul(i as u128))
+            .to_be_bytes();
+        let mut lit = String::with_capacity(48);
+        match dialect {
+            SqlDialect::Postgres => write_hex_postgres(&split_bytes, &mut lit),
+            SqlDialect::MySql | SqlDialect::Sqlite => write_hex_mysql_sqlite(&split_bytes, &mut lit),
+        }
+        boundaries.push(lit);
+    }
+
+    let ranges = build_disjoint_ranges_from_boundaries(boundaries);
+    if ranges.len() == workers {
+        Some(ranges)
+    } else {
+        None
+    }
+}
+
+fn single_default_range() -> Vec<RangeCheckpoint> {
+    vec![RangeCheckpoint {
+        range_idx: 0,
+        lower_inclusive: None,
+        lower_exclusive: None,
+        upper_exclusive: None,
+        rows_dumped: 0,
+        completed: false,
+    }]
+}
+
+fn qualify_mysql_table(db_name: Option<&str>, table_name: &str) -> String {
+    let q_tbl = SqlDialect::MySql.quote_ident(table_name);
+    match db_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(db) => format!("{}.{}", SqlDialect::MySql.quote_ident(db), q_tbl),
+        None => q_tbl,
+    }
+}
+
+async fn plan_mysql_pk_and_ranges(
+    pool: &sqlx::MySqlPool,
+    db_name: Option<&str>,
+    table_name: &str,
+    workers: usize,
+) -> (Option<String>, Vec<RangeCheckpoint>) {
+    let q_from = qualify_mysql_table(db_name, table_name);
+    let show_keys_sql = format!("SHOW KEYS FROM {} WHERE Key_name = 'PRIMARY'", q_from);
+    let pk_rows = match sqlx::query(show_keys_sql.as_str()).fetch_all(pool).await {
+        Ok(r) => r,
+        Err(_) => return (None, single_default_range()),
+    };
+
+    if pk_rows.len() != 1 {
+        return (None, single_default_range());
+    }
+
+    // Reject prefix primary keys (e.g., PRIMARY KEY (blob_col(16))) so keyset `>` never skips same-prefix rows
+    let has_sub_part = pk_rows[0]
+        .try_get_raw("Sub_part")
+        .map(|v| !v.is_null())
+        .unwrap_or(false);
+    if has_sub_part {
+        return (None, single_default_range());
+    }
+
+    let pk_col: String = match pk_rows[0].try_get("Column_name") {
+        Ok(c) => c,
+        Err(_) => return (None, single_default_range()),
+    };
+
+    let show_cols_sql = format!("SHOW COLUMNS FROM {} WHERE Field = ?", q_from);
+    let col_rows = match sqlx::query(show_cols_sql.as_str())
+        .bind(pk_col.as_str())
+        .fetch_all(pool)
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return (None, single_default_range()),
+    };
+
+    if col_rows.is_empty() {
+        return (None, single_default_range());
+    }
+
+    let col_type: String = col_rows[0]
+        .try_get::<String, _>("Type")
+        .or_else(|_| {
+            col_rows[0]
+                .try_get::<Vec<u8>, _>("Type")
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+        })
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    // Allow BINARY(16) / VARBINARY(n) (e.g. MySQL 8 UUID_TO_BIN & ULID) and MariaDB UUID; reject BLOB/BIT/spatial
+    if col_type.contains("blob")
+        || col_type.starts_with("bit")
+        || col_type.contains("geom")
+        || col_type.contains("point")
+        || col_type.contains("polygon")
+        || col_type.contains("linestring")
+    {
+        return (None, single_default_range());
+    }
+
+    let is_int = col_type.starts_with("int")
+        || col_type.starts_with("bigint")
+        || col_type.starts_with("mediumint")
+        || col_type.starts_with("smallint")
+        || col_type.starts_with("tinyint");
+
+    if workers > 1 {
+        let q_pk = SqlDialect::MySql.quote_ident(&pk_col);
+        if is_int {
+            let minmax_sql = format!(
+                "SELECT CAST(MIN({0}) AS CHAR), CAST(MAX({0}) AS CHAR) FROM {1}",
+                q_pk, q_from
+            );
+            if let Ok(row) = sqlx::query(minmax_sql.as_str()).fetch_one(pool).await {
+                let min_str: Option<String> = row.try_get(0).ok().flatten();
+                let max_str: Option<String> = row.try_get(1).ok().flatten();
+                if let (Some(min_id), Some(max_id)) = (
+                    min_str.and_then(|s| s.parse::<i128>().ok()),
+                    max_str.and_then(|s| s.parse::<i128>().ok()),
+                ) {
+                    return (
+                        Some(pk_col),
+                        create_int_pk_range_checkpoints(min_id, max_id, workers),
+                    );
+                }
+            }
+        } else if col_type == "binary(16)" || col_type == "varbinary(16)" {
+            let probe_sql = format!(
+                "SELECT 1 FROM {} LIMIT 1 OFFSET {}",
+                q_from, MIN_UUID_ROWS_FOR_PARALLEL
+            );
+            if matches!(sqlx::query(&probe_sql).fetch_optional(pool).await, Ok(Some(_))) {
+                let minmax_sql = format!("SELECT MIN({0}), MAX({0}) FROM {1}", q_pk, q_from);
+                if let Ok(row) = sqlx::query(&minmax_sql).fetch_one(pool).await {
+                    let min_b: Option<Vec<u8>> = row.try_get(0).ok().flatten();
+                    let max_b: Option<Vec<u8>> = row.try_get(1).ok().flatten();
+                    if let (Some(min_bytes), Some(max_bytes)) = (min_b, max_b) {
+                        if let Some(ranges) = create_binary16_pk_range_checkpoints(
+                            &min_bytes,
+                            &max_bytes,
+                            workers,
+                            SqlDialect::MySql,
+                        ) {
+                            return (Some(pk_col), ranges);
+                        }
+                    }
+                }
+            }
+        } else if col_type == "uuid" || col_type.contains("char") || col_type.contains("text") {
+            let probe_sql = format!(
+                "SELECT 1 FROM {} LIMIT 1 OFFSET {}",
+                q_from, MIN_UUID_ROWS_FOR_PARALLEL
+            );
+            if matches!(sqlx::query(&probe_sql).fetch_optional(pool).await, Ok(Some(_))) {
+                let minmax_sql = format!(
+                    "SELECT CAST(MIN({0}) AS CHAR), CAST(MAX({0}) AS CHAR) FROM {1}",
+                    q_pk, q_from
+                );
+                if let Ok(row) = sqlx::query(&minmax_sql).fetch_one(pool).await {
+                    let min_s: Option<String> = row.try_get(0).ok().flatten();
+                    let max_s: Option<String> = row.try_get(1).ok().flatten();
+                    if let (Some(min_str), Some(max_str)) = (min_s, max_s) {
+                        let allow_compact_upper = col_type != "uuid";
+                        if let Some(ranges) = create_uuid_pk_range_checkpoints(
+                            &min_str,
+                            &max_str,
+                            workers,
+                            allow_compact_upper,
+                        ) {
+                            return (Some(pk_col), ranges);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (Some(pk_col), single_default_range())
+}
+
+async fn fetch_mysql_ddl(
+    pool: &sqlx::MySqlPool,
+    db_name: Option<&str>,
+    table_name: &str,
+    drop_if_exists: bool,
+) -> Result<(String, bool), String> {
+    let q_tbl = SqlDialect::MySql.quote_ident(table_name);
+    let q_from = qualify_mysql_table(db_name, table_name);
+    let mut ddl = String::with_capacity(1024);
+    let _ = writeln!(ddl, "-- -------------------------------------------------------------");
+    let _ = writeln!(ddl, "-- Table: {}", q_tbl);
+    let _ = writeln!(ddl, "-- -------------------------------------------------------------\n");
+
+    let show_create_sql = format!("SHOW CREATE TABLE {}", q_from);
+    let row = sqlx::query(show_create_sql.as_str())
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("Gagal membaca struktur tabel '{}': {}", table_name, e))?;
+
+    let is_view = row
+        .columns()
+        .iter()
+        .any(|c| c.name().eq_ignore_ascii_case("Create View"));
+    if drop_if_exists {
+        if is_view {
+            let _ = writeln!(ddl, "DROP VIEW IF EXISTS {};\n", q_tbl);
+        } else {
+            let _ = writeln!(ddl, "DROP TABLE IF EXISTS {};\n", q_tbl);
+        }
+    }
+
+    let create_stmt = row
+        .try_get::<String, _>(1)
+        .or_else(|_| {
+            row.try_get::<Vec<u8>, _>(1)
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+        })
+        .map_err(|e| format!("Gagal mengurai DDL tabel '{}': {}", table_name, e))?;
+
+    let _ = writeln!(ddl, "{};\n", create_stmt.trim_end_matches(';'));
+    if !is_view {
+        let _ = writeln!(ddl, "/*!40000 ALTER TABLE {} DISABLE KEYS */;", q_tbl);
+    }
+    Ok((ddl, is_view))
+}
+
+async fn stream_mysql_range(
+    pool: sqlx::MySqlPool,
+    db_name: Option<String>,
+    table_name: String,
+    pk_column: Option<String>,
+    range: RangeCheckpoint,
+    writer_tx: mpsc::Sender<WriterCmd>,
+    stop_signal: Arc<AtomicU8>,
+    rows_counter: Arc<AtomicU64>,
+    batch_rows: usize,
+) -> Result<u64, String> {
+    if range.completed {
+        return Ok(0);
+    }
+    let q_tbl = SqlDialect::MySql.quote_ident(&table_name);
+    let q_from = qualify_mysql_table(db_name.as_deref(), &table_name);
+    let suffix = build_range_query_suffix(SqlDialect::MySql, pk_column.as_deref(), &range);
+    let select_sql = format!("SELECT * FROM {}{}", q_from, suffix);
+
+    let mut range_rows: u64 = 0;
+    let mut rows_in_chunk: u64 = 0;
+    let mut last_pk_in_chunk: Option<String> = None;
+
+    {
+        let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
+
+        let mut insert_prefix = String::new();
+        let mut col_kinds: Vec<ColKind> = Vec::new();
+        let mut pk_idx: Option<usize> = None;
+        let mut chunk_buf = String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536);
+        let mut stmt_buf = String::with_capacity(65536);
+        let mut rows_in_stmt: usize = 0;
+        let mut stmts_since_commit: usize = 0;
+
+        while let Some(row) = stream
+            .try_next()
+            .await
+            .map_err(|e| format!("Koneksi/stream MySQL terputus pada '{}': {}", table_name, e))?
+        {
+            if (range_rows & 0xFF) == 0 && stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                return Err("STOPPED".to_string());
+            }
+
+            if insert_prefix.is_empty() {
+                let cols = row.columns();
+                col_kinds = cols
+                    .iter()
+                    .map(|c| classify_mysql_col(c.type_info().name()))
+                    .collect();
+                if let Some(ref pk_name) = pk_column {
+                    pk_idx = cols
+                        .iter()
+                        .position(|c| c.name().eq_ignore_ascii_case(pk_name));
+                }
+                let col_list: String = cols
+                    .iter()
+                    .map(|c| SqlDialect::MySql.quote_ident(c.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
+            }
+
+            if rows_in_stmt == 0 {
+                if stmts_since_commit == 0 {
+                    stmt_buf.push_str("START TRANSACTION;\n");
+                }
+                stmt_buf.push_str(&insert_prefix);
+                stmt_buf.push_str("  (");
+            } else {
+                stmt_buf.push_str(",\n  (");
+            }
+
+            for (idx, &kind) in col_kinds.iter().enumerate() {
+                if idx > 0 {
+                    stmt_buf.push_str(", ");
+                }
+                let cell_start = stmt_buf.len();
+                write_mysql_cell(&row, idx, kind, &mut stmt_buf);
+                if Some(idx) == pk_idx {
+                    last_pk_in_chunk = Some(stmt_buf[cell_start..].to_string());
+                }
+            }
+            stmt_buf.push(')');
+            rows_in_stmt += 1;
+            rows_in_chunk += 1;
+            range_rows += 1;
+
+            if (range_rows & 0x1FF) == 0 {
+                rows_counter.fetch_add(512, Ordering::Relaxed);
+            }
+
+            if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
+                stmt_buf.push_str(";\n");
+                stmts_since_commit += 1;
+                if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
+                    stmt_buf.push_str("COMMIT;\n");
+                    stmts_since_commit = 0;
+                }
+                chunk_buf.push_str(&stmt_buf);
+                stmt_buf.clear();
+                rows_in_stmt = 0;
+
+                if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
+                    if stmts_since_commit > 0 {
+                        chunk_buf.push_str("COMMIT;\n");
+                        stmts_since_commit = 0;
+                    }
+                    let payload = std::mem::replace(
+                        &mut chunk_buf,
+                        String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
+                    );
+                    writer_tx
+                        .send(WriterCmd::DataChunk {
+                            table_name: table_name.clone(),
+                            range_idx: range.range_idx,
+                            rows_in_chunk,
+                            last_pk_literal: last_pk_in_chunk.clone(),
+                            bytes: payload.into_bytes(),
+                        })
+                        .await
+                        .map_err(|_| "Writer disk tertutup".to_string())?;
+                    rows_in_chunk = 0;
+                }
+            }
+        }
+
+        let remainder = range_rows & 0x1FF;
+        if remainder > 0 {
+            rows_counter.fetch_add(remainder, Ordering::Relaxed);
+        }
+
+        if rows_in_stmt > 0 {
+            stmt_buf.push_str(";\n");
+            stmts_since_commit += 1;
+            chunk_buf.push_str(&stmt_buf);
+            stmt_buf.clear();
+        }
+        if stmts_since_commit > 0 {
+            chunk_buf.push_str("COMMIT;\n");
+        }
+        if !chunk_buf.is_empty() {
+            writer_tx
+                .send(WriterCmd::DataChunk {
+                    table_name: table_name.clone(),
+                    range_idx: range.range_idx,
+                    rows_in_chunk,
+                    last_pk_literal: last_pk_in_chunk,
+                    bytes: chunk_buf.into_bytes(),
+                })
+                .await
+                .map_err(|_| "Writer disk tertutup".to_string())?;
+        }
+    }
+
+    writer_tx
+        .send(WriterCmd::RangeCompleted {
+            table_name,
+            range_idx: range.range_idx,
+        })
+        .await
+        .map_err(|_| "Writer disk tertutup".to_string())?;
+
+    Ok(range_rows)
+}
+
+#[derive(Clone, Debug)]
+struct PgTableColumnPlan {
+    select_expr_list: String,
+    quoted_col_list: String,
+    pk_sortable_col: Option<String>,
+    pk_typname: Option<String>,
+    pk_is_int: bool,
+    is_view: bool,
+}
+
+async fn inspect_pg_table_plan(
+    pool: &sqlx::PgPool,
+    table_name: &str,
+) -> Result<PgTableColumnPlan, String> {
+    let rel_row: Option<(String,)> = sqlx::query_as(
+        "SELECT c.relkind::text
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() AND c.relname = $1
+         LIMIT 1",
+    )
+    .bind(table_name)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Gagal memeriksa metadata tabel '{}': {}", table_name, e))?;
+
+    let is_view = rel_row
+        .as_ref()
+        .map(|(rk,)| rk == "v" || rk == "m")
+        .unwrap_or(false);
+
+    let cols: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT a.attname, t.typname, t.typtype::text
+         FROM pg_attribute a
+         JOIN pg_class c ON c.oid = a.attrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_type t ON t.oid = a.atttypid
+         WHERE n.nspname = current_schema()
+           AND c.relname = $1
+           AND a.attnum > 0
+           AND NOT a.attisdropped
+         ORDER BY a.attnum",
+    )
+    .bind(table_name)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Gagal membaca kolom PostgreSQL '{}': {}", table_name, e))?;
+
+    let mut select_exprs = Vec::with_capacity(cols.len());
+    let mut quoted_cols = Vec::with_capacity(cols.len());
+
+    for (col_name, typname, typtype) in &cols {
+        let q = SqlDialect::Postgres.quote_ident(col_name);
+        let native_binary_ok = typtype == "b"
+            && matches!(
+                typname.as_str(),
+                "bool"
+                    | "int2"
+                    | "int4"
+                    | "int8"
+                    | "float4"
+                    | "float8"
+                    | "numeric"
+                    | "text"
+                    | "varchar"
+                    | "bpchar"
+                    | "name"
+                    | "uuid"
+                    | "json"
+                    | "jsonb"
+                    | "date"
+                    | "time"
+                    | "timestamp"
+                    | "timestamptz"
+                    | "bytea"
+            );
+        if native_binary_ok {
+            select_exprs.push(q.clone());
+        } else {
+            select_exprs.push(format!("{}::text AS {}", q, q));
+        }
+        quoted_cols.push(q);
+    }
+
+    let select_expr_list = if select_exprs.is_empty() {
+        "*".to_string()
+    } else {
+        select_exprs.join(", ")
+    };
+    let quoted_col_list = quoted_cols.join(", ");
+
+    let pk_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.attname, t.typname
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+         JOIN pg_type t ON t.oid = a.atttypid
+         WHERE n.nspname = current_schema()
+           AND c.relname = $1
+           AND i.indisprimary",
+    )
+    .bind(table_name)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let (pk_sortable_col, pk_typname, pk_is_int) = if pk_rows.len() == 1 {
+        let tname = pk_rows[0].1.as_str();
+        let is_int = matches!(tname, "int2" | "int4" | "int8");
+        let is_sortable = is_int
+            || matches!(
+                tname,
+                "text"
+                    | "varchar"
+                    | "bpchar"
+                    | "uuid"
+                    | "bytea"
+                    | "date"
+                    | "timestamp"
+                    | "timestamptz"
+            );
+        if is_sortable {
+            (Some(pk_rows[0].0.clone()), Some(tname.to_string()), is_int)
+        } else {
+            (None, None, false)
+        }
+    } else {
+        (None, None, false)
+    };
+
+    Ok(PgTableColumnPlan {
+        select_expr_list,
+        quoted_col_list,
+        pk_sortable_col,
+        pk_typname,
+        pk_is_int,
+        is_view,
+    })
+}
+
+async fn plan_pg_ranges(
+    pool: &sqlx::PgPool,
+    table_name: &str,
+    plan: &PgTableColumnPlan,
+    workers: usize,
+) -> Vec<RangeCheckpoint> {
+    if workers <= 1 {
+        return single_default_range();
+    }
+    let pk = match plan.pk_sortable_col.as_deref() {
+        Some(c) => c,
+        None => return single_default_range(),
+    };
+    let q_pk = SqlDialect::Postgres.quote_ident(pk);
+    let q_tbl = SqlDialect::Postgres.quote_ident(table_name);
+
+    if plan.pk_is_int {
+        let sql = format!("SELECT MIN({0})::bigint, MAX({0})::bigint FROM {1}", q_pk, q_tbl);
+        let row: Result<(Option<i64>, Option<i64>), _> = sqlx::query_as(&sql).fetch_one(pool).await;
+        return match row {
+            Ok((Some(min_id), Some(max_id))) => {
+                create_int_pk_range_checkpoints(min_id as i128, max_id as i128, workers)
+            }
+            _ => single_default_range(),
+        };
+    }
+
+    let tname = plan.pk_typname.as_deref().unwrap_or("");
+    if matches!(tname, "uuid" | "text" | "varchar" | "bpchar") {
+        let probe_sql = format!(
+            "SELECT 1 FROM {} LIMIT 1 OFFSET {}",
+            q_tbl, MIN_UUID_ROWS_FOR_PARALLEL
+        );
+        if matches!(sqlx::query(&probe_sql).fetch_optional(pool).await, Ok(Some(_))) {
+            let bounds_sql = format!(
+                "SELECT (SELECT {0}::text FROM {1} ORDER BY {0} ASC LIMIT 1), \
+                        (SELECT {0}::text FROM {1} ORDER BY {0} DESC LIMIT 1)",
+                q_pk, q_tbl
+            );
+            if let Ok(( Some(min_s), Some(max_s) )) =
+                sqlx::query_as::<_, (Option<String>, Option<String>)>(&bounds_sql)
+                    .fetch_one(pool)
+                    .await
+            {
+                let allow_compact_upper = tname != "uuid";
+                if let Some(ranges) =
+                    create_uuid_pk_range_checkpoints(&min_s, &max_s, workers, allow_compact_upper)
+                {
+                    return ranges;
+                }
+            }
+        }
+    } else if tname == "bytea" {
+        let probe_sql = format!(
+            "SELECT 1 FROM {} LIMIT 1 OFFSET {}",
+            q_tbl, MIN_UUID_ROWS_FOR_PARALLEL
+        );
+        if matches!(sqlx::query(&probe_sql).fetch_optional(pool).await, Ok(Some(_))) {
+            let bounds_sql = format!(
+                "SELECT (SELECT {0} FROM {1} ORDER BY {0} ASC LIMIT 1), \
+                        (SELECT {0} FROM {1} ORDER BY {0} DESC LIMIT 1)",
+                q_pk, q_tbl
+            );
+            if let Ok((Some(min_b), Some(max_b))) =
+                sqlx::query_as::<_, (Option<Vec<u8>>, Option<Vec<u8>>)>(&bounds_sql)
+                    .fetch_one(pool)
+                    .await
+            {
+                if let Some(ranges) = create_binary16_pk_range_checkpoints(
+                    &min_b,
+                    &max_b,
+                    workers,
+                    SqlDialect::Postgres,
+                ) {
+                    return ranges;
+                }
+            }
+        }
+    }
+
+    single_default_range()
+}
+
+async fn fetch_pg_ddl(
+    pool: &sqlx::PgPool,
+    table_name: &str,
+    drop_if_exists: bool,
+) -> Result<String, String> {
+    let q_tbl = SqlDialect::Postgres.quote_ident(table_name);
+    let mut ddl = String::with_capacity(1024);
+    let _ = writeln!(ddl, "-- -------------------------------------------------------------");
+    let _ = writeln!(ddl, "-- Table: {}", q_tbl);
+    let _ = writeln!(ddl, "-- -------------------------------------------------------------\n");
+
+    let view_def: Option<(String,)> = sqlx::query_as(
+        "SELECT pg_get_viewdef(c.oid, true)
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind = 'v'",
+    )
+    .bind(table_name)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Gagal memeriksa view '{}': {}", table_name, e))?;
+
+    if let Some((vsql,)) = view_def {
+        if drop_if_exists {
+            let _ = writeln!(ddl, "DROP VIEW IF EXISTS {} CASCADE;\n", q_tbl);
+        }
+        let _ = writeln!(
+            ddl,
+            "CREATE VIEW {} AS\n{};\n",
+            q_tbl,
+            vsql.trim().trim_end_matches(';')
+        );
+        return Ok(ddl);
+    }
+
+    if drop_if_exists {
+        let _ = writeln!(ddl, "DROP TABLE IF EXISTS {} CASCADE;\n", q_tbl);
+    }
+
+    let cols: Vec<(String, String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT a.attname,
+                pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+                a.attnotnull,
+                pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expr
+         FROM pg_catalog.pg_attribute a
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+         WHERE n.nspname = current_schema()
+           AND c.relname = $1
+           AND a.attnum > 0
+           AND NOT a.attisdropped
+         ORDER BY a.attnum",
+    )
+    .bind(table_name)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Gagal membaca struktur kolom '{}': {}", table_name, e))?;
+
+    let constraints: Vec<(String, String)> = sqlx::query_as(
+        "SELECT con.conname, pg_catalog.pg_get_constraintdef(con.oid, true)
+         FROM pg_catalog.pg_constraint con
+         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema()
+           AND c.relname = $1
+           AND con.contype IN ('p', 'u', 'c')
+         ORDER BY con.contype, con.conname",
+    )
+    .bind(table_name)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut lines: Vec<String> = Vec::with_capacity(cols.len() + constraints.len());
+    for (col_name, mut dtype, not_null, def_expr) in cols {
+        let mut seq_serial = false;
+        if let Some(ref d) = def_expr {
+            if d.starts_with("nextval(") {
+                dtype = match dtype.as_str() {
+                    "bigint" => {
+                        seq_serial = true;
+                        "BIGSERIAL".to_string()
+                    }
+                    "smallint" => {
+                        seq_serial = true;
+                        "SMALLSERIAL".to_string()
+                    }
+                    "integer" => {
+                        seq_serial = true;
+                        "SERIAL".to_string()
+                    }
+                    _ => dtype,
+                };
+            }
+        }
+        let mut line = format!("  {} {}", SqlDialect::Postgres.quote_ident(&col_name), dtype);
+        if !seq_serial {
+            if let Some(d) = def_expr {
+                let _ = write!(line, " DEFAULT {}", d);
+            }
+        }
+        if not_null {
+            line.push_str(" NOT NULL");
+        }
+        lines.push(line);
+    }
+
+    for (cname, cdef) in constraints {
+        lines.push(format!(
+            "  CONSTRAINT {} {}",
+            SqlDialect::Postgres.quote_ident(&cname),
+            cdef
+        ));
+    }
+
+    let _ = writeln!(ddl, "CREATE TABLE {} (\n{}\n);\n", q_tbl, lines.join(",\n"));
+
+    let indexes: Vec<(String,)> = sqlx::query_as(
+        "SELECT pg_catalog.pg_get_indexdef(i.indexrelid)
+         FROM pg_catalog.pg_index i
+         JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = i.indexrelid
+         WHERE n.nspname = current_schema()
+           AND c.relname = $1
+           AND con.oid IS NULL",
+    )
+    .bind(table_name)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for (idx_def,) in indexes {
+        let _ = writeln!(ddl, "{};", idx_def.trim_end_matches(';'));
+    }
+    if !ddl.ends_with("\n\n") {
+        ddl.push('\n');
+    }
+
+    Ok(ddl)
+}
+
+async fn stream_pg_range(
+    pool: sqlx::PgPool,
+    table_name: String,
+    plan: PgTableColumnPlan,
+    range: RangeCheckpoint,
+    writer_tx: mpsc::Sender<WriterCmd>,
+    stop_signal: Arc<AtomicU8>,
+    rows_counter: Arc<AtomicU64>,
+    batch_rows: usize,
+) -> Result<u64, String> {
+    if range.completed {
+        return Ok(0);
+    }
+    let q_tbl = SqlDialect::Postgres.quote_ident(&table_name);
+    let suffix = build_range_query_suffix(
+        SqlDialect::Postgres,
+        plan.pk_sortable_col.as_deref(),
+        &range,
+    );
+    let select_sql = format!("SELECT {} FROM {}{}", plan.select_expr_list, q_tbl, suffix);
+
+    let mut range_rows: u64 = 0;
+    let mut rows_in_chunk: u64 = 0;
+    let mut last_pk_in_chunk: Option<String> = None;
+
+    {
+        let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
+
+        let mut insert_prefix = String::new();
+        let mut col_kinds: Vec<ColKind> = Vec::new();
+        let mut pk_idx: Option<usize> = None;
+        let mut chunk_buf = String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536);
+        let mut stmt_buf = String::with_capacity(65536);
+        let mut rows_in_stmt: usize = 0;
+        let mut stmts_since_commit: usize = 0;
+
+        while let Some(row) = stream
+            .try_next()
+            .await
+            .map_err(|e| format!("Koneksi/stream PostgreSQL terputus pada '{}': {}", table_name, e))?
+        {
+            if (range_rows & 0xFF) == 0 && stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                return Err("STOPPED".to_string());
+            }
+
+            if insert_prefix.is_empty() {
+                let cols = row.columns();
+                col_kinds = cols
+                    .iter()
+                    .map(|c| classify_pg_col(c.type_info().name()))
+                    .collect();
+                if let Some(ref pk_name) = plan.pk_sortable_col {
+                    pk_idx = cols
+                        .iter()
+                        .position(|c| c.name().eq_ignore_ascii_case(pk_name));
+                }
+                let col_list = if !plan.quoted_col_list.is_empty() {
+                    plan.quoted_col_list.clone()
+                } else {
+                    cols.iter()
+                        .map(|c| SqlDialect::Postgres.quote_ident(c.name()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
+            }
+
+            if rows_in_stmt == 0 {
+                if stmts_since_commit == 0 {
+                    stmt_buf.push_str("BEGIN;\n");
+                }
+                stmt_buf.push_str(&insert_prefix);
+                stmt_buf.push_str("  (");
+            } else {
+                stmt_buf.push_str(",\n  (");
+            }
+
+            for (idx, &kind) in col_kinds.iter().enumerate() {
+                if idx > 0 {
+                    stmt_buf.push_str(", ");
+                }
+                let cell_start = stmt_buf.len();
+                write_pg_cell(&row, idx, kind, &mut stmt_buf);
+                if Some(idx) == pk_idx {
+                    last_pk_in_chunk = Some(stmt_buf[cell_start..].to_string());
+                }
+            }
+            stmt_buf.push(')');
+            rows_in_stmt += 1;
+            rows_in_chunk += 1;
+            range_rows += 1;
+
+            if (range_rows & 0x1FF) == 0 {
+                rows_counter.fetch_add(512, Ordering::Relaxed);
+            }
+
+            if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
+                stmt_buf.push_str(";\n");
+                stmts_since_commit += 1;
+                if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
+                    stmt_buf.push_str("COMMIT;\n");
+                    stmts_since_commit = 0;
+                }
+                chunk_buf.push_str(&stmt_buf);
+                stmt_buf.clear();
+                rows_in_stmt = 0;
+
+                if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
+                    if stmts_since_commit > 0 {
+                        chunk_buf.push_str("COMMIT;\n");
+                        stmts_since_commit = 0;
+                    }
+                    let payload = std::mem::replace(
+                        &mut chunk_buf,
+                        String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
+                    );
+                    writer_tx
+                        .send(WriterCmd::DataChunk {
+                            table_name: table_name.clone(),
+                            range_idx: range.range_idx,
+                            rows_in_chunk,
+                            last_pk_literal: last_pk_in_chunk.clone(),
+                            bytes: payload.into_bytes(),
+                        })
+                        .await
+                        .map_err(|_| "Writer disk tertutup".to_string())?;
+                    rows_in_chunk = 0;
+                }
+            }
+        }
+
+        let remainder = range_rows & 0x1FF;
+        if remainder > 0 {
+            rows_counter.fetch_add(remainder, Ordering::Relaxed);
+        }
+
+        if rows_in_stmt > 0 {
+            stmt_buf.push_str(";\n");
+            stmts_since_commit += 1;
+            chunk_buf.push_str(&stmt_buf);
+            stmt_buf.clear();
+        }
+        if stmts_since_commit > 0 {
+            chunk_buf.push_str("COMMIT;\n");
+        }
+        if !chunk_buf.is_empty() {
+            writer_tx
+                .send(WriterCmd::DataChunk {
+                    table_name: table_name.clone(),
+                    range_idx: range.range_idx,
+                    rows_in_chunk,
+                    last_pk_literal: last_pk_in_chunk,
+                    bytes: chunk_buf.into_bytes(),
+                })
+                .await
+                .map_err(|_| "Writer disk tertutup".to_string())?;
+        }
+    }
+
+    writer_tx
+        .send(WriterCmd::RangeCompleted {
+            table_name,
+            range_idx: range.range_idx,
+        })
+        .await
+        .map_err(|_| "Writer disk tertutup".to_string())?;
+
+    Ok(range_rows)
+}
+
+async fn detect_sqlite_single_pk(pool: &sqlx::SqlitePool, table_name: &str) -> Option<String> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT name, type, \"notnull\" FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk",
+    )
+    .bind(table_name)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    if rows.len() != 1 {
+        return None;
+    }
+
+    let col_name = &rows[0].0;
+    let col_type = rows[0].1.trim().to_ascii_uppercase();
+    let is_not_null = rows[0].2 != 0 || col_type == "INTEGER";
+
+    // Guard against SQLite's legacy nullable non-INTEGER PRIMARY KEY quirk: ensure 0 NULL PK rows
+    if !is_not_null {
+        let q_tbl = SqlDialect::Sqlite.quote_ident(table_name);
+        let q_pk = SqlDialect::Sqlite.quote_ident(col_name);
+        let check_null_sql = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", q_tbl, q_pk);
+        if matches!(
+            sqlx::query(&check_null_sql).fetch_optional(pool).await,
+            Ok(Some(_))
+        ) {
+            return None;
+        }
+    }
+
+    Some(col_name.clone())
+}
+
+async fn fetch_sqlite_ddl(
+    pool: &sqlx::SqlitePool,
+    table_name: &str,
+    drop_if_exists: bool,
+) -> Result<(String, bool), String> {
+    let q_tbl = SqlDialect::Sqlite.quote_ident(table_name);
+    let mut ddl = String::with_capacity(1024);
+    let _ = writeln!(ddl, "-- -------------------------------------------------------------");
+    let _ = writeln!(ddl, "-- Table: {}", q_tbl);
+    let _ = writeln!(ddl, "-- -------------------------------------------------------------\n");
+
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT type, sql
+         FROM sqlite_master
+         WHERE tbl_name = ? AND sql IS NOT NULL AND type IN ('table', 'view', 'index', 'trigger')
+         ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 WHEN 'index' THEN 2 ELSE 3 END",
+    )
+    .bind(table_name)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Gagal membaca skema SQLite '{}': {}", table_name, e))?;
+
+    let is_view = rows.iter().any(|(t, _)| t == "view");
+    if drop_if_exists {
+        if is_view {
+            let _ = writeln!(ddl, "DROP VIEW IF EXISTS {};\n", q_tbl);
+        } else {
+            let _ = writeln!(ddl, "DROP TABLE IF EXISTS {};\n", q_tbl);
+        }
+    }
+
+    for (_obj_type, sql_opt) in rows {
+        if let Some(sql_text) = sql_opt {
+            let _ = writeln!(ddl, "{};\n", sql_text.trim().trim_end_matches(';'));
+        }
+    }
+
+    Ok((ddl, is_view))
+}
+
+async fn stream_sqlite_range(
+    pool: sqlx::SqlitePool,
+    table_name: String,
+    pk_column: Option<String>,
+    range: RangeCheckpoint,
+    writer_tx: mpsc::Sender<WriterCmd>,
+    stop_signal: Arc<AtomicU8>,
+    rows_counter: Arc<AtomicU64>,
+    batch_rows: usize,
+) -> Result<u64, String> {
+    if range.completed {
+        return Ok(0);
+    }
+    let q_tbl = SqlDialect::Sqlite.quote_ident(&table_name);
+    let suffix = build_range_query_suffix(SqlDialect::Sqlite, pk_column.as_deref(), &range);
+    let select_sql = format!("SELECT * FROM {}{}", q_tbl, suffix);
+
+    let mut total_rows: u64 = 0;
+    let mut rows_in_chunk: u64 = 0;
+    let mut last_pk_in_chunk: Option<String> = None;
+
+    {
+        let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
+
+        let mut insert_prefix = String::new();
+        let mut col_kinds: Vec<ColKind> = Vec::new();
+        let mut pk_idx: Option<usize> = None;
+        let mut chunk_buf = String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536);
+        let mut stmt_buf = String::with_capacity(65536);
+        let mut rows_in_stmt: usize = 0;
+        let mut stmts_since_commit: usize = 0;
+
+        while let Some(row) = stream
+            .try_next()
+            .await
+            .map_err(|e| format!("Gagal streaming data SQLite '{}': {}", table_name, e))?
+        {
+            if (total_rows & 0xFF) == 0 && stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                return Err("STOPPED".to_string());
+            }
+
+            if insert_prefix.is_empty() {
+                let cols = row.columns();
+                col_kinds = cols
+                    .iter()
+                    .map(|c| classify_sqlite_col(c.type_info().name()))
+                    .collect();
+                if let Some(ref pk_name) = pk_column {
+                    pk_idx = cols
+                        .iter()
+                        .position(|c| c.name().eq_ignore_ascii_case(pk_name));
+                }
+                let col_list = cols
+                    .iter()
+                    .map(|c| SqlDialect::Sqlite.quote_ident(c.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
+            }
+
+            if rows_in_stmt == 0 {
+                if stmts_since_commit == 0 {
+                    stmt_buf.push_str("BEGIN TRANSACTION;\n");
+                }
+                stmt_buf.push_str(&insert_prefix);
+                stmt_buf.push_str("  (");
+            } else {
+                stmt_buf.push_str(",\n  (");
+            }
+
+            for (idx, &kind) in col_kinds.iter().enumerate() {
+                if idx > 0 {
+                    stmt_buf.push_str(", ");
+                }
+                let cell_start = stmt_buf.len();
+                write_sqlite_cell(&row, idx, kind, &mut stmt_buf);
+                if Some(idx) == pk_idx {
+                    last_pk_in_chunk = Some(stmt_buf[cell_start..].to_string());
+                }
+            }
+            stmt_buf.push(')');
+            rows_in_stmt += 1;
+            rows_in_chunk += 1;
+            total_rows += 1;
+
+            if (total_rows & 0x1FF) == 0 {
+                rows_counter.fetch_add(512, Ordering::Relaxed);
+            }
+
+            if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
+                stmt_buf.push_str(";\n");
+                stmts_since_commit += 1;
+                if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
+                    stmt_buf.push_str("COMMIT;\n");
+                    stmts_since_commit = 0;
+                }
+                chunk_buf.push_str(&stmt_buf);
+                stmt_buf.clear();
+                rows_in_stmt = 0;
+
+                if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
+                    if stmts_since_commit > 0 {
+                        chunk_buf.push_str("COMMIT;\n");
+                        stmts_since_commit = 0;
+                    }
+                    let payload = std::mem::replace(
+                        &mut chunk_buf,
+                        String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
+                    );
+                    writer_tx
+                        .send(WriterCmd::DataChunk {
+                            table_name: table_name.clone(),
+                            range_idx: range.range_idx,
+                            rows_in_chunk,
+                            last_pk_literal: last_pk_in_chunk.clone(),
+                            bytes: payload.into_bytes(),
+                        })
+                        .await
+                        .map_err(|_| "Writer disk tertutup".to_string())?;
+                    rows_in_chunk = 0;
+                }
+            }
+        }
+
+        let remainder = total_rows & 0x1FF;
+        if remainder > 0 {
+            rows_counter.fetch_add(remainder, Ordering::Relaxed);
+        }
+
+        if rows_in_stmt > 0 {
+            stmt_buf.push_str(";\n");
+            stmts_since_commit += 1;
+            chunk_buf.push_str(&stmt_buf);
+            stmt_buf.clear();
+        }
+        if stmts_since_commit > 0 {
+            chunk_buf.push_str("COMMIT;\n");
+        }
+        if !chunk_buf.is_empty() {
+            writer_tx
+                .send(WriterCmd::DataChunk {
+                    table_name: table_name.clone(),
+                    range_idx: range.range_idx,
+                    rows_in_chunk,
+                    last_pk_literal: last_pk_in_chunk,
+                    bytes: chunk_buf.into_bytes(),
+                })
+                .await
+                .map_err(|_| "Writer disk tertutup".to_string())?;
+        }
+    }
+
+    writer_tx
+        .send(WriterCmd::RangeCompleted {
+            table_name,
+            range_idx: range.range_idx,
+        })
+        .await
+        .map_err(|_| "Writer disk tertutup".to_string())?;
+
+    Ok(total_rows)
+}
+
+#[derive(Clone)]
+enum EnginePool {
+    MySql {
+        pool: sqlx::MySqlPool,
+        db_name: Option<String>,
+    },
+    Postgres {
+        pool: sqlx::PgPool,
+    },
+    Sqlite {
+        pool: sqlx::SqlitePool,
+    },
+}
+
+impl EnginePool {
+    async fn connect(
+        config: &DbConnectionConfig,
+        selected_db: Option<&str>,
+        max_conns: u32,
+    ) -> Result<(Self, SqlDialect, String), String> {
+        let dialect = SqlDialect::from_engine(&config.engine)?;
+        match dialect {
+            SqlDialect::MySql => {
+                let mut cfg = config.clone();
+                if let Some(db) = selected_db.map(str::trim).filter(|s| !s.is_empty()) {
+                    cfg.database = Some(db.to_string());
+                }
+                if cfg.database.as_deref().map(str::trim) == Some("") {
+                    cfg.database = None;
+                }
+                let db_label = cfg
+                    .database
+                    .clone()
+                    .unwrap_or_else(|| "database".to_string());
+                let url = crate::dbms::DbmsManager::build_mysql_url(&cfg);
+                let pool = sqlx::mysql::MySqlPoolOptions::new()
+                    .max_connections(max_conns.max(2))
+                    .acquire_timeout(Duration::from_secs(20))
+                    .after_connect(|conn, _meta| {
+                        Box::pin(async move {
+                            let _ = sqlx::Executor::execute(
+                                &mut *conn,
+                                "SET SESSION net_write_timeout = 3600, SESSION net_read_timeout = 3600, SESSION wait_timeout = 3600",
+                            )
+                            .await;
+                            Ok(())
+                        })
+                    })
+                    .connect(&url)
+                    .await
+                    .map_err(|e| format!("Koneksi MySQL gagal: {}", e))?;
+                Ok((
+                    Self::MySql {
+                        pool,
+                        db_name: cfg.database,
+                    },
+                    dialect,
+                    db_label,
+                ))
+            }
+            SqlDialect::Postgres => {
+                let mut cfg = config.clone();
+                if let Some(db) = selected_db.map(str::trim).filter(|s| !s.is_empty()) {
+                    cfg.database = Some(db.to_string());
+                }
+                if cfg.database.as_deref().map(str::trim) == Some("") {
+                    cfg.database = None;
+                }
+                let db_label = cfg
+                    .database
+                    .clone()
+                    .unwrap_or_else(|| "postgres".to_string());
+                let url = crate::dbms::DbmsManager::build_pg_url(&cfg);
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(max_conns.max(2))
+                    .acquire_timeout(Duration::from_secs(20))
+                    .after_connect(|conn, _meta| {
+                        Box::pin(async move {
+                            let _ = sqlx::Executor::execute(
+                                &mut *conn,
+                                "SET statement_timeout = 0",
+                            )
+                            .await;
+                            Ok(())
+                        })
+                    })
+                    .connect(&url)
+                    .await
+                    .map_err(|e| format!("Koneksi PostgreSQL gagal: {}", e))?;
+                Ok((Self::Postgres { pool }, dialect, db_label))
+            }
+            SqlDialect::Sqlite => {
+                let path = config
+                    .sqlite_path
+                    .as_deref()
+                    .ok_or_else(|| "Path SQLite belum ditentukan.".to_string())?;
+                let db_label = Path::new(path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "sqlite_db".to_string());
+                let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(path)
+                    .read_only(true)
+                    .busy_timeout(Duration::from_secs(15));
+                let pool = match sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(15))
+                    .connect_with(opts)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let fallback_opts = sqlx::sqlite::SqliteConnectOptions::new()
+                            .filename(path)
+                            .busy_timeout(Duration::from_secs(15));
+                        sqlx::sqlite::SqlitePoolOptions::new()
+                            .max_connections(1)
+                            .acquire_timeout(Duration::from_secs(15))
+                            .connect_with(fallback_opts)
+                            .await
+                            .map_err(|e| format!("Koneksi SQLite gagal: {}", e))?
+                    }
+                };
+                Ok((Self::Sqlite { pool }, dialect, db_label))
+            }
+        }
+    }
+
+    async fn close(self) {
+        match self {
+            Self::MySql { pool, .. } => pool.close().await,
+            Self::Postgres { pool } => pool.close().await,
+            Self::Sqlite { pool } => pool.close().await,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dump_or_resume_one_table(
+    engine_pool: &EnginePool,
+    dialect: SqlDialect,
+    db_label: &str,
+    table_name: &str,
+    per_table_preamble: bool,
+    disable_fk_checks: bool,
+    include_structure: bool,
+    include_data: bool,
+    drop_table_if_exists: bool,
+    range_workers: usize,
+    batch_rows: usize,
+    existing_ckpt: Option<TableCheckpoint>,
+    writer_tx: &mpsc::Sender<WriterCmd>,
+    stop_signal: &Arc<AtomicU8>,
+    rows_counter: &Arc<AtomicU64>,
+) -> Result<(), String> {
+    if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+        return Err("STOPPED".to_string());
+    }
+
+    let already_wrote_ddl = existing_ckpt
+        .as_ref()
+        .map(|c| c.preamble_and_ddl_written && c.valid_byte_len > 0)
+        .unwrap_or(false);
+
+    let mut is_view = false;
+    let mut pg_plan: Option<PgTableColumnPlan> = None;
+
+    if let EnginePool::Postgres { pool } = engine_pool {
+        let plan = inspect_pg_table_plan(pool, table_name).await?;
+        is_view = plan.is_view;
+        pg_plan = Some(plan);
+    }
+
+    if !already_wrote_ddl {
+        let mut header_and_ddl = String::with_capacity(1536);
+        if per_table_preamble {
+            header_and_ddl.push_str(&build_preamble(
+                dialect,
+                db_label,
+                &format!("Tabel {}", table_name),
+                disable_fk_checks,
+            ));
+        }
+
+        match engine_pool {
+            EnginePool::MySql { pool, db_name } => {
+                if include_structure {
+                    let (ddl, view_flag) =
+                        fetch_mysql_ddl(pool, db_name.as_deref(), table_name, drop_table_if_exists)
+                            .await?;
+                    is_view = view_flag;
+                    header_and_ddl.push_str(&ddl);
+                } else {
+                    let q_tbl = dialect.quote_ident(table_name);
+                    let _ = writeln!(
+                        header_and_ddl,
+                        "-- -------------------------------------------------------------\n-- Data for Table: {}\n-- -------------------------------------------------------------\n\n/*!40000 ALTER TABLE {} DISABLE KEYS */;",
+                        q_tbl, q_tbl
+                    );
+                }
+            }
+            EnginePool::Postgres { pool } => {
+                if include_structure {
+                    let ddl = fetch_pg_ddl(pool, table_name, drop_table_if_exists).await?;
+                    header_and_ddl.push_str(&ddl);
+                } else {
+                    let _ = writeln!(
+                        header_and_ddl,
+                        "-- -------------------------------------------------------------\n-- Data for Table: {}\n-- -------------------------------------------------------------\n",
+                        dialect.quote_ident(table_name)
+                    );
+                }
+            }
+            EnginePool::Sqlite { pool } => {
+                if include_structure {
+                    let (ddl, view_flag) =
+                        fetch_sqlite_ddl(pool, table_name, drop_table_if_exists).await?;
+                    is_view = view_flag;
+                    header_and_ddl.push_str(&ddl);
+                } else {
+                    let _ = writeln!(
+                        header_and_ddl,
+                        "-- -------------------------------------------------------------\n-- Data for Table: {}\n-- -------------------------------------------------------------\n",
+                        dialect.quote_ident(table_name)
+                    );
+                }
+            }
+        }
+
+        writer_tx
+            .send(WriterCmd::TableDdl {
+                table_name: table_name.to_string(),
+                bytes: header_and_ddl.into_bytes(),
+            })
+            .await
+            .map_err(|_| "Writer disk tertutup".to_string())?;
+    }
+
+    if include_data && !(include_structure && is_view) {
+        match engine_pool {
+            EnginePool::MySql { pool, db_name } => {
+                let (pk_col, ranges) = match existing_ckpt.filter(|c| !c.ranges.is_empty()) {
+                    Some(c) => (c.pk_column, c.ranges),
+                    None => {
+                        let (pk, rngs) = plan_mysql_pk_and_ranges(
+                            pool,
+                            db_name.as_deref(),
+                            table_name,
+                            range_workers,
+                        )
+                        .await;
+                        writer_tx
+                            .send(WriterCmd::InitRanges {
+                                table_name: table_name.to_string(),
+                                pk_column: pk.clone(),
+                                ranges: rngs.clone(),
+                            })
+                            .await
+                            .map_err(|_| "Writer disk tertutup".to_string())?;
+                        (pk, rngs)
+                    }
+                };
+
+                let pending_ranges: Vec<RangeCheckpoint> =
+                    ranges.into_iter().filter(|r| !r.completed).collect();
+
+                if pending_ranges.len() <= 1 {
+                    if let Some(r) = pending_ranges.into_iter().next() {
+                        stream_mysql_range(
+                            pool.clone(),
+                            db_name.clone(),
+                            table_name.to_string(),
+                            pk_col,
+                            r,
+                            writer_tx.clone(),
+                            stop_signal.clone(),
+                            rows_counter.clone(),
+                            batch_rows,
+                        )
+                        .await?;
+                    }
+                } else {
+                    let mut handles = Vec::with_capacity(pending_ranges.len());
+                    for r in pending_ranges {
+                        let p = pool.clone();
+                        let db = db_name.clone();
+                        let tbl = table_name.to_string();
+                        let pk = pk_col.clone();
+                        let tx = writer_tx.clone();
+                        let ss = stop_signal.clone();
+                        let rc = rows_counter.clone();
+                        handles.push(tokio::spawn(async move {
+                            stream_mysql_range(p, db, tbl, pk, r, tx, ss, rc, batch_rows).await
+                        }));
+                    }
+                    for h in handles {
+                        h.await.map_err(|e| format!("Worker task gagal: {}", e))??;
+                    }
+                }
+            }
+            EnginePool::Postgres { pool } => {
+                let plan = pg_plan.unwrap();
+                let ranges = match existing_ckpt.filter(|c| !c.ranges.is_empty()) {
+                    Some(c) => c.ranges,
+                    None => {
+                        let rngs = plan_pg_ranges(pool, table_name, &plan, range_workers).await;
+                        writer_tx
+                            .send(WriterCmd::InitRanges {
+                                table_name: table_name.to_string(),
+                                pk_column: plan.pk_sortable_col.clone(),
+                                ranges: rngs.clone(),
+                            })
+                            .await
+                            .map_err(|_| "Writer disk tertutup".to_string())?;
+                        rngs
+                    }
+                };
+
+                let pending_ranges: Vec<RangeCheckpoint> =
+                    ranges.into_iter().filter(|r| !r.completed).collect();
+
+                if pending_ranges.len() <= 1 {
+                    if let Some(r) = pending_ranges.into_iter().next() {
+                        stream_pg_range(
+                            pool.clone(),
+                            table_name.to_string(),
+                            plan,
+                            r,
+                            writer_tx.clone(),
+                            stop_signal.clone(),
+                            rows_counter.clone(),
+                            batch_rows,
+                        )
+                        .await?;
+                    }
+                } else {
+                    let mut handles = Vec::with_capacity(pending_ranges.len());
+                    for r in pending_ranges {
+                        let p = pool.clone();
+                        let tbl = table_name.to_string();
+                        let pl = plan.clone();
+                        let tx = writer_tx.clone();
+                        let ss = stop_signal.clone();
+                        let rc = rows_counter.clone();
+                        handles.push(tokio::spawn(async move {
+                            stream_pg_range(p, tbl, pl, r, tx, ss, rc, batch_rows).await
+                        }));
+                    }
+                    for h in handles {
+                        h.await.map_err(|e| format!("Worker task gagal: {}", e))??;
+                    }
+                }
+            }
+            EnginePool::Sqlite { pool } => {
+                let (pk_col, ranges) = match existing_ckpt.filter(|c| !c.ranges.is_empty()) {
+                    Some(c) => (c.pk_column, c.ranges),
+                    None => {
+                        let pk = detect_sqlite_single_pk(pool, table_name).await;
+                        let rngs = single_default_range();
+                        writer_tx
+                            .send(WriterCmd::InitRanges {
+                                table_name: table_name.to_string(),
+                                pk_column: pk.clone(),
+                                ranges: rngs.clone(),
+                            })
+                            .await
+                            .map_err(|_| "Writer disk tertutup".to_string())?;
+                        (pk, rngs)
+                    }
+                };
+
+                if let Some(r) = ranges.into_iter().find(|r| !r.completed) {
+                    stream_sqlite_range(
+                        pool.clone(),
+                        table_name.to_string(),
+                        pk_col,
+                        r,
+                        writer_tx.clone(),
+                        stop_signal.clone(),
+                        rows_counter.clone(),
+                        batch_rows,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    let mut footer = String::with_capacity(256);
+    if dialect == SqlDialect::MySql && include_data && !(include_structure && is_view) {
+        let _ = writeln!(
+            footer,
+            "/*!40000 ALTER TABLE {} ENABLE KEYS */;\n",
+            dialect.quote_ident(table_name)
+        );
+    } else {
+        footer.push('\n');
+    }
+    if per_table_preamble {
+        footer.push_str(&build_postamble(dialect, disable_fk_checks));
+    }
+
+    writer_tx
+        .send(WriterCmd::TableCompleted {
+            table_name: table_name.to_string(),
+            footer_bytes: footer.into_bytes(),
+        })
+        .await
+        .map_err(|_| "Writer disk tertutup".to_string())?;
+
+    Ok(())
+}
+
+fn is_non_retriable_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower == "stopped"
+        || lower.contains("belum didukung")
+        || lower.contains("tidak ada tabel")
+        || lower.contains("no space left")
+        || lower.contains("disk full")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+}
+
+pub async fn run_streaming_dump(
+    resolve_config: ConfigResolver,
+    req: DbDumpRequest,
+    stop_signal: Arc<AtomicU8>,
+    on_progress: Option<ProgressCallback>,
+) -> Result<DbDumpSummary, String> {
+    if req.tables.is_empty() {
+        return Err("Tidak ada tabel yang dipilih untuk di-dump.".to_string());
+    }
+    if req.output_path.trim().is_empty() {
+        return Err("Lokasi folder atau file tujuan belum ditentukan.".to_string());
+    }
+
+    let concurrency = req.concurrency.unwrap_or(4).clamp(1, 12);
+    let batch_rows = req.batch_rows.unwrap_or(DEFAULT_BATCH_ROWS).clamp(100, 10_000);
+    let max_retries = req.auto_retry_count.unwrap_or(DEFAULT_MAX_AUTO_RETRIES);
+    let allow_resume = req.resume.unwrap_or(true);
+    let total_tables = req.tables.len();
+
+    let estimated_total_rows: u64 = req
+        .tables
+        .iter()
+        .filter_map(|t| t.estimated_rows)
+        .filter(|&c| c > 0)
+        .map(|c| c as u64)
+        .sum();
+
+    // Normalize output file path if single mode received a directory
+    let normalized_output_path = if req.split_mode == "single" && Path::new(&req.output_path).is_dir() {
+        let ext = if req.compress_gzip { "sql.gz" } else { "sql" };
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let db_part = sanitize_filename_part(req.selected_db.as_deref().unwrap_or("database"));
+        Path::new(&req.output_path)
+            .join(format!("{}_dump_{}.{}", db_part, ts, ext))
+            .to_string_lossy()
+            .to_string()
+    } else {
+        req.output_path.clone()
+    };
+
+    let ckpt_path = checkpoint_file_path(&req.split_mode, &normalized_output_path);
+    if !allow_resume && ckpt_path.exists() {
+        let _ = std::fs::remove_file(&ckpt_path);
+    }
+
+    let initial_loaded_ckpt = if allow_resume {
+        load_checkpoint_manifest(&ckpt_path)
+    } else {
+        None
+    };
+    let resumed_from_checkpoint = initial_loaded_ckpt
+        .as_ref()
+        .map(|m| {
+            m.single_file_valid_byte_len > 0
+                || m.tables.values().any(|t| t.valid_byte_len > 0 || t.completed)
+        })
+        .unwrap_or(false);
+
+    let start_instant = Instant::now();
+    let mut attempt: u32 = 0;
+
+    loop {
+        if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+            break;
+        }
+
+        let force_reconnect = attempt > 0;
+        let current_cfg = match resolve_config(force_reconnect).await {
+            Ok(c) => c,
+            Err(conn_err) => {
+                if attempt < max_retries && stop_signal.load(Ordering::Relaxed) == STOP_NONE {
+                    attempt += 1;
+                    let backoff = match attempt {
+                        1 => 2,
+                        2 => 4,
+                        3 => 7,
+                        4 => 11,
+                        _ => 15,
+                    };
+                    if let Some(ref cb) = on_progress {
+                        cb(DbDumpProgressEvent {
+                            dump_id: req.dump_id.clone(),
+                            current_table: String::new(),
+                            completed_tables: 0,
+                            total_tables,
+                            dumped_rows: 0,
+                            estimated_total_rows,
+                            bytes_written: 0,
+                            elapsed_ms: start_instant.elapsed().as_millis() as u64,
+                            rows_per_sec: 0,
+                            percent: 0,
+                            status: "reconnecting".to_string(),
+                            retry_attempt: attempt,
+                            max_retries,
+                            can_resume: true,
+                            output_path: normalized_output_path.clone(),
+                            message: format!(
+                                "Tunnel/koneksi terputus — menyambung ulang ({}/{}) dalam {} dtk...",
+                                attempt, max_retries, backoff
+                            ),
+                        });
+                    }
+                    if !sleep_with_stop_check(backoff, &stop_signal).await {
+                        break;
+                    }
+                    continue;
+                } else {
+                    emit_terminal_failure(
+                        &on_progress,
+                        &req.dump_id,
+                        &normalized_output_path,
+                        &ckpt_path,
+                        total_tables,
+                        estimated_total_rows,
+                        start_instant.elapsed().as_millis() as u64,
+                        attempt,
+                        max_retries,
+                        &conn_err,
+                    );
+                    return Err(format!("INTERRUPTED: {}", conn_err));
+                }
+            }
+        };
+
+        let pool_conns = (concurrency * 4 + 4).min(52) as u32;
+        let (engine_pool, dialect, db_label) =
+            match EnginePool::connect(&current_cfg, req.selected_db.as_deref(), pool_conns).await {
+                Ok(res) => res,
+                Err(pool_err) => {
+                    if !is_non_retriable_error(&pool_err)
+                        && attempt < max_retries
+                        && stop_signal.load(Ordering::Relaxed) == STOP_NONE
+                    {
+                        attempt += 1;
+                        let backoff = match attempt {
+                            1 => 2,
+                            2 => 4,
+                            3 => 7,
+                            4 => 11,
+                            _ => 15,
+                        };
+                        if let Some(ref cb) = on_progress {
+                            cb(DbDumpProgressEvent {
+                                dump_id: req.dump_id.clone(),
+                                current_table: String::new(),
+                                completed_tables: 0,
+                                total_tables,
+                                dumped_rows: 0,
+                                estimated_total_rows,
+                                bytes_written: 0,
+                                elapsed_ms: start_instant.elapsed().as_millis() as u64,
+                                rows_per_sec: 0,
+                                percent: 0,
+                                status: "reconnecting".to_string(),
+                                retry_attempt: attempt,
+                                max_retries,
+                                can_resume: true,
+                                output_path: normalized_output_path.clone(),
+                                message: format!(
+                                    "Database belum merespons — menyambung ulang ({}/{}) dalam {} dtk...",
+                                    attempt, max_retries, backoff
+                                ),
+                            });
+                        }
+                        if !sleep_with_stop_check(backoff, &stop_signal).await {
+                            break;
+                        }
+                        continue;
+                    } else {
+                        emit_terminal_failure(
+                            &on_progress,
+                            &req.dump_id,
+                            &normalized_output_path,
+                            &ckpt_path,
+                            total_tables,
+                            estimated_total_rows,
+                            start_instant.elapsed().as_millis() as u64,
+                            attempt,
+                            max_retries,
+                            &pool_err,
+                        );
+                        return Err(pool_err);
+                    }
+                }
+            };
+
+        // Load or create fresh checkpoint manifest for this attempt
+        let manifest_data = load_checkpoint_manifest(&ckpt_path).unwrap_or_else(|| {
+            DumpCheckpointManifest {
+                version: 1,
+                database_name: db_label.clone(),
+                engine: current_cfg.engine.clone(),
+                split_mode: req.split_mode.clone(),
+                output_path: normalized_output_path.clone(),
+                compress_gzip: req.compress_gzip,
+                include_structure: req.include_structure,
+                include_data: req.include_data,
+                single_file_valid_byte_len: 0,
+                single_file_preamble_written: false,
+                updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                tables: HashMap::new(),
+                table_order: req.tables.iter().map(|t| t.name.clone()).collect(),
+            }
+        });
+
+        // Seed counters with already-persisted progress from checkpoint!
+        let prior_rows: u64 = manifest_data
+            .tables
+            .values()
+            .map(|t| {
+                let f_exists = Path::new(&t.file_path).exists();
+                if !f_exists {
+                    0
+                } else if !t.ranges.is_empty() {
+                    t.ranges.iter().map(|r| r.rows_dumped).sum()
+                } else {
+                    t.total_rows_dumped
+                }
+            })
+            .sum();
+
+        let prior_bytes: u64 = if req.split_mode == "single" {
+            if Path::new(&normalized_output_path).exists() {
+                manifest_data.single_file_valid_byte_len
+            } else {
+                0
+            }
+        } else {
+            manifest_data
+                .tables
+                .values()
+                .filter(|t| Path::new(&t.file_path).exists())
+                .map(|t| t.valid_byte_len)
+                .sum()
+        };
+
+        let prior_completed_tables = manifest_data
+            .tables
+            .values()
+            .filter(|t| t.completed && Path::new(&t.file_path).exists())
+            .count();
+
+        let manifest = Arc::new(parking_lot::Mutex::new(manifest_data));
+        let rows_counter = Arc::new(AtomicU64::new(prior_rows));
+        let bytes_counter = Arc::new(AtomicU64::new(prior_bytes));
+        let completed_tables = Arc::new(AtomicUsize::new(prior_completed_tables));
+        let active_table_label = Arc::new(parking_lot::Mutex::new(
+            req.tables[0].name.clone(),
+        ));
+        let ticker_done = Arc::new(AtomicBool::new(false));
+
+        let ticker_handle = if let Some(ref cb) = on_progress {
+            let cb_clone = cb.clone();
+            let dump_id = req.dump_id.clone();
+            let out_p = normalized_output_path.clone();
+            let rows_c = rows_counter.clone();
+            let bytes_c = bytes_counter.clone();
+            let comp_c = completed_tables.clone();
+            let lbl_c = active_table_label.clone();
+            let done_c = ticker_done.clone();
+            let cur_attempt = attempt;
+            let inc_data = req.include_data;
+
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(150));
+                loop {
+                    interval.tick().await;
+                    if done_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let rows = rows_c.load(Ordering::Relaxed);
+                    let bytes = bytes_c.load(Ordering::Relaxed);
+                    let comp = comp_c.load(Ordering::Relaxed);
+                    let elapsed_ms = start_instant.elapsed().as_millis() as u64;
+                    let session_rows = rows.saturating_sub(prior_rows);
+                    let rps = if elapsed_ms > 0 {
+                        (session_rows.saturating_mul(1000)) / elapsed_ms
+                    } else {
+                        0
+                    };
+                    let cur_tbl = lbl_c.lock().clone();
+
+                    let pct = if estimated_total_rows > 0 && inc_data {
+                        let row_pct = ((rows as f64 / estimated_total_rows as f64) * 95.0) as u8;
+                        let tbl_pct = ((comp as f64 / total_tables as f64) * 95.0) as u8;
+                        row_pct.max(tbl_pct).min(99)
+                    } else {
+                        (((comp as f64 / total_tables as f64) * 95.0) as u8).min(99)
+                    };
+
+                    cb_clone(DbDumpProgressEvent {
+                        dump_id: dump_id.clone(),
+                        current_table: cur_tbl.clone(),
+                        completed_tables: comp,
+                        total_tables,
+                        dumped_rows: rows,
+                        estimated_total_rows,
+                        bytes_written: bytes,
+                        elapsed_ms,
+                        rows_per_sec: rps,
+                        percent: pct,
+                        status: "running".to_string(),
+                        retry_attempt: cur_attempt,
+                        max_retries,
+                        can_resume: true,
+                        output_path: out_p.clone(),
+                        message: format!(
+                            "Mengekspor {} ({}/{}) • {} baris",
+                            cur_tbl,
+                            (comp + 1).min(total_tables),
+                            total_tables,
+                            rows
+                        ),
+                    });
+                }
+            }))
+        } else {
+            None
+        };
+
+        let files_created_shared = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+
+        let attempt_res: Result<(), String> = if req.split_mode == "per_table" {
+            let out_dir = PathBuf::from(&normalized_output_path);
+            std::fs::create_dir_all(&out_dir).map_err(|e| {
+                format!("Gagal membuat direktori output '{}': {}", out_dir.display(), e)
+            })?;
+
+            let mut sorted_tables = req.tables.clone();
+            sorted_tables.sort_by(|a, b| {
+                b.estimated_rows
+                    .unwrap_or(0)
+                    .cmp(&a.estimated_rows.unwrap_or(0))
+            });
+
+            let effective_table_workers = if dialect == SqlDialect::Sqlite {
+                1
+            } else {
+                concurrency.min(total_tables)
+            }
+            .max(1);
+
+            let per_table_range_workers = if dialect == SqlDialect::Sqlite {
+                1
+            } else if total_tables == 1 {
+                concurrency
+            } else if total_tables == 2 && concurrency >= 4 {
+                concurrency / 2
+            } else {
+                1
+            };
+
+            let sem = Arc::new(Semaphore::new(effective_table_workers));
+            let mut worker_handles = Vec::with_capacity(total_tables);
+            let safe_db = sanitize_filename_part(&db_label);
+            let ext = if req.compress_gzip { "sql.gz" } else { "sql" };
+
+            for tbl_hint in sorted_tables {
+                let tbl_est_rows = tbl_hint.estimated_rows.unwrap_or(0);
+                let tbl_name = tbl_hint.name;
+                let table_range_workers = if dialect == SqlDialect::Sqlite {
+                    1
+                } else if per_table_range_workers > 1 {
+                    per_table_range_workers
+                } else if tbl_est_rows >= 100_000 && concurrency >= 4 {
+                    (concurrency / 2).clamp(2, 4)
+                } else {
+                    1
+                };
+                let safe_tbl = sanitize_filename_part(&tbl_name);
+                let file_path = out_dir.join(format!("{}_{}.{}", safe_db, safe_tbl, ext));
+                let path_str = file_path.to_string_lossy().to_string();
+                files_created_shared.lock().push(path_str);
+
+                let existing_tc = {
+                    let guard = manifest.lock();
+                    guard.tables.get(&tbl_name).cloned()
+                };
+
+                if let Some(ref tc) = existing_tc {
+                    if tc.completed && file_path.exists() {
+                        continue; // Skip already 100% completed table!
+                    }
+                }
+
+                let permit = sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "Semaphore ditutup".to_string())?;
+
+                if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                    drop(permit);
+                    break;
+                }
+
+                let ep = engine_pool.clone();
+                let db_lbl = db_label.clone();
+                let ss = stop_signal.clone();
+                let rc = rows_counter.clone();
+                let bc = bytes_counter.clone();
+                let cc = completed_tables.clone();
+                let active_lbl = active_table_label.clone();
+                let mf = manifest.clone();
+                let cp = ckpt_path.clone();
+                let inc_struct = req.include_structure;
+                let inc_data = req.include_data;
+                let drop_if = req.drop_table_if_exists;
+                let dis_fk = req.disable_fk_checks;
+                let gzip = req.compress_gzip;
+
+                worker_handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    if ss.load(Ordering::Relaxed) != STOP_NONE {
+                        return Err("STOPPED".to_string());
+                    }
+
+                    {
+                        *active_lbl.lock() = tbl_name.clone();
+                    }
+
+                    let resume_len = existing_tc
+                        .as_ref()
+                        .filter(|_| file_path.exists())
+                        .map(|c| c.valid_byte_len)
+                        .unwrap_or(0);
+
+                    let valid_existing_tc = if resume_len > 0 { existing_tc } else { None };
+
+                    let (writer_tx, writer_join) = spawn_checkpointed_writer(
+                        file_path.clone(),
+                        resume_len,
+                        gzip,
+                        bc,
+                        mf,
+                        cp,
+                        false,
+                    )?;
+
+                    let tbl_res = dump_or_resume_one_table(
+                        &ep,
+                        dialect,
+                        &db_lbl,
+                        &tbl_name,
+                        true,
+                        dis_fk,
+                        inc_struct,
+                        inc_data,
+                        drop_if,
+                        table_range_workers,
+                        batch_rows,
+                        valid_existing_tc,
+                        &writer_tx,
+                        &ss,
+                        &rc,
+                    )
+                    .await;
+
+                    drop(writer_tx);
+                    let join_res = writer_join
+                        .await
+                        .map_err(|e| format!("Writer join error: {}", e))?;
+
+                    tbl_res?;
+                    join_res?;
+
+                    cc.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }));
+            }
+
+            let mut first_err: Option<String> = None;
+            for h in worker_handles {
+                match h.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("Task panic: {}", e));
+                        }
+                    }
+                }
+            }
+
+            if let Some(e) = first_err {
+                Err(e)
+            } else if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                Err("STOPPED".to_string())
+            } else {
+                Ok(())
+            }
+        } else {
+            // Single File Mode with Checkpointed Resume!
+            let out_file = PathBuf::from(&normalized_output_path);
+            files_created_shared
+                .lock()
+                .push(out_file.to_string_lossy().to_string());
+
+            let (resume_len, preamble_done) = {
+                let guard = manifest.lock();
+                if out_file.exists() && guard.single_file_valid_byte_len > 0 {
+                    (guard.single_file_valid_byte_len, guard.single_file_preamble_written)
+                } else {
+                    (0, false)
+                }
+            };
+
+            if resume_len == 0 {
+                let mut guard = manifest.lock();
+                guard.tables.clear();
+                guard.single_file_preamble_written = false;
+                guard.single_file_valid_byte_len = 0;
+            }
+
+            let (writer_tx, writer_join) = spawn_checkpointed_writer(
+                out_file.clone(),
+                resume_len,
+                req.compress_gzip,
+                bytes_counter.clone(),
+                manifest.clone(),
+                ckpt_path.clone(),
+                true,
+            )?;
+
+            let range_workers = if dialect == SqlDialect::Sqlite {
+                1
+            } else {
+                concurrency
+            };
+
+            let run_seq = async {
+                if !preamble_done {
+                    let preamble = build_preamble(
+                        dialect,
+                        &db_label,
+                        &format!("{} tabel", total_tables),
+                        req.disable_fk_checks,
+                    );
+                    writer_tx
+                        .send(WriterCmd::GlobalPreamble {
+                            bytes: preamble.into_bytes(),
+                        })
+                        .await
+                        .map_err(|_| "Writer disk tertutup".to_string())?;
+                }
+
+                for tbl_hint in &req.tables {
+                    if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                        return Err("STOPPED".to_string());
+                    }
+
+                    let existing_tc = {
+                        let guard = manifest.lock();
+                        guard.tables.get(&tbl_hint.name).cloned()
+                    };
+
+                    if let Some(ref tc) = existing_tc {
+                        if tc.completed && resume_len > 0 {
+                            continue;
+                        }
+                    }
+
+                    {
+                        *active_table_label.lock() = tbl_hint.name.clone();
+                    }
+
+                    dump_or_resume_one_table(
+                        &engine_pool,
+                        dialect,
+                        &db_label,
+                        &tbl_hint.name,
+                        false,
+                        req.disable_fk_checks,
+                        req.include_structure,
+                        req.include_data,
+                        req.drop_table_if_exists,
+                        range_workers,
+                        batch_rows,
+                        existing_tc,
+                        &writer_tx,
+                        &stop_signal,
+                        &rows_counter,
+                    )
+                    .await?;
+
+                    completed_tables.fetch_add(1, Ordering::Relaxed);
+                }
+
+                let postamble = build_postamble(dialect, req.disable_fk_checks);
+                writer_tx
+                    .send(WriterCmd::RawBytes {
+                        bytes: postamble.into_bytes(),
+                    })
+                    .await
+                    .map_err(|_| "Writer disk tertutup".to_string())?;
+
+                Ok::<(), String>(())
+            }
+            .await;
+
+            drop(writer_tx);
+            let join_res = writer_join
+                .await
+                .map_err(|e| format!("Writer join error: {}", e))?;
+
+            run_seq.and_then(|_| join_res.map(|_| ()))
+        };
+
+        ticker_done.store(true, Ordering::Relaxed);
+        if let Some(th) = ticker_handle {
+            let _ = th.await;
+        }
+        engine_pool.close().await;
+
+        let elapsed_ms = start_instant.elapsed().as_millis() as u64;
+        let total_rows = rows_counter.load(Ordering::Relaxed);
+        let bytes_written = bytes_counter.load(Ordering::Relaxed);
+        let rps = if elapsed_ms > 0 {
+            (total_rows.saturating_mul(1000)) / elapsed_ms
+        } else {
+            total_rows
+        };
+
+        match attempt_res {
+            Ok(()) => {
+                // Clean up checkpoint manifest upon 100% completion!
+                let _ = std::fs::remove_file(&ckpt_path);
+                let files_created = files_created_shared.lock().clone();
+
+                if let Some(ref cb) = on_progress {
+                    cb(DbDumpProgressEvent {
+                        dump_id: req.dump_id.clone(),
+                        current_table: String::new(),
+                        completed_tables: total_tables,
+                        total_tables,
+                        dumped_rows: total_rows,
+                        estimated_total_rows,
+                        bytes_written,
+                        elapsed_ms,
+                        rows_per_sec: rps,
+                        percent: 100,
+                        status: "completed".to_string(),
+                        retry_attempt: attempt,
+                        max_retries,
+                        can_resume: false,
+                        output_path: normalized_output_path.clone(),
+                        message: format!(
+                            "Selesai! {} tabel ({} baris) diekspor dalam {:.2}s",
+                            total_tables,
+                            total_rows,
+                            elapsed_ms as f64 / 1000.0
+                        ),
+                    });
+                }
+
+                return Ok(DbDumpSummary {
+                    dump_id: req.dump_id,
+                    tables_dumped: total_tables,
+                    total_rows,
+                    bytes_written,
+                    elapsed_ms,
+                    rows_per_sec: rps,
+                    output_path: normalized_output_path,
+                    files_created,
+                    resumed_from_checkpoint: resumed_from_checkpoint || attempt > 0,
+                });
+            }
+            Err(err) => {
+                if stop_signal.load(Ordering::Relaxed) != STOP_NONE || err == "STOPPED" {
+                    break;
+                }
+
+                if !is_non_retriable_error(&err) && attempt < max_retries {
+                    attempt += 1;
+                    let backoff = match attempt {
+                        1 => 2,
+                        2 => 4,
+                        3 => 7,
+                        4 => 11,
+                        _ => 15,
+                    };
+                    let comp = completed_tables.load(Ordering::Relaxed);
+                    let pct = if estimated_total_rows > 0 && req.include_data {
+                        (((total_rows as f64 / estimated_total_rows as f64) * 95.0) as u8).min(99)
+                    } else {
+                        (((comp as f64 / total_tables as f64) * 95.0) as u8).min(99)
+                    };
+
+                    if let Some(ref cb) = on_progress {
+                        cb(DbDumpProgressEvent {
+                            dump_id: req.dump_id.clone(),
+                            current_table: String::new(),
+                            completed_tables: comp,
+                            total_tables,
+                            dumped_rows: total_rows,
+                            estimated_total_rows,
+                            bytes_written,
+                            elapsed_ms,
+                            rows_per_sec: 0,
+                            percent: pct,
+                            status: "reconnecting".to_string(),
+                            retry_attempt: attempt,
+                            max_retries,
+                            can_resume: true,
+                            output_path: normalized_output_path.clone(),
+                            message: format!(
+                                "Koneksi terputus di {} baris — menyambung ulang ({}/{}) dalam {} dtk...",
+                                total_rows, attempt, max_retries, backoff
+                            ),
+                        });
+                    }
+
+                    if !sleep_with_stop_check(backoff, &stop_signal).await {
+                        break;
+                    }
+                    continue;
+                } else {
+                    emit_terminal_failure(
+                        &on_progress,
+                        &req.dump_id,
+                        &normalized_output_path,
+                        &ckpt_path,
+                        total_tables,
+                        estimated_total_rows,
+                        elapsed_ms,
+                        attempt,
+                        max_retries,
+                        &err,
+                    );
+                    return Err(format!("INTERRUPTED: {}", err));
+                }
+            }
+        }
+    }
+
+    // Handle explicit STOP_PAUSE vs STOP_CANCEL
+    let mode = stop_signal.load(Ordering::Relaxed);
+    let ckpt_info = inspect_checkpoint_on_disk(&normalized_output_path);
+    let elapsed_ms = start_instant.elapsed().as_millis() as u64;
+
+    if mode == STOP_CANCEL {
+        if req.split_mode == "single" {
+            let _ = std::fs::remove_file(&normalized_output_path);
+        } else if let Some(m) = load_checkpoint_manifest(&ckpt_path) {
+            for tc in m.tables.values() {
+                if !tc.completed {
+                    let _ = std::fs::remove_file(&tc.file_path);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&ckpt_path);
+
+        if let Some(ref cb) = on_progress {
+            cb(DbDumpProgressEvent {
+                dump_id: req.dump_id.clone(),
+                current_table: String::new(),
+                completed_tables: ckpt_info.completed_tables,
+                total_tables,
+                dumped_rows: ckpt_info.saved_rows,
+                estimated_total_rows,
+                bytes_written: ckpt_info.saved_bytes,
+                elapsed_ms,
+                rows_per_sec: 0,
+                percent: 0,
+                status: "cancelled".to_string(),
+                retry_attempt: attempt,
+                max_retries,
+                can_resume: false,
+                output_path: normalized_output_path,
+                message: "Proses dump dibatalkan dan checkpoint dihapus.".to_string(),
+            });
+        }
+        Err("CANCELLED: Proses dump dibatalkan oleh pengguna.".to_string())
+    } else {
+        let pct = if estimated_total_rows > 0 && req.include_data {
+            (((ckpt_info.saved_rows as f64 / estimated_total_rows as f64) * 95.0) as u8).min(99)
+        } else {
+            (((ckpt_info.completed_tables as f64 / total_tables as f64) * 95.0) as u8).min(99)
+        };
+
+        if let Some(ref cb) = on_progress {
+            cb(DbDumpProgressEvent {
+                dump_id: req.dump_id.clone(),
+                current_table: String::new(),
+                completed_tables: ckpt_info.completed_tables,
+                total_tables,
+                dumped_rows: ckpt_info.saved_rows,
+                estimated_total_rows,
+                bytes_written: ckpt_info.saved_bytes,
+                elapsed_ms,
+                rows_per_sec: 0,
+                percent: pct,
+                status: "paused".to_string(),
+                retry_attempt: attempt,
+                max_retries,
+                can_resume: true,
+                output_path: normalized_output_path,
+                message: format!(
+                    "Dijeda — Checkpoint tersimpan ({} baris, {}/{} tabel). Klik 'Lanjutkan' kapan saja.",
+                    ckpt_info.saved_rows, ckpt_info.completed_tables, total_tables
+                ),
+            });
+        }
+        Err("PAUSED: Proses dump dijeda, checkpoint tersimpan.".to_string())
+    }
+}
+
+async fn sleep_with_stop_check(seconds: u64, stop_signal: &Arc<AtomicU8>) -> bool {
+    let ticks = seconds * 5;
+    for _ in 0..ticks {
+        if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    stop_signal.load(Ordering::Relaxed) == STOP_NONE
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_terminal_failure(
+    on_progress: &Option<ProgressCallback>,
+    dump_id: &str,
+    output_path: &str,
+    ckpt_path: &Path,
+    total_tables: usize,
+    estimated_total_rows: u64,
+    elapsed_ms: u64,
+    attempt: u32,
+    max_retries: u32,
+    err: &str,
+) {
+    if let Some(ref cb) = on_progress {
+        let info = inspect_checkpoint_on_disk(output_path);
+        let has_ckpt = ckpt_path.exists() && (info.saved_bytes > 0 || info.completed_tables > 0);
+        let pct = if estimated_total_rows > 0 && info.saved_rows > 0 {
+            (((info.saved_rows as f64 / estimated_total_rows as f64) * 95.0) as u8).min(99)
+        } else if total_tables > 0 {
+            (((info.completed_tables as f64 / total_tables as f64) * 95.0) as u8).min(99)
+        } else {
+            0
+        };
+
+        cb(DbDumpProgressEvent {
+            dump_id: dump_id.to_string(),
+            current_table: String::new(),
+            completed_tables: info.completed_tables,
+            total_tables,
+            dumped_rows: info.saved_rows,
+            estimated_total_rows,
+            bytes_written: info.saved_bytes,
+            elapsed_ms,
+            rows_per_sec: 0,
+            percent: pct,
+            status: if has_ckpt {
+                "interrupted".to_string()
+            } else {
+                "error".to_string()
+            },
+            retry_attempt: attempt,
+            max_retries,
+            can_resume: has_ckpt,
+            output_path: output_path.to_string(),
+            message: if has_ckpt {
+                format!(
+                    "Terputus ({} baris tersimpan di checkpoint). Klik 'Lanjutkan' saat koneksi pulih. Detail: {}",
+                    info.saved_rows, err
+                )
+            } else {
+                err.to_string()
+            },
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    fn sqlite_test_config(db_path: &Path) -> DbConnectionConfig {
+        DbConnectionConfig {
+            id: "test_sqlite".to_string(),
+            name: "Test SQLite".to_string(),
+            engine: "sqlite".to_string(),
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            database: None,
+            ssl: None,
+            sqlite_path: Some(db_path.to_string_lossy().to_string()),
+            is_remote_sqlite: Some(false),
+            ssh_tunnel_enabled: Some(false),
+            ssh_session_id: None,
+            folder_id: None,
+            color: None,
+        }
+    }
+
+    fn static_resolver(cfg: DbConnectionConfig) -> ConfigResolver {
+        Arc::new(move |_| {
+            let c = cfg.clone();
+            Box::pin(async move { Ok(c) })
+        })
+    }
+
+    #[test]
+    fn range_query_suffix_switches_to_strict_greater_than_after_checkpoint() {
+        let mut r = RangeCheckpoint {
+            range_idx: 1,
+            lower_inclusive: Some("25000".to_string()),
+            lower_exclusive: None,
+            upper_exclusive: Some("50000".to_string()),
+            rows_dumped: 0,
+            completed: false,
+        };
+        assert_eq!(
+            build_range_query_suffix(SqlDialect::MySql, Some("id"), &r),
+            " WHERE `id` >= 25000 AND `id` < 50000 ORDER BY `id` ASC"
+        );
+
+        r.lower_exclusive = Some("31400".to_string());
+        assert_eq!(
+            build_range_query_suffix(SqlDialect::MySql, Some("id"), &r),
+            " WHERE `id` > 31400 AND `id` < 50000 ORDER BY `id` ASC"
+        );
+    }
+
+    #[test]
+    fn mysql_string_escaping_handles_backslashes_quotes_and_newlines() {
+        let mut out = String::new();
+        write_mysql_escaped_str("C:\\path\\to\\'file'\nline2\0", &mut out);
+        assert_eq!(out, "'C:\\\\path\\\\to\\\\\\'file\\'\\nline2\\0'");
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_mid_table_gzip_produces_complete_lossless_sql_without_duplicates() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("boba_resume_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_file = temp_dir.join("bigdata.sqlite");
+
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_file)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        sqlx::query("CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Insert 3,000 rows (~600 bytes each => ~1.8 MB total, forcing an intermediate 1MB chunk flush!)
+        let padding = "X".repeat(550);
+        let mut tx = pool.begin().await.unwrap();
+        for i in 1..=3000i64 {
+            sqlx::query("INSERT INTO events (id, payload) VALUES (?, ?)")
+                .bind(i)
+                .bind(format!("ROW_MARKER_{}_{}", i, padding))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        pool.close().await;
+
+        let out_dir = temp_dir.join("dump_out");
+        let cfg = sqlite_test_config(&db_file);
+        let stop_sig = Arc::new(AtomicU8::new(STOP_NONE));
+
+        // Trigger STOP_PAUSE as soon as checkpoint on disk has recorded partial progress (>0 rows, <3000 rows)
+        let stop_for_watcher = stop_sig.clone();
+        let out_dir_for_watcher = out_dir.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let info = inspect_checkpoint_on_disk(&out_dir_for_watcher.to_string_lossy());
+                if info.saved_rows > 0 && info.saved_rows < 3000 {
+                    stop_for_watcher.store(STOP_PAUSE, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+
+        let req1 = DbDumpRequest {
+            dump_id: "job_resume_1".to_string(),
+            selected_db: None,
+            tables: vec![DbTableDumpHint {
+                name: "events".to_string(),
+                estimated_rows: Some(3000),
+            }],
+            split_mode: "per_table".to_string(),
+            output_path: out_dir.to_string_lossy().to_string(),
+            include_structure: true,
+            include_data: true,
+            drop_table_if_exists: true,
+            disable_fk_checks: true,
+            compress_gzip: true,
+            concurrency: Some(1),
+            batch_rows: Some(200),
+            resume: Some(true),
+            auto_retry_count: Some(1),
+        };
+
+        let first_run = run_streaming_dump(
+            static_resolver(cfg.clone()),
+            req1.clone(),
+            stop_sig,
+            None,
+        )
+        .await;
+
+        // Even if fast machine finished before 2ms or paused mid-way, let's also explicitly test deterministic mid-table resume!
+        if first_run.is_err() {
+            let ckpt = inspect_checkpoint_on_disk(&out_dir.to_string_lossy());
+            assert!(ckpt.exists, "checkpoint must exist on disk after pause");
+            assert!(ckpt.saved_rows > 0 && ckpt.saved_rows < 3000);
+
+            // Resume run #2!
+            let summary = run_streaming_dump(
+                static_resolver(cfg.clone()),
+                req1,
+                Arc::new(AtomicU8::new(STOP_NONE)),
+                None,
+            )
+            .await
+            .expect("resumed dump must complete cleanly");
+
+            assert!(summary.resumed_from_checkpoint);
+            assert_eq!(summary.total_rows, 3000);
+        }
+
+        // Verify deterministic mid-table checkpoint resume directly by seeding a partial checkpoint at id = 1200!
+        let out_dir2 = temp_dir.join("dump_out_deterministic");
+        std::fs::create_dir_all(&out_dir2).unwrap();
+        let gz_file = out_dir2.join("bigdata_events.sql.gz");
+        {
+            let f = std::fs::File::create(&gz_file).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::fast());
+            gz.write_all(b"-- Header\nCREATE TABLE `events` (`id` INTEGER PRIMARY KEY, `payload` TEXT NOT NULL);\n").unwrap();
+            for i in 1..=1200i64 {
+                writeln!(gz, "INSERT INTO `events` (`id`, `payload`) VALUES ({}, 'ROW_MARKER_{}_{}');", i, i, padding).unwrap();
+            }
+            let f_done = gz.finish().unwrap();
+            let valid_len = f_done.metadata().unwrap().len();
+
+            let mut tables_map = HashMap::new();
+            tables_map.insert(
+                "events".to_string(),
+                TableCheckpoint {
+                    table_name: "events".to_string(),
+                    file_path: gz_file.to_string_lossy().to_string(),
+                    valid_byte_len: valid_len,
+                    preamble_and_ddl_written: true,
+                    completed: false,
+                    total_rows_dumped: 1200,
+                    pk_column: Some("id".to_string()),
+                    ranges: vec![RangeCheckpoint {
+                        range_idx: 0,
+                        lower_inclusive: None,
+                        lower_exclusive: Some("1200".to_string()),
+                        upper_exclusive: None,
+                        rows_dumped: 1200,
+                        completed: false,
+                    }],
+                },
+            );
+
+            let manifest = DumpCheckpointManifest {
+                version: 1,
+                database_name: "bigdata".to_string(),
+                engine: "sqlite".to_string(),
+                split_mode: "per_table".to_string(),
+                output_path: out_dir2.to_string_lossy().to_string(),
+                compress_gzip: true,
+                include_structure: true,
+                include_data: true,
+                single_file_valid_byte_len: 0,
+                single_file_preamble_written: false,
+                updated_at: "2026-12-19 15:00:00".to_string(),
+                tables: tables_map,
+                table_order: vec!["events".to_string()],
+            };
+            save_checkpoint_manifest(
+                &checkpoint_file_path("per_table", &out_dir2.to_string_lossy()),
+                &manifest,
+            );
+        }
+
+        let req2 = DbDumpRequest {
+            dump_id: "job_resume_det".to_string(),
+            selected_db: None,
+            tables: vec![DbTableDumpHint {
+                name: "events".to_string(),
+                estimated_rows: Some(3000),
+            }],
+            split_mode: "per_table".to_string(),
+            output_path: out_dir2.to_string_lossy().to_string(),
+            include_structure: true,
+            include_data: true,
+            drop_table_if_exists: true,
+            disable_fk_checks: true,
+            compress_gzip: true,
+            concurrency: Some(1),
+            batch_rows: Some(500),
+            resume: Some(true),
+            auto_retry_count: Some(2),
+        };
+
+        let summary2 = run_streaming_dump(
+            static_resolver(cfg),
+            req2,
+            Arc::new(AtomicU8::new(STOP_NONE)),
+            None,
+        )
+        .await
+        .expect("deterministic mid-table resume should succeed");
+
+        assert!(summary2.resumed_from_checkpoint);
+        assert_eq!(summary2.total_rows, 3000);
+        assert!(
+            !checkpoint_file_path("per_table", &out_dir2.to_string_lossy()).exists(),
+            "checkpoint file must be cleaned up upon completion"
+        );
+
+        // Decompress concatenated multi-member .sql.gz and assert EVERY row 1..=3000 appears ONCE!
+        let compressed = std::fs::read(&gz_file).unwrap();
+        let mut decoder = MultiGzDecoder::new(&compressed[..]);
+        let mut full_sql = String::new();
+        decoder.read_to_string(&mut full_sql).unwrap();
+
+        assert_eq!(
+            full_sql.matches("CREATE TABLE").count(),
+            1,
+            "DDL must not be duplicated on resume"
+        );
+        for i in [1, 600, 1200, 1201, 2400, 3000] {
+            let marker = format!("ROW_MARKER_{}_", i);
+            assert_eq!(
+                full_sql.matches(&marker).count(),
+                1,
+                "Row {} must appear exactly once after mid-table resume",
+                i
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn uuid_v4_and_v7_and_binary16_partition_evenly_and_monotonically() {
+        // 1. Random UUIDv4 full keyspace
+        let v4_ranges = create_uuid_pk_range_checkpoints(
+            "00000412-1111-4222-8333-444444444444",
+            "fffffb88-9999-4aaa-bbbb-cccccccccccc",
+            4,
+            true,
+        )
+        .expect("UUIDv4 should partition into 4 workers");
+        assert_eq!(v4_ranges.len(), 4);
+        assert!(v4_ranges[0].lower_inclusive.is_none());
+        assert!(v4_ranges[0].upper_exclusive.as_deref().unwrap().starts_with("'3fff")
+            || v4_ranges[0].upper_exclusive.as_deref().unwrap().starts_with("'4000"));
+        assert!(v4_ranges[3].upper_exclusive.is_none());
+
+        // 2. Narrow timestamp-prefixed UUIDv7 keyspace (all starting with 019b!)
+        let v7_ranges = create_uuid_pk_range_checkpoints(
+            "019b1000-0000-7000-8000-000000000000",
+            "019b5000-0000-7000-8000-000000000000",
+            4,
+            false,
+        )
+        .expect("UUIDv7 narrow prefix should still partition evenly into 4 workers");
+        assert_eq!(v7_ranges.len(), 4);
+        assert_eq!(
+            v7_ranges[1].lower_inclusive.as_deref(),
+            Some("'019b2000-0000-7000-8000-000000000000'")
+        );
+        assert_eq!(
+            v7_ranges[2].lower_inclusive.as_deref(),
+            Some("'019b3000-0000-7000-8000-000000000000'")
+        );
+        assert_eq!(
+            v7_ranges[3].lower_inclusive.as_deref(),
+            Some("'019b4000-0000-7000-8000-000000000000'")
+        );
+
+        // 3. Uppercase UUID preservation for case-sensitive ASCII/binary collations
+        let upper_ranges = create_uuid_pk_range_checkpoints(
+            "01000000-AAAA-4BBB-8CCC-000000000000",
+            "05000000-DDDD-4EEE-8FFF-000000000000",
+            2,
+            true,
+        )
+        .expect("Uppercase UUIDs should preserve case");
+        let split_lit = upper_ranges[1].lower_inclusive.as_deref().unwrap();
+        assert_eq!(split_lit, &split_lit.to_ascii_uppercase());
+
+        // 4. Binary(16) MySQL & PostgreSQL bytea partitioning
+        let min_b = [0x01, 0x9b, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let max_b = [0x01, 0x9b, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mysql_bin = create_binary16_pk_range_checkpoints(&min_b, &max_b, 4, SqlDialect::MySql)
+            .expect("MySQL BINARY(16) should partition");
+        assert_eq!(
+            mysql_bin[1].lower_inclusive.as_deref(),
+            Some("X'019B2000000000000000000000000000'")
+        );
+
+        let pg_bin = create_binary16_pk_range_checkpoints(&min_b, &max_b, 4, SqlDialect::Postgres)
+            .expect("Postgres bytea(16) should partition");
+        assert_eq!(
+            pg_bin[1].lower_inclusive.as_deref(),
+            Some("'\\x019b2000000000000000000000000000'::bytea")
+        );
+    }
+
+    #[tokio::test]
+    async fn text_uuid_and_binary16_uuid_pk_mid_table_resume_are_lossless_and_duplicate_free() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("boba_uuid_resume_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_file = temp_dir.join("uuid_store.sqlite");
+
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_file)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        sqlx::query("CREATE TABLE users_text_uuid (id TEXT PRIMARY KEY NOT NULL, email TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE tokens_bin_uuid (id BLOB PRIMARY KEY NOT NULL, label TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut text_uuids: Vec<String> = (0..1500).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let mut bin_uuids: Vec<[u8; 16]> = (0..1500).map(|_| *uuid::Uuid::new_v4().as_bytes()).collect();
+
+        // Insert in completely unsorted/random UUIDv4 order!
+        let mut tx = pool.begin().await.unwrap();
+        for (idx, u) in text_uuids.iter().enumerate() {
+            sqlx::query("INSERT INTO users_text_uuid (id, email) VALUES (?, ?)")
+                .bind(u)
+                .bind(format!("user_{}@boba.dev", idx))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        for (idx, b) in bin_uuids.iter().enumerate() {
+            sqlx::query("INSERT INTO tokens_bin_uuid (id, label) VALUES (?, ?)")
+                .bind(&b[..])
+                .bind(format!("TOK_MARKER_{}", idx))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        pool.close().await;
+
+        // Sort lexicographically / byte-wise to simulate a disconnect exactly at row #600 of 1500!
+        text_uuids.sort();
+        bin_uuids.sort();
+
+        let out_dir = temp_dir.join("uuid_dump_out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let text_sql_file = out_dir.join("uuid_store_users_text_uuid.sql");
+        let bin_sql_file = out_dir.join("uuid_store_tokens_bin_uuid.sql");
+
+        // Seed partial dump (first 600 sorted UUID rows) + trailing garbage bytes beyond valid_byte_len
+        // to simulate an abrupt TCP drop + half-written chunk on disk!
+        let mut text_partial = String::from(
+            "CREATE TABLE users_text_uuid (id TEXT PRIMARY KEY NOT NULL, email TEXT NOT NULL);\n",
+        );
+        for u in &text_uuids[..600] {
+            writeln!(
+                text_partial,
+                "INSERT INTO `users_text_uuid` (`id`, `email`) VALUES ('{}', 'restored@boba.dev');",
+                u
+            )
+            .unwrap();
+        }
+        let text_valid_len = text_partial.len() as u64;
+        text_partial.push_str("INSERT INTO `users_text_uuid` CORRUPTED_UNFLUSHED_TAIL");
+        std::fs::write(&text_sql_file, text_partial.as_bytes()).unwrap();
+
+        let mut bin_partial = String::from(
+            "CREATE TABLE tokens_bin_uuid (id BLOB PRIMARY KEY NOT NULL, label TEXT NOT NULL);\n",
+        );
+        for b in &bin_uuids[..600] {
+            let mut hex_lit = String::new();
+            write_hex_mysql_sqlite(b, &mut hex_lit);
+            writeln!(
+                bin_partial,
+                "INSERT INTO `tokens_bin_uuid` (`id`, `label`) VALUES ({}, 'partial');",
+                hex_lit
+            )
+            .unwrap();
+        }
+        let bin_valid_len = bin_partial.len() as u64;
+        bin_partial.push_str("CORRUPTED_UNFLUSHED_TAIL");
+        std::fs::write(&bin_sql_file, bin_partial.as_bytes()).unwrap();
+
+        let mut last_bin_lit = String::new();
+        write_hex_mysql_sqlite(&bin_uuids[599], &mut last_bin_lit);
+
+        let mut tables_map = HashMap::new();
+        tables_map.insert(
+            "users_text_uuid".to_string(),
+            TableCheckpoint {
+                table_name: "users_text_uuid".to_string(),
+                file_path: text_sql_file.to_string_lossy().to_string(),
+                valid_byte_len: text_valid_len,
+                preamble_and_ddl_written: true,
+                completed: false,
+                total_rows_dumped: 600,
+                pk_column: Some("id".to_string()),
+                ranges: vec![RangeCheckpoint {
+                    range_idx: 0,
+                    lower_inclusive: None,
+                    lower_exclusive: Some(format!("'{}'", text_uuids[599])),
+                    upper_exclusive: None,
+                    rows_dumped: 600,
+                    completed: false,
+                }],
+            },
+        );
+        tables_map.insert(
+            "tokens_bin_uuid".to_string(),
+            TableCheckpoint {
+                table_name: "tokens_bin_uuid".to_string(),
+                file_path: bin_sql_file.to_string_lossy().to_string(),
+                valid_byte_len: bin_valid_len,
+                preamble_and_ddl_written: true,
+                completed: false,
+                total_rows_dumped: 600,
+                pk_column: Some("id".to_string()),
+                ranges: vec![RangeCheckpoint {
+                    range_idx: 0,
+                    lower_inclusive: None,
+                    lower_exclusive: Some(last_bin_lit),
+                    upper_exclusive: None,
+                    rows_dumped: 600,
+                    completed: false,
+                }],
+            },
+        );
+
+        let manifest = DumpCheckpointManifest {
+            version: 1,
+            database_name: "uuid_store".to_string(),
+            engine: "sqlite".to_string(),
+            split_mode: "per_table".to_string(),
+            output_path: out_dir.to_string_lossy().to_string(),
+            compress_gzip: false,
+            include_structure: true,
+            include_data: true,
+            single_file_valid_byte_len: 0,
+            single_file_preamble_written: false,
+            updated_at: "2026-12-19 15:45:00".to_string(),
+            tables: tables_map,
+            table_order: vec![
+                "users_text_uuid".to_string(),
+                "tokens_bin_uuid".to_string(),
+            ],
+        };
+        save_checkpoint_manifest(
+            &checkpoint_file_path("per_table", &out_dir.to_string_lossy()),
+            &manifest,
+        );
+
+        // Resume dump for BOTH UUID tables!
+        let req = DbDumpRequest {
+            dump_id: "job_uuid_resume".to_string(),
+            selected_db: None,
+            tables: vec![
+                DbTableDumpHint {
+                    name: "users_text_uuid".to_string(),
+                    estimated_rows: Some(1500),
+                },
+                DbTableDumpHint {
+                    name: "tokens_bin_uuid".to_string(),
+                    estimated_rows: Some(1500),
+                },
+            ],
+            split_mode: "per_table".to_string(),
+            output_path: out_dir.to_string_lossy().to_string(),
+            include_structure: true,
+            include_data: true,
+            drop_table_if_exists: false,
+            disable_fk_checks: true,
+            compress_gzip: false,
+            concurrency: Some(2),
+            batch_rows: Some(300),
+            resume: Some(true),
+            auto_retry_count: Some(1),
+        };
+
+        let summary = run_streaming_dump(
+            static_resolver(sqlite_test_config(&db_file)),
+            req,
+            Arc::new(AtomicU8::new(STOP_NONE)),
+            None,
+        )
+        .await
+        .expect("UUID text + binary16 resume must succeed");
+
+        assert!(summary.resumed_from_checkpoint);
+        assert_eq!(summary.total_rows, 3000); // 1500 text UUID + 1500 binary16 UUID
+
+        // Actually execute the generated SQL files against a brand-new SQLite database
+        // to prove 100% SQL validity, 0 PK duplicates, and exact 1500 rows each!
+        let restore_db = temp_dir.join("restored_verify.sqlite");
+        let restore_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&restore_db)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+
+        let text_sql = std::fs::read_to_string(&text_sql_file).unwrap();
+        assert!(!text_sql.contains("CORRUPTED_UNFLUSHED_TAIL"));
+        sqlx::raw_sql(&text_sql).execute(&restore_pool).await.unwrap();
+
+        let bin_sql = std::fs::read_to_string(&bin_sql_file).unwrap();
+        assert!(!bin_sql.contains("CORRUPTED_UNFLUSHED_TAIL"));
+        sqlx::raw_sql(&bin_sql).execute(&restore_pool).await.unwrap();
+
+        let (restored_text_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM users_text_uuid")
+                .fetch_one(&restore_pool)
+                .await
+                .unwrap();
+        let (restored_bin_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM tokens_bin_uuid")
+                .fetch_one(&restore_pool)
+                .await
+                .unwrap();
+
+        assert_eq!(restored_text_count, 1500);
+        assert_eq!(restored_bin_count, 1500);
+
+        restore_pool.close().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}

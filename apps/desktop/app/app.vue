@@ -19,6 +19,12 @@
     <AppDialog />
   </div>
 
+  <!-- Dedicated Database Dump Window View (Rendered when url query has window=dbdump) -->
+  <div v-else-if="isDbDumpWindow" class="h-screen w-screen overflow-hidden">
+    <DatabaseDumpWindow :window-key="dbDumpWindowKey" />
+    <AppDialog />
+  </div>
+
   <div v-else class="h-screen w-screen flex flex-col bg-boba-950 text-slate-100 overflow-hidden select-none">
     <!-- Top Global App Bar -->
     <header
@@ -406,6 +412,7 @@
     <VaultLockModal />
     <AppDialog />
     <AiProviderModal />
+    <DbDumpTray />
 
     <!-- Tab Context Menu Floating Overlay -->
     <div
@@ -472,6 +479,7 @@ import { Icon } from '@iconify/vue';
 import ServerMonitoringView from './components/ServerMonitoringView.vue';
 import Sidebar from './components/Sidebar.vue';
 import ServerInstallerModal from './components/ServerInstallerModal.vue';
+import DatabaseDumpWindow from './components/DatabaseDumpWindow.vue';
 
 // Check if this window was opened as dedicated window
 const isMonitoringWindow = ref(false);
@@ -481,6 +489,9 @@ const monitoringHostTitle = ref('');
 const isInstallerWindow = ref(false);
 const installerSessionId = ref('');
 const installerHostTitle = ref('');
+
+const isDbDumpWindow = ref(false);
+const dbDumpWindowKey = ref('');
 
 if (typeof window !== 'undefined') {
   const urlParams = new URLSearchParams(window.location.search);
@@ -492,6 +503,9 @@ if (typeof window !== 'undefined') {
     isMonitoringWindow.value = true;
     monitoringSessionId.value = urlParams.get('sessionId') || '';
     monitoringHostTitle.value = urlParams.get('title') || 'Server Monitoring';
+  } else if (urlParams.get('window') === 'dbdump' || window.location.hash.includes('dbdump')) {
+    isDbDumpWindow.value = true;
+    dbDumpWindowKey.value = urlParams.get('key') || '';
   }
 }
 import TerminalTab from './components/TerminalTab.vue';
@@ -512,6 +526,7 @@ import ShortcutsModal from './components/ShortcutsModal.vue';
 import CommandPaletteModal from './components/CommandPaletteModal.vue';
 import AutoLockSettingsModal from './components/AutoLockSettingsModal.vue';
 import DbConnectionModal from './components/DbConnectionModal.vue';
+import DbDumpTray from './components/DbDumpTray.vue';
 import WindowControls from './components/WindowControls.vue';
 
 import { useVaultStore } from './stores/vaultStore.js';

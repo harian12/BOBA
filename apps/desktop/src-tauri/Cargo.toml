@@ -1,6 +1,6 @@
 [package]
 name = "boba-desktop"
-version = "0.2.34"
+version = "0.2.35"
 description = "BOBA - Remote Terminal & SFTP Suite with Multi-Device Sync"
 authors = ["BOBA Team"]
 edition = "2021"
@@ -40,3 +40,6 @@ bigdecimal = "0.4"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "mysql", "postgres", "sqlite", "json", "chrono", "uuid", "rust_decimal", "bigdecimal"] }
 redis = { version = "0.26", default-features = false, features = ["tokio-comp", "aio"] }
 keyring = "4.2.0"
+futures-util = "0.3"
+flate2 = "1.1"
+rfd = "0.15"

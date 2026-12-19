@@ -1,10 +1,39 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
+import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
 
 export const tauriBridge = {
   async getAppDataDir(): Promise<string> {
     return await invoke('fs_get_app_data_dir');
+  },
+
+  async getDownloadDir(): Promise<string> {
+    return await invoke('fs_get_download_dir');
+  },
+
+  async fsPickFolder(defaultPath?: string, title?: string): Promise<string | null> {
+    return await invoke('fs_pick_folder', {
+      defaultPath: defaultPath || null,
+      title: title || null,
+    });
+  },
+
+  async fsPickSaveFile(
+    defaultName: string,
+    defaultDir?: string,
+    title?: string,
+    compressGzip?: boolean
+  ): Promise<string | null> {
+    return await invoke('fs_pick_save_file', {
+      defaultDir: defaultDir || null,
+      defaultName,
+      title: title || null,
+      compressGzip: compressGzip ?? false,
+    });
+  },
+
+  async fsRevealInExplorer(path: string): Promise<void> {
+    return await invoke('fs_reveal_in_explorer', { path });
   },
 
   // DBMS commands
@@ -42,6 +71,82 @@ export const tauriBridge = {
 
   async dbmsGetDatabaseUsers(config: DbConnectionConfig): Promise<DbUserItem[]> {
     return await invoke('dbms_get_database_users', { config });
+  },
+
+  async openDbDumpWindow(
+    config: DbConnectionConfig,
+    activeDb: string | undefined,
+    tables: DbTableMeta[],
+    initialSelectedTable?: string
+  ): Promise<void> {
+    return await invoke('open_db_dump_window', {
+      config,
+      activeDb: activeDb || null,
+      tables,
+      initialSelectedTable: initialSelectedTable || null,
+    });
+  },
+
+  async dbmsGetDumpWindowContext(windowKey: string): Promise<DbDumpWindowContext | null> {
+    return await invoke('dbms_get_dump_window_context', { windowKey });
+  },
+
+  onDbmsDumpWindowContext(callback: (payload: DbDumpWindowContext) => void): Promise<UnlistenFn> {
+    return listen('dbms-dump-window-context', (event) => {
+      callback(event.payload as DbDumpWindowContext);
+    });
+  },
+
+  async dbmsDispatchDump(
+    config: DbConnectionConfig,
+    request: DbDumpRequest,
+    databaseName: string,
+    revealWhenDone: boolean
+  ): Promise<DbDumpJobInfo> {
+    return await invoke('dbms_dispatch_dump', {
+      config,
+      request,
+      databaseName,
+      revealWhenDone,
+    });
+  },
+
+  async dbmsResumeDump(dumpId: string): Promise<DbDumpJobInfo> {
+    return await invoke('dbms_resume_dump', { dumpId });
+  },
+
+  async dbmsStartDump(config: DbConnectionConfig, request: DbDumpRequest): Promise<DbDumpSummary> {
+    return await invoke('dbms_start_dump', { config, request });
+  },
+
+  async dbmsPauseDump(dumpId: string): Promise<boolean> {
+    return await invoke('dbms_pause_dump', { dumpId });
+  },
+
+  async dbmsCancelDump(dumpId: string): Promise<boolean> {
+    return await invoke('dbms_cancel_dump', { dumpId });
+  },
+
+  async dbmsListDumpJobs(): Promise<DbDumpJobInfo[]> {
+    return await invoke('dbms_list_dump_jobs');
+  },
+
+  async dbmsRemoveDumpJob(dumpId: string, deleteCheckpoint: boolean = false): Promise<boolean> {
+    return await invoke('dbms_remove_dump_job', { dumpId, deleteCheckpoint });
+  },
+
+  async dbmsClearFinishedDumpJobs(): Promise<void> {
+    return await invoke('dbms_clear_finished_dump_jobs');
+  },
+
+  async dbmsInspectDumpCheckpoint(outputPath: string): Promise<DbCheckpointInfo> {
+    return await invoke('dbms_inspect_dump_checkpoint', { outputPath });
+  },
+
+  onDbmsDumpProgress(callback: (payload: DbDumpProgressEvent) => void): Promise<UnlistenFn> {
+    return listen('dbms-dump-progress', (event) => {
+      callback(event.payload as DbDumpProgressEvent);
+    });
   },
 
   async aiSetProviderSecret(providerId: string, secret: string): Promise<void> {

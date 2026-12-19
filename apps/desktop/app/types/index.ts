@@ -154,6 +154,115 @@ export interface DbQueryResult {
   error?: string | null;
 }
 
+export interface DbTableDumpHint {
+  name: string;
+  estimatedRows?: number | null;
+}
+
+export type DbDumpJobStatus =
+  | 'running'
+  | 'reconnecting'
+  | 'paused'
+  | 'interrupted'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export interface DbDumpRequest {
+  dumpId: string;
+  selectedDb?: string | null;
+  tables: DbTableDumpHint[];
+  splitMode: 'per_table' | 'single';
+  outputPath: string;
+  includeStructure: boolean;
+  includeData: boolean;
+  dropTableIfExists: boolean;
+  disableFkChecks: boolean;
+  compressGzip: boolean;
+  concurrency?: number;
+  batchRows?: number;
+  resume?: boolean;
+  autoRetryCount?: number;
+}
+
+export interface DbDumpProgressEvent {
+  dumpId: string;
+  currentTable: string;
+  completedTables: number;
+  totalTables: number;
+  dumpedRows: number;
+  estimatedTotalRows: number;
+  bytesWritten: number;
+  elapsedMs: number;
+  rowsPerSec: number;
+  percent: number;
+  status: DbDumpJobStatus;
+  retryAttempt: number;
+  maxRetries: number;
+  canResume: boolean;
+  outputPath: string;
+  message: string;
+}
+
+export interface DbDumpSummary {
+  dumpId: string;
+  tablesDumped: number;
+  totalRows: number;
+  bytesWritten: number;
+  elapsedMs: number;
+  rowsPerSec: number;
+  outputPath: string;
+  filesCreated: string[];
+  resumedFromCheckpoint: boolean;
+}
+
+export interface DbDumpWindowContext {
+  windowKey: string;
+  config: DbConnectionConfig;
+  activeDb?: string | null;
+  tables: DbTableMeta[];
+  initialSelectedTable?: string | null;
+}
+
+export interface DbDumpJobInfo {
+  id: string;
+  connectionName: string;
+  engine: string;
+  databaseName: string;
+  splitMode: 'per_table' | 'single' | string;
+  compressGzip: boolean;
+  currentTable: string;
+  completedTables: number;
+  totalTables: number;
+  dumpedRows: number;
+  estimatedTotalRows: number;
+  bytesWritten: number;
+  elapsedMs: number;
+  rowsPerSec: number;
+  percent: number;
+  status: DbDumpJobStatus;
+  retryAttempt: number;
+  maxRetries: number;
+  canResume: boolean;
+  outputPath: string;
+  message: string;
+  revealWhenDone: boolean;
+  startedAtMs: number;
+}
+
+export interface DbCheckpointInfo {
+  exists: boolean;
+  databaseName: string;
+  splitMode: string;
+  compressGzip: boolean;
+  totalTables: number;
+  completedTables: number;
+  savedRows: number;
+  savedBytes: number;
+  updatedAt: string;
+  tableNames: string[];
+}
+
 export interface RemoteFileItem {
   name: string;
   path: string;

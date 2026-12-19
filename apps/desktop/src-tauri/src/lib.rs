@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod crypto;
 pub mod dbms;
+pub mod dbms_dump;
 pub mod ppk;
 pub mod ssh_session;
 pub mod sync;
@@ -83,6 +84,10 @@ pub fn run() {
             commands::fs_list_local_dir,
             commands::fs_get_local_drives,
             commands::fs_get_app_data_dir,
+            commands::fs_get_download_dir,
+            commands::fs_pick_folder,
+            commands::fs_pick_save_file,
+            commands::fs_reveal_in_explorer,
             commands::fs_read_text_file,
             commands::fs_write_text_file,
             commands::fs_create_dir,
@@ -126,6 +131,17 @@ pub fn run() {
             commands::dbms_kill_process,
             commands::dbms_get_foreign_keys,
             commands::dbms_get_database_users,
+            commands::open_db_dump_window,
+            commands::dbms_get_dump_window_context,
+            commands::dbms_dispatch_dump,
+            commands::dbms_resume_dump,
+            commands::dbms_start_dump,
+            commands::dbms_pause_dump,
+            commands::dbms_cancel_dump,
+            commands::dbms_list_dump_jobs,
+            commands::dbms_remove_dump_job,
+            commands::dbms_clear_finished_dump_jobs,
+            commands::dbms_inspect_dump_checkpoint,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BOBA desktop application");

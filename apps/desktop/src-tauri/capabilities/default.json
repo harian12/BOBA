@@ -5,7 +5,8 @@
   "windows": [
     "main",
     "monitoring-*",
-    "installer-*"
+    "installer-*",
+    "dbdump-*"
   ],
   "permissions": [
     "core:default",

@@ -834,6 +834,123 @@ pub fn fs_get_app_data_dir(app_handle: tauri::AppHandle) -> Result<String, Strin
 }
 
 #[tauri::command]
+pub fn fs_get_download_dir(app_handle: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    app_handle
+        .path()
+        .download_dir()
+        .or_else(|_| app_handle.path().document_dir())
+        .or_else(|_| app_handle.path().app_data_dir())
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| format!("Failed to get download dir: {}", e))
+}
+
+#[tauri::command]
+pub async fn fs_pick_folder(
+    default_path: Option<String>,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(ref t) = title {
+            dlg = dlg.set_title(t);
+        }
+        if let Some(ref dir) = default_path {
+            let p = std::path::Path::new(dir);
+            if p.exists() {
+                dlg = dlg.set_directory(p);
+            } else if let Some(parent) = p.parent().filter(|pp| pp.exists()) {
+                dlg = dlg.set_directory(parent);
+            }
+        }
+        Ok(dlg.pick_folder().map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn fs_pick_save_file(
+    default_dir: Option<String>,
+    default_name: String,
+    title: Option<String>,
+    compress_gzip: Option<bool>,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new().set_file_name(&default_name);
+        if let Some(ref t) = title {
+            dlg = dlg.set_title(t);
+        }
+        if let Some(ref dir) = default_dir {
+            let p = std::path::Path::new(dir);
+            if p.exists() {
+                dlg = dlg.set_directory(p);
+            }
+        }
+        if compress_gzip == Some(true) {
+            dlg = dlg.add_filter("Gzipped SQL Dump", &["gz", "sql"]);
+        } else {
+            dlg = dlg.add_filter("SQL Script", &["sql"]);
+        }
+        Ok(dlg.save_file().map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn fs_reveal_in_explorer(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let target = std::path::Path::new(&path);
+        let dir_to_open = if target.is_file() {
+            target.parent().unwrap_or(target)
+        } else {
+            target
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            if target.is_file() {
+                std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{}", target.display()))
+                    .spawn()
+                    .map_err(|e| format!("Gagal membuka Explorer: {}", e))?;
+            } else {
+                std::process::Command::new("explorer.exe")
+                    .arg(dir_to_open)
+                    .spawn()
+                    .map_err(|e| format!("Gagal membuka Explorer: {}", e))?;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if target.is_file() {
+                std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(target)
+                    .spawn()
+                    .map_err(|e| format!("Gagal membuka Finder: {}", e))?;
+            } else {
+                std::process::Command::new("open")
+                    .arg(dir_to_open)
+                    .spawn()
+                    .map_err(|e| format!("Gagal membuka Finder: {}", e))?;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(dir_to_open)
+                .spawn()
+                .map_err(|e| format!("Gagal membuka File Manager: {}", e))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn sftp_download_folder(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1806,10 +1923,12 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 
 // --- DBMS Commands ---
 
-async fn resolve_db_config_with_tunnel(
+async fn resolve_db_config_with_tunnel_shared(
     app: &AppHandle,
-    state: &AppState,
+    ssh_manager: &Arc<SshManager>,
+    current_vault: &Arc<Mutex<VaultData>>,
     mut config: crate::dbms::DbConnectionConfig,
+    force_reconnect_ssh: bool,
 ) -> Result<crate::dbms::DbConnectionConfig, String> {
     if config.ssh_tunnel_enabled != Some(true) {
         return Ok(config);
@@ -1828,9 +1947,16 @@ async fn resolve_db_config_with_tunnel(
         .to_string();
 
     let tunnel_sess_id = format!("db_ssh_{}", ssh_sid);
-    if !state.ssh_manager.has_active_session(&tunnel_sess_id) {
+    if force_reconnect_ssh {
+        for t in ssh_manager.list_active_tunnels(Some(&tunnel_sess_id)) {
+            let _ = ssh_manager.stop_tunnel(&t.tunnel_id).await;
+        }
+        ssh_manager.close(&tunnel_sess_id);
+    }
+
+    if !ssh_manager.has_active_session(&tunnel_sess_id) {
         let (sess_cfg, key_opt) = {
-            let vault = state.current_vault.lock();
+            let vault = current_vault.lock();
             let sess = vault
                 .sessions
                 .iter()
@@ -1847,8 +1973,7 @@ async fn resolve_db_config_with_tunnel(
             (sess, key)
         };
 
-        state
-            .ssh_manager
+        ssh_manager
             .connect_async(
                 app.clone(),
                 tunnel_sess_id.clone(),
@@ -1881,8 +2006,7 @@ async fn resolve_db_config_with_tunnel(
     };
     let remote_port = config.port.unwrap_or(default_port);
 
-    let existing = state
-        .ssh_manager
+    let existing = ssh_manager
         .list_active_tunnels(Some(&tunnel_sess_id))
         .into_iter()
         .find(|t| t.remote_host == remote_host && t.remote_port == remote_port);
@@ -1891,8 +2015,7 @@ async fn resolve_db_config_with_tunnel(
         t.local_port
     } else {
         let tunnel_id = format!("db_tun_{}_{}_{}", ssh_sid, remote_host, remote_port);
-        let info = state
-            .ssh_manager
+        let info = ssh_manager
             .start_tunnel(
                 &tunnel_sess_id,
                 &tunnel_id,
@@ -1909,6 +2032,21 @@ async fn resolve_db_config_with_tunnel(
     config.host = Some("127.0.0.1".to_string());
     config.port = Some(local_port);
     Ok(config)
+}
+
+async fn resolve_db_config_with_tunnel(
+    app: &AppHandle,
+    state: &AppState,
+    config: crate::dbms::DbConnectionConfig,
+) -> Result<crate::dbms::DbConnectionConfig, String> {
+    resolve_db_config_with_tunnel_shared(
+        app,
+        &state.ssh_manager,
+        &state.current_vault,
+        config,
+        false,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2006,6 +2144,344 @@ pub async fn dbms_get_database_users(
 ) -> Result<Vec<crate::dbms::DbUserItem>, String> {
     let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
     state.dbms_manager.get_database_users(&resolved).await
+}
+
+fn spawn_dump_worker_task(
+    app: AppHandle,
+    ssh_manager: Arc<SshManager>,
+    current_vault: Arc<Mutex<VaultData>>,
+    dbms_manager: Arc<DbmsManager>,
+    raw_config: crate::dbms::DbConnectionConfig,
+    request: crate::dbms_dump::DbDumpRequest,
+    reveal_when_done: bool,
+) {
+    use tauri::Emitter;
+
+    let app_for_resolver = app.clone();
+    let cfg_for_resolver = raw_config.clone();
+    let resolver: crate::dbms_dump::ConfigResolver = Arc::new(move |force_reconnect| {
+        let app_c = app_for_resolver.clone();
+        let ssh_c = ssh_manager.clone();
+        let vault_c = current_vault.clone();
+        let cfg_c = cfg_for_resolver.clone();
+        Box::pin(async move {
+            resolve_db_config_with_tunnel_shared(&app_c, &ssh_c, &vault_c, cfg_c, force_reconnect)
+                .await
+        })
+    });
+
+    let app_for_events = app.clone();
+    let mgr_for_events = dbms_manager.clone();
+    let cb: crate::dbms_dump::ProgressCallback = Arc::new(move |evt| {
+        mgr_for_events.update_dump_job_from_event(&evt);
+        let _ = app_for_events.emit("dbms-dump-progress", evt);
+    });
+
+    tokio::spawn(async move {
+        let res = dbms_manager
+            .start_streaming_dump(resolver, request, Some(cb))
+            .await;
+
+        if let Ok(summary) = res {
+            if reveal_when_done && !summary.output_path.is_empty() {
+                let _ = fs_reveal_in_explorer(summary.output_path).await;
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn open_db_dump_window(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    config: crate::dbms::DbConnectionConfig,
+    active_db: Option<String>,
+    tables: Vec<crate::dbms::DbTableMeta>,
+    initial_selected_table: Option<String>,
+) -> Result<(), String> {
+    use tauri::Emitter;
+
+    let db_part = active_db
+        .as_deref()
+        .or(config.database.as_deref())
+        .unwrap_or("default");
+    let raw_key = format!("{}_{}", config.id, db_part);
+    let safe_key: String = raw_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let win_label = format!("dbdump-{}", safe_key);
+
+    let ctx = crate::dbms::DbDumpWindowContext {
+        window_key: safe_key.clone(),
+        config: config.clone(),
+        active_db: active_db.clone(),
+        tables,
+        initial_selected_table,
+    };
+    state
+        .dbms_manager
+        .set_dump_window_context(safe_key.clone(), ctx.clone());
+
+    if let Some(existing_win) = app_handle.get_webview_window(&win_label) {
+        let _ = app_handle.emit("dbms-dump-window-context", &ctx);
+        let _ = existing_win.unminimize();
+        let _ = existing_win.set_focus();
+        return Ok(());
+    }
+
+    let url_str = format!("index.html?window=dbdump&key={}", safe_key);
+    let win_title = format!("BOBA Database Dump - {} ({})", config.name, db_part);
+
+    tauri::WebviewWindowBuilder::new(
+        &app_handle,
+        &win_label,
+        tauri::WebviewUrl::App(url_str.into()),
+    )
+    .title(win_title)
+    .inner_size(980.0, 720.0)
+    .min_inner_size(760.0, 560.0)
+    .resizable(true)
+    .decorations(false)
+    .shadow(true)
+    .build()
+    .map_err(|e| format!("Gagal membuka window Database Dump: {}", e))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn dbms_get_dump_window_context(
+    state: State<'_, AppState>,
+    window_key: String,
+) -> Result<Option<crate::dbms::DbDumpWindowContext>, String> {
+    Ok(state.dbms_manager.get_dump_window_context(&window_key))
+}
+
+#[tauri::command]
+pub async fn dbms_dispatch_dump(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: crate::dbms::DbConnectionConfig,
+    request: crate::dbms_dump::DbDumpRequest,
+    database_name: String,
+    reveal_when_done: bool,
+) -> Result<crate::dbms::DbDumpJobInfo, String> {
+    let estimated_total_rows: u64 = request
+        .tables
+        .iter()
+        .filter_map(|t| t.estimated_rows)
+        .filter(|&c| c > 0)
+        .map(|c| c as u64)
+        .sum();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let info = crate::dbms::DbDumpJobInfo {
+        id: request.dump_id.clone(),
+        connection_name: config.name.clone(),
+        engine: config.engine.to_uppercase(),
+        database_name,
+        split_mode: request.split_mode.clone(),
+        compress_gzip: request.compress_gzip,
+        current_table: request
+            .tables
+            .first()
+            .map(|t| t.name.clone())
+            .unwrap_or_default(),
+        completed_tables: 0,
+        total_tables: request.tables.len(),
+        dumped_rows: 0,
+        estimated_total_rows,
+        bytes_written: 0,
+        elapsed_ms: 0,
+        rows_per_sec: 0,
+        percent: 0,
+        status: "running".to_string(),
+        retry_attempt: 0,
+        max_retries: request.auto_retry_count.unwrap_or(5),
+        can_resume: true,
+        output_path: request.output_path.clone(),
+        message: "Menghubungkan stream Rust ke database...".to_string(),
+        reveal_when_done,
+        started_at_ms: now_ms,
+    };
+
+    state
+        .dbms_manager
+        .upsert_dump_job(info.clone(), config.clone(), request.clone());
+
+    spawn_dump_worker_task(
+        app,
+        state.ssh_manager.clone(),
+        state.current_vault.clone(),
+        state.dbms_manager.clone(),
+        config,
+        request,
+        reveal_when_done,
+    );
+
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn dbms_resume_dump(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dump_id: String,
+) -> Result<crate::dbms::DbDumpJobInfo, String> {
+    let (mut info, config, mut request) = state
+        .dbms_manager
+        .get_stored_dump_job(&dump_id)
+        .ok_or_else(|| "Data job dump tidak ditemukan di memori.".to_string())?;
+
+    if matches!(info.status.as_str(), "running" | "reconnecting") {
+        return Ok(info);
+    }
+
+    request.resume = Some(true);
+    info.status = "running".to_string();
+    info.retry_attempt = 0;
+    info.message = "Melanjutkan proses dump dari checkpoint terakhir...".to_string();
+
+    let reveal = info.reveal_when_done;
+    state
+        .dbms_manager
+        .upsert_dump_job(info.clone(), config.clone(), request.clone());
+
+    spawn_dump_worker_task(
+        app,
+        state.ssh_manager.clone(),
+        state.current_vault.clone(),
+        state.dbms_manager.clone(),
+        config,
+        request,
+        reveal,
+    );
+
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn dbms_start_dump(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: crate::dbms::DbConnectionConfig,
+    request: crate::dbms_dump::DbDumpRequest,
+) -> Result<crate::dbms_dump::DbDumpSummary, String> {
+    use tauri::Emitter;
+    let ssh_manager = state.ssh_manager.clone();
+    let current_vault = state.current_vault.clone();
+    let app_for_resolver = app.clone();
+    let raw_cfg = config.clone();
+
+    let resolver: crate::dbms_dump::ConfigResolver = Arc::new(move |force_reconnect| {
+        let app_c = app_for_resolver.clone();
+        let ssh_c = ssh_manager.clone();
+        let vault_c = current_vault.clone();
+        let cfg_c = raw_cfg.clone();
+        Box::pin(async move {
+            resolve_db_config_with_tunnel_shared(&app_c, &ssh_c, &vault_c, cfg_c, force_reconnect)
+                .await
+        })
+    });
+
+    let app_for_events = app.clone();
+    let mgr_for_events = state.dbms_manager.clone();
+    let cb: crate::dbms_dump::ProgressCallback = std::sync::Arc::new(move |evt| {
+        mgr_for_events.update_dump_job_from_event(&evt);
+        let _ = app_for_events.emit("dbms-dump-progress", evt);
+    });
+    state
+        .dbms_manager
+        .start_streaming_dump(resolver, request, Some(cb))
+        .await
+}
+
+#[tauri::command]
+pub async fn dbms_pause_dump(
+    state: State<'_, AppState>,
+    dump_id: String,
+) -> Result<bool, String> {
+    Ok(state.dbms_manager.pause_streaming_dump(&dump_id))
+}
+
+#[tauri::command]
+pub async fn dbms_cancel_dump(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dump_id: String,
+) -> Result<bool, String> {
+    use tauri::Emitter;
+    let ok = state.dbms_manager.cancel_streaming_dump(&dump_id);
+    if ok {
+        if let Some((info, _, _)) = state.dbms_manager.get_stored_dump_job(&dump_id) {
+            if info.status == "cancelled" {
+                let _ = app.emit(
+                    "dbms-dump-progress",
+                    crate::dbms_dump::DbDumpProgressEvent {
+                        dump_id,
+                        current_table: String::new(),
+                        completed_tables: info.completed_tables,
+                        total_tables: info.total_tables,
+                        dumped_rows: info.dumped_rows,
+                        estimated_total_rows: info.estimated_total_rows,
+                        bytes_written: info.bytes_written,
+                        elapsed_ms: info.elapsed_ms,
+                        rows_per_sec: 0,
+                        percent: 0,
+                        status: "cancelled".to_string(),
+                        retry_attempt: 0,
+                        max_retries: info.max_retries,
+                        can_resume: false,
+                        output_path: info.output_path,
+                        message: info.message,
+                    },
+                );
+            }
+        }
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+pub fn dbms_list_dump_jobs(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::dbms::DbDumpJobInfo>, String> {
+    Ok(state.dbms_manager.list_dump_jobs())
+}
+
+#[tauri::command]
+pub fn dbms_remove_dump_job(
+    state: State<'_, AppState>,
+    dump_id: String,
+    delete_checkpoint: Option<bool>,
+) -> Result<bool, String> {
+    Ok(state
+        .dbms_manager
+        .remove_dump_job(&dump_id, delete_checkpoint.unwrap_or(false)))
+}
+
+#[tauri::command]
+pub fn dbms_clear_finished_dump_jobs(state: State<'_, AppState>) -> Result<(), String> {
+    state.dbms_manager.clear_finished_dump_jobs();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn dbms_inspect_dump_checkpoint(
+    output_path: String,
+) -> Result<crate::dbms_dump::DbCheckpointInfo, String> {
+    Ok(crate::dbms_dump::inspect_checkpoint_on_disk(&output_path))
 }
 
 // --- Local AI Provider Auto-Discovery ---

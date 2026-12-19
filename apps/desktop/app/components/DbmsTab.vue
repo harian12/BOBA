@@ -54,11 +54,20 @@
           </button>
           <button
             @click="openDatabaseDumpModal()"
-            title="Dump Database ke File .sql (Pilih Tabel)"
-            class="py-1 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-sky-500/60 rounded text-slate-300 hover:text-sky-300 transition"
+            title="Dump Database ke File .sql (Berjalan di Background)"
+            class="relative py-1 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-sky-500/60 rounded text-slate-300 hover:text-sky-300 transition"
           >
-            <Icon icon="lucide:database-backup" class="w-3.5 h-3.5 text-sky-400" />
-            <span class="text-[9px] text-slate-400 font-sans mt-0.5">Dump</span>
+            <Icon
+              :icon="dumpQueueStore.hasRunningJobs ? 'lucide:loader-2' : 'lucide:database-backup'"
+              :class="['w-3.5 h-3.5 text-sky-400', dumpQueueStore.hasRunningJobs ? 'animate-spin' : '']"
+            />
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5">
+              {{ dumpQueueStore.hasRunningJobs ? `${dumpQueueStore.overallPercent}%` : 'Dump' }}
+            </span>
+            <span
+              v-if="dumpQueueStore.hasRunningJobs"
+              class="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-sky-400 animate-ping"
+            ></span>
           </button>
           <button
             @click="isProcesslistOpen = true"
@@ -91,6 +100,18 @@
           <div class="flex items-center justify-between">
             <label class="block text-[10px] font-semibold text-slate-400 uppercase tracking-wider">Database:</label>
             <div class="flex items-center space-x-2">
+              <button
+                v-if="dumpQueueStore.jobs.length > 0"
+                @click="dumpQueueStore.showTray(true)"
+                class="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center space-x-1 font-sans font-medium hover:underline transition"
+                title="Lihat Panel Background Database Dump"
+              >
+                <Icon
+                  :icon="dumpQueueStore.hasRunningJobs ? 'lucide:loader-2' : 'lucide:check-circle-2'"
+                  :class="['w-3 h-3', dumpQueueStore.hasRunningJobs ? 'animate-spin text-sky-400' : '']"
+                />
+                <span>{{ dumpQueueStore.hasRunningJobs ? `Bg (${dumpQueueStore.overallPercent}%)` : 'Riwayat' }}</span>
+              </button>
               <button
                 v-if="engine !== 'redis' && engine !== 'mongodb'"
                 @click="openDatabaseDumpModal()"
@@ -2643,6 +2664,7 @@ import { Icon } from '@iconify/vue';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { useDbmsStore } from '../stores/dbmsStore.js';
+import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
 import { quoteIdent, sqlLiteral, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery } from '../utils/dbmsSql.js';
 import DataImporterModal from './DataImporterModal.vue';
@@ -3114,8 +3136,22 @@ function saveRenameTab(qTab: SubQueryTab) {
 const isImporterOpen = ref(false);
 const isDumpModalOpen = ref(false);
 const dumpInitialTable = ref<string | undefined>(undefined);
+const dumpQueueStore = useDbDumpQueueStore();
 
-function openDatabaseDumpModal(tblName?: string) {
+async function openDatabaseDumpModal(tblName?: string) {
+  if (props.tab.dbConnection) {
+    try {
+      await tauriBridge.openDbDumpWindow(
+        props.tab.dbConnection,
+        activeDatabase.value || undefined,
+        schemaOverview.value?.tables || [],
+        tblName
+      );
+      return;
+    } catch {
+      // Fallback to modal if standalone window unavailable
+    }
+  }
   dumpInitialTable.value = tblName;
   isDumpModalOpen.value = true;
 }
