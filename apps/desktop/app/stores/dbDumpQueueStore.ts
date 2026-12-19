@@ -162,6 +162,18 @@ export const useDbDumpQueueStore = defineStore('dbDumpQueue', () => {
   }
 
   async function cancelJob(dumpId: string) {
+    const job = jobs.value.find(j => j.id === dumpId);
+    const label = job?.databaseName ? `"${job.databaseName}"` : 'ini';
+    const ok = await dialogStore.confirm({
+      title: 'Batalkan proses dump?',
+      description:
+        `Dump ${label} akan dihentikan dan checkpoint beserta file hasil dump yang belum selesai akan dihapus. ` +
+        'Proses tidak bisa dilanjutkan lagi. Gunakan tombol Jeda jika ingin melanjutkan nanti.',
+      confirmText: 'Ya, batalkan',
+      cancelText: 'Lanjutkan dump',
+      isDestructive: true,
+    });
+    if (!ok) return;
     await tauriBridge.dbmsCancelDump(dumpId);
     await refreshJobs();
   }

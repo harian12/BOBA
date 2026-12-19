@@ -24,6 +24,10 @@ const COMMIT_EVERY_STATEMENTS: usize = 50;
 const MIN_PK_SPAN_FOR_PARALLEL: i128 = 10_000;
 const MIN_UUID_ROWS_FOR_PARALLEL: usize = 10_000;
 const DEFAULT_MAX_AUTO_RETRIES: u32 = 5;
+const KEYSET_PAGE_ROWS: usize = 25_000;
+const STREAM_ROW_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const WRITER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub const STOP_NONE: u8 = 0;
 pub const STOP_PAUSE: u8 = 1;
@@ -1181,7 +1185,7 @@ fn build_postamble(dialect: SqlDialect, disable_fk: bool) -> String {
     out
 }
 
-pub fn build_range_query_suffix(
+pub(crate) fn build_range_query_suffix(
     dialect: SqlDialect,
     pk_column: Option<&str>,
     range: &RangeCheckpoint,
@@ -1211,6 +1215,114 @@ pub fn build_range_query_suffix(
     } else {
         String::new()
     }
+}
+
+fn build_paged_range_query_suffix(
+    dialect: SqlDialect,
+    pk_column: Option<&str>,
+    range: &RangeCheckpoint,
+    page_limit: Option<usize>,
+) -> String {
+    let base = build_range_query_suffix(dialect, pk_column, range);
+    if pk_column.is_some() {
+        if let Some(limit) = page_limit {
+            return format!("{} LIMIT {}", base, limit);
+        }
+    }
+    base
+}
+
+async fn await_with_stop<F, T>(
+    stop_signal: &Arc<AtomicU8>,
+    timeout_dur: Duration,
+    timeout_label: &str,
+    fut: F,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+        return Err("STOPPED".to_string());
+    }
+    tokio::pin!(fut);
+    let start = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return res,
+            _ = tokio::time::sleep(STOP_POLL_INTERVAL) => {
+                if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                    return Err("STOPPED".to_string());
+                }
+                if start.elapsed() >= timeout_dur {
+                    return Err(format!(
+                        "Timeout database ({} dtk) saat {}",
+                        timeout_dur.as_secs(),
+                        timeout_label
+                    ));
+                }
+            }
+        }
+    }
+}
+
+async fn next_stream_row<S, R>(
+    stream: &mut S,
+    stop_signal: &Arc<AtomicU8>,
+    table_name: &str,
+    engine_label: &str,
+) -> Result<Option<R>, String>
+where
+    S: futures_util::stream::TryStream<Ok = R, Error = sqlx::Error> + Unpin,
+{
+    if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+        return Err("STOPPED".to_string());
+    }
+    let next_fut = stream.try_next();
+    tokio::pin!(next_fut);
+    let start = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut next_fut => {
+                return res.map_err(|e| {
+                    format!("Koneksi/stream {} terputus pada '{}': {}", engine_label, table_name, e)
+                });
+            }
+            _ = tokio::time::sleep(STOP_POLL_INTERVAL) => {
+                if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                    return Err("STOPPED".to_string());
+                }
+                if start.elapsed() >= STREAM_ROW_IDLE_TIMEOUT {
+                    return Err(format!(
+                        "Stream {} tidak merespons selama {} detik pada tabel '{}'",
+                        engine_label,
+                        STREAM_ROW_IDLE_TIMEOUT.as_secs(),
+                        table_name
+                    ));
+                }
+            }
+        }
+    }
+}
+
+async fn send_writer_cmd_with_stop(
+    writer_tx: &mpsc::Sender<WriterCmd>,
+    stop_signal: &Arc<AtomicU8>,
+    cmd: WriterCmd,
+) -> Result<(), String> {
+    await_with_stop(
+        stop_signal,
+        WRITER_SEND_TIMEOUT,
+        "menulis buffer dump ke disk",
+        async {
+            writer_tx
+                .send(cmd)
+                .await
+                .map_err(|_| "Writer disk tertutup".to_string())
+        },
+    )
+    .await
 }
 
 fn create_int_pk_range_checkpoints(min_id: i128, max_id: i128, workers: usize) -> Vec<RangeCheckpoint> {
@@ -1645,6 +1757,46 @@ async fn fetch_mysql_ddl(
     Ok((ddl, is_view))
 }
 
+async fn flush_pending_chunk_before_exit(
+    table_name: &str,
+    range_idx: usize,
+    rows_in_stmt: &mut usize,
+    stmts_since_commit: &mut usize,
+    rows_in_chunk: &mut u64,
+    last_pk_in_chunk: &mut Option<String>,
+    stmt_buf: &mut String,
+    chunk_buf: &mut String,
+    writer_tx: &mpsc::Sender<WriterCmd>,
+    stop_signal: &Arc<AtomicU8>,
+) {
+    if stop_signal.load(Ordering::Relaxed) == STOP_CANCEL || *rows_in_chunk == 0 {
+        return;
+    }
+    if *rows_in_stmt > 0 {
+        stmt_buf.push_str(";\n");
+        *stmts_since_commit += 1;
+        chunk_buf.push_str(stmt_buf);
+        stmt_buf.clear();
+        *rows_in_stmt = 0;
+    }
+    if *stmts_since_commit > 0 {
+        chunk_buf.push_str("COMMIT;\n");
+        *stmts_since_commit = 0;
+    }
+    if !chunk_buf.is_empty() {
+        let payload = std::mem::take(chunk_buf);
+        let cmd = WriterCmd::DataChunk {
+            table_name: table_name.to_string(),
+            range_idx,
+            rows_in_chunk: *rows_in_chunk,
+            last_pk_literal: last_pk_in_chunk.take(),
+            bytes: payload.into_bytes(),
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(3), writer_tx.send(cmd)).await;
+        *rows_in_chunk = 0;
+    }
+}
+
 async fn stream_mysql_range(
     pool: sqlx::MySqlPool,
     db_name: Option<String>,
@@ -1661,16 +1813,12 @@ async fn stream_mysql_range(
     }
     let q_tbl = SqlDialect::MySql.quote_ident(&table_name);
     let q_from = qualify_mysql_table(db_name.as_deref(), &table_name);
-    let suffix = build_range_query_suffix(SqlDialect::MySql, pk_column.as_deref(), &range);
-    let select_sql = format!("SELECT * FROM {}{}", q_from, suffix);
 
     let mut range_rows: u64 = 0;
     let mut rows_in_chunk: u64 = 0;
     let mut last_pk_in_chunk: Option<String> = None;
 
     {
-        let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
-
         let mut insert_prefix = String::new();
         let mut col_kinds: Vec<ColKind> = Vec::new();
         let mut pk_idx: Option<usize> = None;
@@ -1678,95 +1826,207 @@ async fn stream_mysql_range(
         let mut stmt_buf = String::with_capacity(65536);
         let mut rows_in_stmt: usize = 0;
         let mut stmts_since_commit: usize = 0;
+        let mut cur_range = range.clone();
+        let mut use_force_primary = pk_column.is_some();
+        let page_limit = pk_column.as_ref().map(|_| KEYSET_PAGE_ROWS);
 
-        while let Some(row) = stream
-            .try_next()
-            .await
-            .map_err(|e| format!("Koneksi/stream MySQL terputus pada '{}': {}", table_name, e))?
-        {
-            if (range_rows & 0xFF) == 0 && stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+        loop {
+            if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                let remainder = range_rows & 0x1FF;
+                if remainder > 0 {
+                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                }
+                flush_pending_chunk_before_exit(
+                    &table_name,
+                    range.range_idx,
+                    &mut rows_in_stmt,
+                    &mut stmts_since_commit,
+                    &mut rows_in_chunk,
+                    &mut last_pk_in_chunk,
+                    &mut stmt_buf,
+                    &mut chunk_buf,
+                    &writer_tx,
+                    &stop_signal,
+                )
+                .await;
                 return Err("STOPPED".to_string());
             }
 
-            if insert_prefix.is_empty() {
-                let cols = row.columns();
-                col_kinds = cols
-                    .iter()
-                    .map(|c| classify_mysql_col(c.type_info().name()))
-                    .collect();
-                if let Some(ref pk_name) = pk_column {
-                    pk_idx = cols
-                        .iter()
-                        .position(|c| c.name().eq_ignore_ascii_case(pk_name));
-                }
-                let col_list: String = cols
-                    .iter()
-                    .map(|c| SqlDialect::MySql.quote_ident(c.name()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
-            }
-
-            if rows_in_stmt == 0 {
-                if stmts_since_commit == 0 {
-                    stmt_buf.push_str("START TRANSACTION;\n");
-                }
-                stmt_buf.push_str(&insert_prefix);
-                stmt_buf.push_str("  (");
+            let suffix = build_paged_range_query_suffix(
+                SqlDialect::MySql,
+                pk_column.as_deref(),
+                &cur_range,
+                page_limit,
+            );
+            let force_clause = if use_force_primary {
+                " FORCE INDEX (PRIMARY)"
             } else {
-                stmt_buf.push_str(",\n  (");
-            }
+                ""
+            };
+            let select_sql = format!("SELECT * FROM {}{}{}", q_from, force_clause, suffix);
 
-            for (idx, &kind) in col_kinds.iter().enumerate() {
-                if idx > 0 {
-                    stmt_buf.push_str(", ");
-                }
-                let cell_start = stmt_buf.len();
-                write_mysql_cell(&row, idx, kind, &mut stmt_buf);
-                if Some(idx) == pk_idx {
-                    last_pk_in_chunk = Some(stmt_buf[cell_start..].to_string());
-                }
-            }
-            stmt_buf.push(')');
-            rows_in_stmt += 1;
-            rows_in_chunk += 1;
-            range_rows += 1;
+            let mut page_rows: usize = 0;
+            let mut page_last_pk: Option<String> = None;
+            let mut retry_without_force = false;
 
-            if (range_rows & 0x1FF) == 0 {
-                rows_counter.fetch_add(512, Ordering::Relaxed);
-            }
+            {
+                let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
 
-            if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
-                stmt_buf.push_str(";\n");
-                stmts_since_commit += 1;
-                if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
-                    stmt_buf.push_str("COMMIT;\n");
-                    stmts_since_commit = 0;
-                }
-                chunk_buf.push_str(&stmt_buf);
-                stmt_buf.clear();
-                rows_in_stmt = 0;
+                loop {
+                    let next_res =
+                        next_stream_row(&mut stream, &stop_signal, &table_name, "MySQL").await;
+                    let row = match next_res {
+                        Ok(Some(r)) => r,
+                        Ok(None) => break,
+                        Err(err) => {
+                            let lower = err.to_ascii_lowercase();
+                            if range_rows == 0
+                                && page_rows == 0
+                                && use_force_primary
+                                && err != "STOPPED"
+                                && !err.starts_with("Stream ")
+                                && (lower.contains("index")
+                                    || lower.contains("syntax")
+                                    || lower.contains("primary"))
+                            {
+                                retry_without_force = true;
+                                break;
+                            }
+                            let remainder = range_rows & 0x1FF;
+                            if remainder > 0 {
+                                rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                            }
+                            flush_pending_chunk_before_exit(
+                                &table_name,
+                                range.range_idx,
+                                &mut rows_in_stmt,
+                                &mut stmts_since_commit,
+                                &mut rows_in_chunk,
+                                &mut last_pk_in_chunk,
+                                &mut stmt_buf,
+                                &mut chunk_buf,
+                                &writer_tx,
+                                &stop_signal,
+                            )
+                            .await;
+                            return Err(err);
+                        }
+                    };
 
-                if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
-                    if stmts_since_commit > 0 {
-                        chunk_buf.push_str("COMMIT;\n");
-                        stmts_since_commit = 0;
+                    if insert_prefix.is_empty() {
+                        let cols = row.columns();
+                        col_kinds = cols
+                            .iter()
+                            .map(|c| classify_mysql_col(c.type_info().name()))
+                            .collect();
+                        if let Some(ref pk_name) = pk_column {
+                            pk_idx = cols
+                                .iter()
+                                .position(|c| c.name().eq_ignore_ascii_case(pk_name));
+                        }
+                        let col_list: String = cols
+                            .iter()
+                            .map(|c| SqlDialect::MySql.quote_ident(c.name()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
                     }
-                    let payload = std::mem::replace(
-                        &mut chunk_buf,
-                        String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
-                    );
-                    writer_tx
-                        .send(WriterCmd::DataChunk {
-                            table_name: table_name.clone(),
-                            range_idx: range.range_idx,
-                            rows_in_chunk,
-                            last_pk_literal: last_pk_in_chunk.clone(),
-                            bytes: payload.into_bytes(),
-                        })
-                        .await
-                        .map_err(|_| "Writer disk tertutup".to_string())?;
-                    rows_in_chunk = 0;
+
+                    if rows_in_stmt == 0 {
+                        if stmts_since_commit == 0 {
+                            stmt_buf.push_str("START TRANSACTION;\n");
+                        }
+                        stmt_buf.push_str(&insert_prefix);
+                        stmt_buf.push_str("  (");
+                    } else {
+                        stmt_buf.push_str(",\n  (");
+                    }
+
+                    for (idx, &kind) in col_kinds.iter().enumerate() {
+                        if idx > 0 {
+                            stmt_buf.push_str(", ");
+                        }
+                        let cell_start = stmt_buf.len();
+                        write_mysql_cell(&row, idx, kind, &mut stmt_buf);
+                        if Some(idx) == pk_idx {
+                            let lit = stmt_buf[cell_start..].to_string();
+                            last_pk_in_chunk = Some(lit.clone());
+                            page_last_pk = Some(lit);
+                        }
+                    }
+                    stmt_buf.push(')');
+                    rows_in_stmt += 1;
+                    rows_in_chunk += 1;
+                    range_rows += 1;
+                    page_rows += 1;
+
+                    if (range_rows & 0x1FF) == 0 {
+                        rows_counter.fetch_add(512, Ordering::Relaxed);
+                    }
+
+                    if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
+                        stmt_buf.push_str(";\n");
+                        stmts_since_commit += 1;
+                        if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
+                            stmt_buf.push_str("COMMIT;\n");
+                            stmts_since_commit = 0;
+                        }
+                        chunk_buf.push_str(&stmt_buf);
+                        stmt_buf.clear();
+                        rows_in_stmt = 0;
+
+                        if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
+                            if stmts_since_commit > 0 {
+                                chunk_buf.push_str("COMMIT;\n");
+                                stmts_since_commit = 0;
+                            }
+                            let payload = std::mem::replace(
+                                &mut chunk_buf,
+                                String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
+                            );
+                            if let Err(send_err) = send_writer_cmd_with_stop(
+                                &writer_tx,
+                                &stop_signal,
+                                WriterCmd::DataChunk {
+                                    table_name: table_name.clone(),
+                                    range_idx: range.range_idx,
+                                    rows_in_chunk,
+                                    last_pk_literal: last_pk_in_chunk.clone(),
+                                    bytes: payload.into_bytes(),
+                                },
+                            )
+                            .await
+                            {
+                                let remainder = range_rows & 0x1FF;
+                                if remainder > 0 {
+                                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                                }
+                                return Err(send_err);
+                            }
+                            rows_in_chunk = 0;
+                        }
+                    }
+                }
+            }
+
+            if retry_without_force {
+                use_force_primary = false;
+                continue;
+            }
+
+            if pk_column.is_none() || page_rows < KEYSET_PAGE_ROWS {
+                break;
+            }
+            match page_last_pk {
+                Some(pk_lit) => {
+                    cur_range.lower_exclusive = Some(pk_lit);
+                    cur_range.lower_inclusive = None;
+                }
+                None => {
+                    return Err(format!(
+                        "Kolom primary key tidak ditemukan saat keyset pagination pada '{}'",
+                        table_name
+                    ));
                 }
             }
         }
@@ -1786,26 +2046,30 @@ async fn stream_mysql_range(
             chunk_buf.push_str("COMMIT;\n");
         }
         if !chunk_buf.is_empty() {
-            writer_tx
-                .send(WriterCmd::DataChunk {
+            send_writer_cmd_with_stop(
+                &writer_tx,
+                &stop_signal,
+                WriterCmd::DataChunk {
                     table_name: table_name.clone(),
                     range_idx: range.range_idx,
                     rows_in_chunk,
                     last_pk_literal: last_pk_in_chunk,
                     bytes: chunk_buf.into_bytes(),
-                })
-                .await
-                .map_err(|_| "Writer disk tertutup".to_string())?;
+                },
+            )
+            .await?;
         }
     }
 
-    writer_tx
-        .send(WriterCmd::RangeCompleted {
+    send_writer_cmd_with_stop(
+        &writer_tx,
+        &stop_signal,
+        WriterCmd::RangeCompleted {
             table_name,
             range_idx: range.range_idx,
-        })
-        .await
-        .map_err(|_| "Writer disk tertutup".to_string())?;
+        },
+    )
+    .await?;
 
     Ok(range_rows)
 }
@@ -2191,20 +2455,12 @@ async fn stream_pg_range(
         return Ok(0);
     }
     let q_tbl = SqlDialect::Postgres.quote_ident(&table_name);
-    let suffix = build_range_query_suffix(
-        SqlDialect::Postgres,
-        plan.pk_sortable_col.as_deref(),
-        &range,
-    );
-    let select_sql = format!("SELECT {} FROM {}{}", plan.select_expr_list, q_tbl, suffix);
 
     let mut range_rows: u64 = 0;
     let mut rows_in_chunk: u64 = 0;
     let mut last_pk_in_chunk: Option<String> = None;
 
     {
-        let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
-
         let mut insert_prefix = String::new();
         let mut col_kinds: Vec<ColKind> = Vec::new();
         let mut pk_idx: Option<usize> = None;
@@ -2212,98 +2468,190 @@ async fn stream_pg_range(
         let mut stmt_buf = String::with_capacity(65536);
         let mut rows_in_stmt: usize = 0;
         let mut stmts_since_commit: usize = 0;
+        let mut cur_range = range.clone();
+        let page_limit = plan.pk_sortable_col.as_ref().map(|_| KEYSET_PAGE_ROWS);
 
-        while let Some(row) = stream
-            .try_next()
-            .await
-            .map_err(|e| format!("Koneksi/stream PostgreSQL terputus pada '{}': {}", table_name, e))?
-        {
-            if (range_rows & 0xFF) == 0 && stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+        loop {
+            if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                let remainder = range_rows & 0x1FF;
+                if remainder > 0 {
+                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                }
+                flush_pending_chunk_before_exit(
+                    &table_name,
+                    range.range_idx,
+                    &mut rows_in_stmt,
+                    &mut stmts_since_commit,
+                    &mut rows_in_chunk,
+                    &mut last_pk_in_chunk,
+                    &mut stmt_buf,
+                    &mut chunk_buf,
+                    &writer_tx,
+                    &stop_signal,
+                )
+                .await;
                 return Err("STOPPED".to_string());
             }
 
-            if insert_prefix.is_empty() {
-                let cols = row.columns();
-                col_kinds = cols
-                    .iter()
-                    .map(|c| classify_pg_col(c.type_info().name()))
-                    .collect();
-                if let Some(ref pk_name) = plan.pk_sortable_col {
-                    pk_idx = cols
-                        .iter()
-                        .position(|c| c.name().eq_ignore_ascii_case(pk_name));
-                }
-                let col_list = if !plan.quoted_col_list.is_empty() {
-                    plan.quoted_col_list.clone()
-                } else {
-                    cols.iter()
-                        .map(|c| SqlDialect::Postgres.quote_ident(c.name()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
-            }
+            let suffix = build_paged_range_query_suffix(
+                SqlDialect::Postgres,
+                plan.pk_sortable_col.as_deref(),
+                &cur_range,
+                page_limit,
+            );
+            let select_sql = format!("SELECT {} FROM {}{}", plan.select_expr_list, q_tbl, suffix);
 
-            if rows_in_stmt == 0 {
-                if stmts_since_commit == 0 {
-                    stmt_buf.push_str("BEGIN;\n");
-                }
-                stmt_buf.push_str(&insert_prefix);
-                stmt_buf.push_str("  (");
-            } else {
-                stmt_buf.push_str(",\n  (");
-            }
+            let mut page_rows: usize = 0;
+            let mut page_last_pk: Option<String> = None;
 
-            for (idx, &kind) in col_kinds.iter().enumerate() {
-                if idx > 0 {
-                    stmt_buf.push_str(", ");
-                }
-                let cell_start = stmt_buf.len();
-                write_pg_cell(&row, idx, kind, &mut stmt_buf);
-                if Some(idx) == pk_idx {
-                    last_pk_in_chunk = Some(stmt_buf[cell_start..].to_string());
-                }
-            }
-            stmt_buf.push(')');
-            rows_in_stmt += 1;
-            rows_in_chunk += 1;
-            range_rows += 1;
+            {
+                let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
 
-            if (range_rows & 0x1FF) == 0 {
-                rows_counter.fetch_add(512, Ordering::Relaxed);
-            }
+                loop {
+                    let row = match next_stream_row(
+                        &mut stream,
+                        &stop_signal,
+                        &table_name,
+                        "PostgreSQL",
+                    )
+                    .await
+                    {
+                        Ok(Some(r)) => r,
+                        Ok(None) => break,
+                        Err(err) => {
+                            let remainder = range_rows & 0x1FF;
+                            if remainder > 0 {
+                                rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                            }
+                            flush_pending_chunk_before_exit(
+                                &table_name,
+                                range.range_idx,
+                                &mut rows_in_stmt,
+                                &mut stmts_since_commit,
+                                &mut rows_in_chunk,
+                                &mut last_pk_in_chunk,
+                                &mut stmt_buf,
+                                &mut chunk_buf,
+                                &writer_tx,
+                                &stop_signal,
+                            )
+                            .await;
+                            return Err(err);
+                        }
+                    };
 
-            if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
-                stmt_buf.push_str(";\n");
-                stmts_since_commit += 1;
-                if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
-                    stmt_buf.push_str("COMMIT;\n");
-                    stmts_since_commit = 0;
-                }
-                chunk_buf.push_str(&stmt_buf);
-                stmt_buf.clear();
-                rows_in_stmt = 0;
-
-                if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
-                    if stmts_since_commit > 0 {
-                        chunk_buf.push_str("COMMIT;\n");
-                        stmts_since_commit = 0;
+                    if insert_prefix.is_empty() {
+                        let cols = row.columns();
+                        col_kinds = cols
+                            .iter()
+                            .map(|c| classify_pg_col(c.type_info().name()))
+                            .collect();
+                        if let Some(ref pk_name) = plan.pk_sortable_col {
+                            pk_idx = cols
+                                .iter()
+                                .position(|c| c.name().eq_ignore_ascii_case(pk_name));
+                        }
+                        let col_list = if !plan.quoted_col_list.is_empty() {
+                            plan.quoted_col_list.clone()
+                        } else {
+                            cols.iter()
+                                .map(|c| SqlDialect::Postgres.quote_ident(c.name()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
                     }
-                    let payload = std::mem::replace(
-                        &mut chunk_buf,
-                        String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
-                    );
-                    writer_tx
-                        .send(WriterCmd::DataChunk {
-                            table_name: table_name.clone(),
-                            range_idx: range.range_idx,
-                            rows_in_chunk,
-                            last_pk_literal: last_pk_in_chunk.clone(),
-                            bytes: payload.into_bytes(),
-                        })
-                        .await
-                        .map_err(|_| "Writer disk tertutup".to_string())?;
-                    rows_in_chunk = 0;
+
+                    if rows_in_stmt == 0 {
+                        if stmts_since_commit == 0 {
+                            stmt_buf.push_str("BEGIN;\n");
+                        }
+                        stmt_buf.push_str(&insert_prefix);
+                        stmt_buf.push_str("  (");
+                    } else {
+                        stmt_buf.push_str(",\n  (");
+                    }
+
+                    for (idx, &kind) in col_kinds.iter().enumerate() {
+                        if idx > 0 {
+                            stmt_buf.push_str(", ");
+                        }
+                        let cell_start = stmt_buf.len();
+                        write_pg_cell(&row, idx, kind, &mut stmt_buf);
+                        if Some(idx) == pk_idx {
+                            let lit = stmt_buf[cell_start..].to_string();
+                            last_pk_in_chunk = Some(lit.clone());
+                            page_last_pk = Some(lit);
+                        }
+                    }
+                    stmt_buf.push(')');
+                    rows_in_stmt += 1;
+                    rows_in_chunk += 1;
+                    range_rows += 1;
+                    page_rows += 1;
+
+                    if (range_rows & 0x1FF) == 0 {
+                        rows_counter.fetch_add(512, Ordering::Relaxed);
+                    }
+
+                    if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
+                        stmt_buf.push_str(";\n");
+                        stmts_since_commit += 1;
+                        if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
+                            stmt_buf.push_str("COMMIT;\n");
+                            stmts_since_commit = 0;
+                        }
+                        chunk_buf.push_str(&stmt_buf);
+                        stmt_buf.clear();
+                        rows_in_stmt = 0;
+
+                        if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
+                            if stmts_since_commit > 0 {
+                                chunk_buf.push_str("COMMIT;\n");
+                                stmts_since_commit = 0;
+                            }
+                            let payload = std::mem::replace(
+                                &mut chunk_buf,
+                                String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
+                            );
+                            if let Err(send_err) = send_writer_cmd_with_stop(
+                                &writer_tx,
+                                &stop_signal,
+                                WriterCmd::DataChunk {
+                                    table_name: table_name.clone(),
+                                    range_idx: range.range_idx,
+                                    rows_in_chunk,
+                                    last_pk_literal: last_pk_in_chunk.clone(),
+                                    bytes: payload.into_bytes(),
+                                },
+                            )
+                            .await
+                            {
+                                let remainder = range_rows & 0x1FF;
+                                if remainder > 0 {
+                                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                                }
+                                return Err(send_err);
+                            }
+                            rows_in_chunk = 0;
+                        }
+                    }
+                }
+            }
+
+            if plan.pk_sortable_col.is_none() || page_rows < KEYSET_PAGE_ROWS {
+                break;
+            }
+            match page_last_pk {
+                Some(pk_lit) => {
+                    cur_range.lower_exclusive = Some(pk_lit);
+                    cur_range.lower_inclusive = None;
+                }
+                None => {
+                    return Err(format!(
+                        "Kolom primary key tidak ditemukan saat keyset pagination pada '{}'",
+                        table_name
+                    ));
                 }
             }
         }
@@ -2323,26 +2671,30 @@ async fn stream_pg_range(
             chunk_buf.push_str("COMMIT;\n");
         }
         if !chunk_buf.is_empty() {
-            writer_tx
-                .send(WriterCmd::DataChunk {
+            send_writer_cmd_with_stop(
+                &writer_tx,
+                &stop_signal,
+                WriterCmd::DataChunk {
                     table_name: table_name.clone(),
                     range_idx: range.range_idx,
                     rows_in_chunk,
                     last_pk_literal: last_pk_in_chunk,
                     bytes: chunk_buf.into_bytes(),
-                })
-                .await
-                .map_err(|_| "Writer disk tertutup".to_string())?;
+                },
+            )
+            .await?;
         }
     }
 
-    writer_tx
-        .send(WriterCmd::RangeCompleted {
+    send_writer_cmd_with_stop(
+        &writer_tx,
+        &stop_signal,
+        WriterCmd::RangeCompleted {
             table_name,
             range_idx: range.range_idx,
-        })
-        .await
-        .map_err(|_| "Writer disk tertutup".to_string())?;
+        },
+    )
+    .await?;
 
     Ok(range_rows)
 }
@@ -2434,16 +2786,12 @@ async fn stream_sqlite_range(
         return Ok(0);
     }
     let q_tbl = SqlDialect::Sqlite.quote_ident(&table_name);
-    let suffix = build_range_query_suffix(SqlDialect::Sqlite, pk_column.as_deref(), &range);
-    let select_sql = format!("SELECT * FROM {}{}", q_tbl, suffix);
 
     let mut total_rows: u64 = 0;
     let mut rows_in_chunk: u64 = 0;
     let mut last_pk_in_chunk: Option<String> = None;
 
     {
-        let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
-
         let mut insert_prefix = String::new();
         let mut col_kinds: Vec<ColKind> = Vec::new();
         let mut pk_idx: Option<usize> = None;
@@ -2451,95 +2799,183 @@ async fn stream_sqlite_range(
         let mut stmt_buf = String::with_capacity(65536);
         let mut rows_in_stmt: usize = 0;
         let mut stmts_since_commit: usize = 0;
+        let mut cur_range = range.clone();
+        let page_limit = pk_column.as_ref().map(|_| KEYSET_PAGE_ROWS);
 
-        while let Some(row) = stream
-            .try_next()
-            .await
-            .map_err(|e| format!("Gagal streaming data SQLite '{}': {}", table_name, e))?
-        {
-            if (total_rows & 0xFF) == 0 && stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+        loop {
+            if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+                let remainder = total_rows & 0x1FF;
+                if remainder > 0 {
+                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                }
+                flush_pending_chunk_before_exit(
+                    &table_name,
+                    range.range_idx,
+                    &mut rows_in_stmt,
+                    &mut stmts_since_commit,
+                    &mut rows_in_chunk,
+                    &mut last_pk_in_chunk,
+                    &mut stmt_buf,
+                    &mut chunk_buf,
+                    &writer_tx,
+                    &stop_signal,
+                )
+                .await;
                 return Err("STOPPED".to_string());
             }
 
-            if insert_prefix.is_empty() {
-                let cols = row.columns();
-                col_kinds = cols
-                    .iter()
-                    .map(|c| classify_sqlite_col(c.type_info().name()))
-                    .collect();
-                if let Some(ref pk_name) = pk_column {
-                    pk_idx = cols
-                        .iter()
-                        .position(|c| c.name().eq_ignore_ascii_case(pk_name));
-                }
-                let col_list = cols
-                    .iter()
-                    .map(|c| SqlDialect::Sqlite.quote_ident(c.name()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
-            }
+            let suffix = build_paged_range_query_suffix(
+                SqlDialect::Sqlite,
+                pk_column.as_deref(),
+                &cur_range,
+                page_limit,
+            );
+            let select_sql = format!("SELECT * FROM {}{}", q_tbl, suffix);
 
-            if rows_in_stmt == 0 {
-                if stmts_since_commit == 0 {
-                    stmt_buf.push_str("BEGIN TRANSACTION;\n");
-                }
-                stmt_buf.push_str(&insert_prefix);
-                stmt_buf.push_str("  (");
-            } else {
-                stmt_buf.push_str(",\n  (");
-            }
+            let mut page_rows: usize = 0;
+            let mut page_last_pk: Option<String> = None;
 
-            for (idx, &kind) in col_kinds.iter().enumerate() {
-                if idx > 0 {
-                    stmt_buf.push_str(", ");
-                }
-                let cell_start = stmt_buf.len();
-                write_sqlite_cell(&row, idx, kind, &mut stmt_buf);
-                if Some(idx) == pk_idx {
-                    last_pk_in_chunk = Some(stmt_buf[cell_start..].to_string());
-                }
-            }
-            stmt_buf.push(')');
-            rows_in_stmt += 1;
-            rows_in_chunk += 1;
-            total_rows += 1;
+            {
+                let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
 
-            if (total_rows & 0x1FF) == 0 {
-                rows_counter.fetch_add(512, Ordering::Relaxed);
-            }
+                loop {
+                    let row =
+                        match next_stream_row(&mut stream, &stop_signal, &table_name, "SQLite")
+                            .await
+                        {
+                            Ok(Some(r)) => r,
+                            Ok(None) => break,
+                            Err(err) => {
+                                let remainder = total_rows & 0x1FF;
+                                if remainder > 0 {
+                                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                                }
+                                flush_pending_chunk_before_exit(
+                                    &table_name,
+                                    range.range_idx,
+                                    &mut rows_in_stmt,
+                                    &mut stmts_since_commit,
+                                    &mut rows_in_chunk,
+                                    &mut last_pk_in_chunk,
+                                    &mut stmt_buf,
+                                    &mut chunk_buf,
+                                    &writer_tx,
+                                    &stop_signal,
+                                )
+                                .await;
+                                return Err(err);
+                            }
+                        };
 
-            if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
-                stmt_buf.push_str(";\n");
-                stmts_since_commit += 1;
-                if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
-                    stmt_buf.push_str("COMMIT;\n");
-                    stmts_since_commit = 0;
-                }
-                chunk_buf.push_str(&stmt_buf);
-                stmt_buf.clear();
-                rows_in_stmt = 0;
-
-                if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
-                    if stmts_since_commit > 0 {
-                        chunk_buf.push_str("COMMIT;\n");
-                        stmts_since_commit = 0;
+                    if insert_prefix.is_empty() {
+                        let cols = row.columns();
+                        col_kinds = cols
+                            .iter()
+                            .map(|c| classify_sqlite_col(c.type_info().name()))
+                            .collect();
+                        if let Some(ref pk_name) = pk_column {
+                            pk_idx = cols
+                                .iter()
+                                .position(|c| c.name().eq_ignore_ascii_case(pk_name));
+                        }
+                        let col_list = cols
+                            .iter()
+                            .map(|c| SqlDialect::Sqlite.quote_ident(c.name()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
                     }
-                    let payload = std::mem::replace(
-                        &mut chunk_buf,
-                        String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
-                    );
-                    writer_tx
-                        .send(WriterCmd::DataChunk {
-                            table_name: table_name.clone(),
-                            range_idx: range.range_idx,
-                            rows_in_chunk,
-                            last_pk_literal: last_pk_in_chunk.clone(),
-                            bytes: payload.into_bytes(),
-                        })
-                        .await
-                        .map_err(|_| "Writer disk tertutup".to_string())?;
-                    rows_in_chunk = 0;
+
+                    if rows_in_stmt == 0 {
+                        if stmts_since_commit == 0 {
+                            stmt_buf.push_str("BEGIN TRANSACTION;\n");
+                        }
+                        stmt_buf.push_str(&insert_prefix);
+                        stmt_buf.push_str("  (");
+                    } else {
+                        stmt_buf.push_str(",\n  (");
+                    }
+
+                    for (idx, &kind) in col_kinds.iter().enumerate() {
+                        if idx > 0 {
+                            stmt_buf.push_str(", ");
+                        }
+                        let cell_start = stmt_buf.len();
+                        write_sqlite_cell(&row, idx, kind, &mut stmt_buf);
+                        if Some(idx) == pk_idx {
+                            let lit = stmt_buf[cell_start..].to_string();
+                            last_pk_in_chunk = Some(lit.clone());
+                            page_last_pk = Some(lit);
+                        }
+                    }
+                    stmt_buf.push(')');
+                    rows_in_stmt += 1;
+                    rows_in_chunk += 1;
+                    total_rows += 1;
+                    page_rows += 1;
+
+                    if (total_rows & 0x1FF) == 0 {
+                        rows_counter.fetch_add(512, Ordering::Relaxed);
+                    }
+
+                    if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
+                        stmt_buf.push_str(";\n");
+                        stmts_since_commit += 1;
+                        if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
+                            stmt_buf.push_str("COMMIT;\n");
+                            stmts_since_commit = 0;
+                        }
+                        chunk_buf.push_str(&stmt_buf);
+                        stmt_buf.clear();
+                        rows_in_stmt = 0;
+
+                        if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
+                            if stmts_since_commit > 0 {
+                                chunk_buf.push_str("COMMIT;\n");
+                                stmts_since_commit = 0;
+                            }
+                            let payload = std::mem::replace(
+                                &mut chunk_buf,
+                                String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
+                            );
+                            if let Err(send_err) = send_writer_cmd_with_stop(
+                                &writer_tx,
+                                &stop_signal,
+                                WriterCmd::DataChunk {
+                                    table_name: table_name.clone(),
+                                    range_idx: range.range_idx,
+                                    rows_in_chunk,
+                                    last_pk_literal: last_pk_in_chunk.clone(),
+                                    bytes: payload.into_bytes(),
+                                },
+                            )
+                            .await
+                            {
+                                let remainder = total_rows & 0x1FF;
+                                if remainder > 0 {
+                                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                                }
+                                return Err(send_err);
+                            }
+                            rows_in_chunk = 0;
+                        }
+                    }
+                }
+            }
+
+            if pk_column.is_none() || page_rows < KEYSET_PAGE_ROWS {
+                break;
+            }
+            match page_last_pk {
+                Some(pk_lit) => {
+                    cur_range.lower_exclusive = Some(pk_lit);
+                    cur_range.lower_inclusive = None;
+                }
+                None => {
+                    return Err(format!(
+                        "Kolom primary key tidak ditemukan saat keyset pagination pada '{}'",
+                        table_name
+                    ));
                 }
             }
         }
@@ -2559,26 +2995,30 @@ async fn stream_sqlite_range(
             chunk_buf.push_str("COMMIT;\n");
         }
         if !chunk_buf.is_empty() {
-            writer_tx
-                .send(WriterCmd::DataChunk {
+            send_writer_cmd_with_stop(
+                &writer_tx,
+                &stop_signal,
+                WriterCmd::DataChunk {
                     table_name: table_name.clone(),
                     range_idx: range.range_idx,
                     rows_in_chunk,
                     last_pk_literal: last_pk_in_chunk,
                     bytes: chunk_buf.into_bytes(),
-                })
-                .await
-                .map_err(|_| "Writer disk tertutup".to_string())?;
+                },
+            )
+            .await?;
         }
     }
 
-    writer_tx
-        .send(WriterCmd::RangeCompleted {
+    send_writer_cmd_with_stop(
+        &writer_tx,
+        &stop_signal,
+        WriterCmd::RangeCompleted {
             table_name,
             range_idx: range.range_idx,
-        })
-        .await
-        .map_err(|_| "Writer disk tertutup".to_string())?;
+        },
+    )
+    .await?;
 
     Ok(total_rows)
 }
