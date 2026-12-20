@@ -148,6 +148,20 @@
             <input v-model="csvEmptyAsNull" :disabled="importBusy" type="checkbox" class="mt-0.5" />
             <span>Field kosong / NULL tanpa kutip disimpan sebagai SQL NULL</span>
           </label>
+
+          <label class="col-span-2 flex items-center justify-between text-[11px] text-slate-400 pt-1 border-t border-boba-800/70">
+            <span class="font-semibold text-slate-300">Ukuran Batch CSV (baris per INSERT)</span>
+            <select
+              v-model.number="csvBatchRows"
+              :disabled="importBusy || (bulkLoad && isPostgres)"
+              class="bg-boba-900 border border-boba-700 rounded px-2 py-1 text-xs text-slate-100 focus:outline-none disabled:opacity-50"
+            >
+              <option :value="1000">1.000 baris</option>
+              <option :value="2000">2.000 baris</option>
+              <option :value="5000">5.000 baris</option>
+              <option :value="10000">10.000 baris</option>
+            </select>
+          </label>
         </div>
 
         <div v-if="csvPreview && csvPreview.headers.length > 0" class="space-y-1.5">
@@ -211,6 +225,13 @@
         <label class="flex items-start space-x-2 text-[11px] text-slate-400 pt-5">
           <input v-model="disableFk" :disabled="importBusy" type="checkbox" class="mt-0.5" />
           <span>Matikan cek foreign key/unique selama import (lebih cepat)</span>
+        </label>
+        <label class="col-span-2 flex items-start space-x-2 text-[11px] text-slate-300 bg-boba-950/60 border border-boba-800 rounded-lg p-2.5 cursor-pointer">
+          <input v-model="bulkLoad" :disabled="importBusy" type="checkbox" class="mt-0.5" />
+          <div class="space-y-0.5">
+            <span class="font-semibold text-sky-300">Mode Bulk Load (lebih cepat untuk data besar)</span>
+            <p class="text-[10px] text-slate-400 leading-relaxed">{{ bulkLoadHint }}</p>
+          </div>
         </label>
       </div>
 
@@ -350,10 +371,28 @@ const csvPreview = ref<CsvImportPreview | null>(null);
 const csvDelimiter = ref(',');
 const csvHasHeader = ref(true);
 const csvEmptyAsNull = ref(true);
+const csvBatchRows = ref(5000);
 const targetTableName = ref('');
 
 const onErrorMode = ref<'stop' | 'skip'>('stop');
 const disableFk = ref(true);
+const bulkLoad = ref(true);
+
+const isPostgres = computed(() => {
+  const e = (props.dbConfig?.engine || '').toLowerCase();
+  return e === 'postgres' || e === 'postgresql';
+});
+
+const bulkLoadHint = computed(() => {
+  const e = (props.dbConfig?.engine || '').toLowerCase();
+  if (e === 'postgres' || e === 'postgresql') {
+    return 'PostgreSQL CSV memakai native COPY FROM STDIN (16 MB / 100.000 baris per chunk; mode Lewati error: 4 MB / 25.000 baris dengan fallback SAVEPOINT per baris) + commit 64 MB untuk SQL. Di managed DB, matikan opsi Foreign Key bila user bukan superuser.';
+  }
+  if (e === 'sqlite') {
+    return 'SQLite mengaktifkan PRAGMA synchronous=NORMAL, cache_size 64 MB, temp_store=MEMORY, dan transaksi commit 64 MB.';
+  }
+  return 'MySQL/MariaDB memakai batch 4 MB (hingga 10.000 baris/INSERT) dan commit per 64 MB. (Driver sqlx saat ini belum mendukung protokol LOAD DATA LOCAL INFILE.)';
+});
 
 const importProgress = ref<DbImportProgressEvent | null>(null);
 const activeImportId = ref('');
@@ -576,8 +615,9 @@ async function startImport(resume: boolean) {
       targetTable: isCsv ? targetTableName.value : undefined,
       csvDelimiter: isCsv ? csvDelimiter.value : undefined,
       csvHasHeader: isCsv ? csvHasHeader.value : undefined,
-      csvBatchRows: isCsv ? 2000 : undefined,
+      csvBatchRows: isCsv ? csvBatchRows.value : undefined,
       csvEmptyAsNull: isCsv ? csvEmptyAsNull.value : undefined,
+      bulkLoad: bulkLoad.value,
     });
   } catch (err: any) {
     importStarting.value = false;

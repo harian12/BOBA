@@ -18,26 +18,39 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const READ_BUF_BYTES: usize = 1024 * 1024;
+const READ_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STATEMENT_BYTES: usize = 256 * 1024 * 1024;
-const CHANNEL_STATEMENTS: usize = 32;
+const CHANNEL_STATEMENTS: usize = 64;
 const BATCH_MAX_STATEMENTS: usize = 500;
-const BATCH_MAX_BYTES: usize = 1024 * 1024;
-const BATCH_STATEMENT_MAX_BYTES: usize = 64 * 1024;
-const COMMIT_EVERY_STATEMENTS: u64 = 50;
-const COMMIT_EVERY_BYTES: usize = 8 * 1024 * 1024;
+const BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+const BATCH_STATEMENT_MAX_BYTES: usize = 1024 * 1024;
+const COMMIT_EVERY_STATEMENTS: u64 = 200;
+const COMMIT_EVERY_BYTES: usize = 32 * 1024 * 1024;
+const BULK_COMMIT_EVERY_STATEMENTS: u64 = 500;
+const BULK_COMMIT_EVERY_BYTES: usize = 64 * 1024 * 1024;
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_POLL: Duration = Duration::from_millis(100);
 const EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_RECONNECTS: u32 = 5;
+const MAX_TOTAL_PROGRESS_RETRIES: u32 = 50;
+const RETRY_BACKOFF_SECS: &[u64] = &[1, 2, 3, 5, 8];
 const MAX_ERROR_LOG_LINES: u64 = 10_000;
 const CSV_DEFAULT_BATCH_ROWS: usize = 2000;
-const CSV_BATCH_MAX_BYTES: usize = 1024 * 1024;
-const CSV_CHANNEL_BATCHES: usize = 8;
+const CSV_BULK_DEFAULT_BATCH_ROWS: usize = 5000;
+const CSV_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+const CSV_BULK_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+const CSV_CHANNEL_BATCHES: usize = 16;
+const CSV_COMMIT_EVERY_BATCHES: u64 = 32;
+const BULK_CSV_COMMIT_EVERY_BATCHES: u64 = 64;
 const CSV_MAX_FIELD_BYTES: usize = 32 * 1024 * 1024;
 const CSV_PREVIEW_MAX_BYTES: usize = 64 * 1024;
 const CSV_PREVIEW_SAMPLE_ROWS: usize = 5;
+const PG_COPY_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const PG_COPY_CHUNK_ROWS: u64 = 100_000;
+const PG_COPY_SKIP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const PG_COPY_SKIP_CHUNK_ROWS: u64 = 25_000;
+const PG_COPY_SEND_SLICE_BYTES: usize = 256 * 1024;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -75,6 +88,9 @@ pub struct DbImportRequest {
     /// Convert unquoted empty fields and unquoted NULL to SQL NULL (default true).
     #[serde(default)]
     pub csv_empty_as_null: Option<bool>,
+    /// Enable bulk load mode (PG native COPY FROM STDIN for CSV, larger batches/commits, SQLite speed PRAGMAs).
+    #[serde(default)]
+    pub bulk_load: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -436,21 +452,22 @@ enum ReaderMsg {
 fn open_reader(
     path: &str,
     pos: Arc<AtomicU64>,
-) -> Result<Box<dyn BufRead + Send>, String> {
+) -> Result<(Box<dyn BufRead + Send>, bool), String> {
     let mut f = std::fs::File::open(path).map_err(|e| format!("Gagal membuka file: {}", e))?;
     let mut magic = [0u8; 2];
     let n = f.read(&mut magic).unwrap_or(0);
     f.seek(SeekFrom::Start(0))
         .map_err(|e| format!("Gagal membaca file: {}", e))?;
+    let is_gzip = n == 2 && magic == [0x1f, 0x8b];
     let counted = CountingRead { inner: f, pos };
-    if n == 2 && magic == [0x1f, 0x8b] {
+    if is_gzip {
         let gz = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(
             READ_BUF_BYTES,
             counted,
         ));
-        Ok(Box::new(BufReader::with_capacity(READ_BUF_BYTES, gz)))
+        Ok((Box::new(BufReader::with_capacity(READ_BUF_BYTES, gz)), true))
     } else {
-        Ok(Box::new(BufReader::with_capacity(READ_BUF_BYTES, counted)))
+        Ok((Box::new(BufReader::with_capacity(READ_BUF_BYTES, counted)), false))
     }
 }
 
@@ -461,11 +478,21 @@ fn spawn_reader(
     pos: Arc<AtomicU64>,
 ) -> Result<mpsc::Receiver<ReaderMsg>, String> {
     // open synchronously so "file not found" surfaces immediately
-    let mut reader = open_reader(&path, pos)?;
+    let (mut reader, is_gzip) = open_reader(&path, pos.clone())?;
     let (tx, rx) = mpsc::channel::<ReaderMsg>(CHANNEL_STATEMENTS);
     std::thread::spawn(move || {
         if start_offset > 0 {
             let mut skipped = 0u64;
+            if !is_gzip {
+                if let Ok(mut f) = std::fs::File::open(&path) {
+                    if f.seek(SeekFrom::Start(start_offset)).is_ok() {
+                        pos.store(start_offset, Ordering::Relaxed);
+                        let counted = CountingRead { inner: f, pos: pos.clone() };
+                        reader = Box::new(BufReader::with_capacity(READ_BUF_BYTES, counted));
+                        skipped = start_offset;
+                    }
+                }
+            }
             while skipped < start_offset {
                 let avail = match reader.fill_buf() {
                     Ok(b) => b.len(),
@@ -674,6 +701,8 @@ struct Progress {
     rows: AtomicU64,
     failed: AtomicU64,
     attempt: AtomicU32,
+    committed_off: AtomicU64,
+    committed_snap: Mutex<Snapshot>,
     cb: ImportCallback,
     error_log: String,
     last_emit: Mutex<Instant>,
@@ -700,6 +729,19 @@ impl Progress {
         self.stmts.store(s.stmts, Ordering::Relaxed);
         self.rows.store(s.rows, Ordering::Relaxed);
         self.failed.store(s.failed, Ordering::Relaxed);
+    }
+
+    fn mark_committed(&self, offset: u64, snap: Snapshot) {
+        self.committed_off.store(offset, Ordering::Relaxed);
+        *self.committed_snap.lock() = snap;
+    }
+
+    fn committed_offset(&self) -> u64 {
+        self.committed_off.load(Ordering::Relaxed)
+    }
+
+    fn committed_snapshot(&self) -> Snapshot {
+        *self.committed_snap.lock()
     }
 
     fn build(
@@ -826,6 +868,7 @@ enum Outcome {
 struct Tx {
     open: bool,
     stmts: u64,
+    batches: u64,
     bytes: usize,
     last_end: u64,
 }
@@ -837,6 +880,9 @@ struct Exec<'a> {
     prog: &'a Progress,
     skip_errors: bool,
     tx: Tx,
+    commit_every_stmts: u64,
+    commit_every_bytes: usize,
+    commit_every_batches: u64,
     committed_off: u64,
     committed_snap: Snapshot,
     error_log_lines: u64,
@@ -875,7 +921,13 @@ impl<'a> Exec<'a> {
         }
         match self.run("BEGIN").await? {
             Ok(_) => {
-                self.tx = Tx { open: true, stmts: 0, bytes: 0, last_end: self.committed_off };
+                self.tx = Tx {
+                    open: true,
+                    stmts: 0,
+                    batches: 0,
+                    bytes: 0,
+                    last_end: self.committed_off,
+                };
                 Ok(())
             }
             Err(e) => Err(Outcome::SqlError {
@@ -894,7 +946,9 @@ impl<'a> Exec<'a> {
                 self.tx.open = false;
                 self.committed_off = self.tx.last_end;
                 self.committed_snap = self.prog.snapshot();
+                self.prog.mark_committed(self.committed_off, self.committed_snap);
                 self.tx.stmts = 0;
+                self.tx.batches = 0;
                 self.tx.bytes = 0;
                 Ok(())
             }
@@ -909,7 +963,71 @@ impl<'a> Exec<'a> {
         if self.tx.open {
             let _ = tokio::time::timeout(Duration::from_secs(10), self.conn.exec("ROLLBACK")).await;
             self.tx.open = false;
+            self.tx.stmts = 0;
+            self.tx.batches = 0;
+            self.tx.bytes = 0;
         }
+    }
+
+    async fn try_savepoint(&mut self, name: &str) -> Result<bool, Outcome> {
+        match self.run(&format!("SAVEPOINT {}", name)).await? {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                if self.dialect == Dialect::Postgres {
+                    self.rollback_quiet().await;
+                    Err(Outcome::SqlError {
+                        msg: format!("SAVEPOINT {} gagal: {}", name, e),
+                        offset: self.committed_off,
+                    })
+                } else {
+                    let is_deadlock_or_abort = e
+                        .as_database_error()
+                        .and_then(|d| d.code())
+                        .map(|c| c == "1213" || c == "1205")
+                        .unwrap_or(false);
+                    if is_deadlock_or_abort {
+                        self.rollback_quiet().await;
+                        Err(Outcome::SqlError {
+                            msg: format!("Transaksi dibatalkan database saat SAVEPOINT {}: {}", name, e),
+                            offset: self.committed_off,
+                        })
+                    } else {
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn release_savepoint(&mut self, name: &str) -> Result<(), Outcome> {
+        match self.run(&format!("RELEASE SAVEPOINT {}", name)).await? {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.rollback_quiet().await;
+                Err(Outcome::SqlError {
+                    msg: format!("RELEASE SAVEPOINT {} gagal: {}", name, e),
+                    offset: self.committed_off,
+                })
+            }
+        }
+    }
+
+    async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), Outcome> {
+        if let Err(e) = self.run(&format!("ROLLBACK TO SAVEPOINT {}", name)).await? {
+            self.rollback_quiet().await;
+            return Err(Outcome::SqlError {
+                msg: format!("ROLLBACK TO SAVEPOINT {} gagal: {}", name, e),
+                offset: self.committed_off,
+            });
+        }
+        if let Err(e) = self.run(&format!("RELEASE SAVEPOINT {}", name)).await? {
+            self.rollback_quiet().await;
+            return Err(Outcome::SqlError {
+                msg: format!("RELEASE SAVEPOINT {} gagal: {}", name, e),
+                offset: self.committed_off,
+            });
+        }
+        Ok(())
     }
 
     fn log_skipped(&mut self, idx: u64, sql: &str, err: &str) {
@@ -937,14 +1055,23 @@ impl<'a> Exec<'a> {
             return Ok(());
         }
         let ddl = is_ddl(&kw);
-        let autocommit_mode = ddl || (self.skip_errors && self.dialect == Dialect::Postgres);
+        let autocommit_mode = ddl;
         if autocommit_mode {
             self.commit().await?;
         } else {
             self.begin().await?;
         }
+        let use_sp = !autocommit_mode && self.skip_errors && self.dialect == Dialect::Postgres;
+        let sp_ok = if use_sp {
+            self.try_savepoint("boba_sp").await?
+        } else {
+            false
+        };
         match self.run(&st.sql).await? {
             Ok(n) => {
+                if sp_ok {
+                    self.release_savepoint("boba_sp").await?;
+                }
                 self.prog.rows.fetch_add(n, Ordering::Relaxed);
                 self.prog.stmts.fetch_add(1, Ordering::Relaxed);
             }
@@ -953,6 +1080,9 @@ impl<'a> Exec<'a> {
                     + self.prog.failed.load(Ordering::Relaxed)
                     + 1;
                 if self.skip_errors {
+                    if sp_ok {
+                        self.rollback_to_savepoint("boba_sp").await?;
+                    }
                     self.prog.failed.fetch_add(1, Ordering::Relaxed);
                     self.log_skipped(idx, &st.sql, &e.to_string());
                 } else {
@@ -971,10 +1101,11 @@ impl<'a> Exec<'a> {
         if autocommit_mode {
             self.committed_off = st.end_offset;
             self.committed_snap = self.prog.snapshot();
+            self.prog.mark_committed(self.committed_off, self.committed_snap);
         } else {
             self.tx.stmts += 1;
             self.tx.bytes += st.sql.len();
-            if self.tx.stmts >= COMMIT_EVERY_STATEMENTS || self.tx.bytes >= COMMIT_EVERY_BYTES {
+            if self.tx.stmts >= self.commit_every_stmts || self.tx.bytes >= self.commit_every_bytes {
                 self.commit().await?;
             }
         }
@@ -982,29 +1113,145 @@ impl<'a> Exec<'a> {
     }
 
     async fn exec_batch(&mut self, batch: &[Stmt]) -> Result<(), Outcome> {
-        // flush pending single statements so a failing batch can be rolled back alone
-        self.commit().await?;
-        let mut joined = String::with_capacity(batch.iter().map(|s| s.sql.len() + 2).sum());
+        let joined_len: usize = batch.iter().map(|s| s.sql.len() + 2).sum();
+        let mut joined = String::with_capacity(joined_len);
         for s in batch {
             joined.push_str(&s.sql);
             joined.push_str(";\n");
         }
         self.begin().await?;
+        let sp_ok = self.try_savepoint("boba_batch").await?;
+        if !sp_ok {
+            self.commit().await?;
+            self.begin().await?;
+        }
         match self.run(&joined).await? {
             Ok(n) => {
+                if sp_ok {
+                    self.release_savepoint("boba_batch").await?;
+                }
                 self.prog.rows.fetch_add(n, Ordering::Relaxed);
                 self.prog.stmts.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                self.tx.stmts += batch.len() as u64;
+                self.tx.bytes += joined.len();
                 self.tx.last_end = batch.last().map(|s| s.end_offset).unwrap_or(self.committed_off);
-                self.commit().await
+                if self.tx.stmts >= self.commit_every_stmts || self.tx.bytes >= self.commit_every_bytes {
+                    self.commit().await?;
+                }
+                Ok(())
             }
             Err(_) => {
-                // find the offending statement: redo one by one
-                self.rollback_quiet().await;
+                // Roll back only this batch, then replay one by one to isolate offending statements.
+                if sp_ok {
+                    self.rollback_to_savepoint("boba_batch").await?;
+                } else {
+                    self.rollback_quiet().await;
+                }
                 for s in batch {
                     self.exec_single(s).await?;
                 }
                 Ok(())
             }
+        }
+    }
+
+    async fn exec_pg_copy_chunk(&mut self, copy_sql: &str, data: &[u8]) -> Result<Result<u64, sqlx::Error>, Outcome> {
+        let pg = match &mut self.conn {
+            Conn::Pg(c) => c,
+            _ => {
+                return Err(Outcome::Fatal {
+                    msg: "COPY FROM STDIN hanya tersedia untuk PostgreSQL".to_string(),
+                    offset: self.committed_off,
+                });
+            }
+        };
+        let started = Instant::now();
+        let mut copy = match tokio::time::timeout(STATEMENT_TIMEOUT, pg.copy_in_raw(copy_sql)).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                return if is_conn_error(&e) {
+                    Err(Outcome::ConnError {
+                        msg: e.to_string(),
+                        offset: self.committed_off,
+                    })
+                } else {
+                    Ok(Err(e))
+                };
+            }
+            Err(_) => {
+                return Err(Outcome::ConnError {
+                    msg: format!("COPY tidak merespons selama {} menit", STATEMENT_TIMEOUT.as_secs() / 60),
+                    offset: self.committed_off,
+                });
+            }
+        };
+
+        for slice in data.chunks(PG_COPY_SEND_SLICE_BYTES) {
+            let sig = self.stop.load(Ordering::SeqCst);
+            if sig != STOP_NONE {
+                let _ = copy.abort("stopped by user").await;
+                return Err(Outcome::Stopped {
+                    cancel: sig == STOP_CANCEL,
+                    offset: self.committed_off,
+                });
+            }
+            let elapsed = started.elapsed();
+            let remaining = STATEMENT_TIMEOUT.saturating_sub(elapsed);
+            if remaining.is_zero() {
+                let _ = copy.abort("statement timeout").await;
+                return Err(Outcome::ConnError {
+                    msg: format!("COPY tidak merespons selama {} menit", STATEMENT_TIMEOUT.as_secs() / 60),
+                    offset: self.committed_off,
+                });
+            }
+            self.prog.emit_tick(self.committed_off, elapsed.as_secs(), false);
+            match tokio::time::timeout(remaining, copy.send(slice)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    let _ = copy.abort("send failed").await;
+                    return if is_conn_error(&e) {
+                        Err(Outcome::ConnError {
+                            msg: e.to_string(),
+                            offset: self.committed_off,
+                        })
+                    } else {
+                        Ok(Err(e))
+                    };
+                }
+                Err(_) => {
+                    let _ = copy.abort("send timeout").await;
+                    return Err(Outcome::ConnError {
+                        msg: format!("COPY timeout saat mengirim data"),
+                        offset: self.committed_off,
+                    });
+                }
+            }
+        }
+
+        let remaining = STATEMENT_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = copy.abort("statement timeout").await;
+            return Err(Outcome::ConnError {
+                msg: format!("COPY tidak merespons selama {} menit", STATEMENT_TIMEOUT.as_secs() / 60),
+                offset: self.committed_off,
+            });
+        }
+        match tokio::time::timeout(remaining, copy.finish()).await {
+            Ok(Ok(n)) => Ok(Ok(n)),
+            Ok(Err(e)) => {
+                if is_conn_error(&e) {
+                    Err(Outcome::ConnError {
+                        msg: e.to_string(),
+                        offset: self.committed_off,
+                    })
+                } else {
+                    Ok(Err(e))
+                }
+            }
+            Err(_) => Err(Outcome::ConnError {
+                msg: format!("COPY finish timeout"),
+                offset: self.committed_off,
+            }),
         }
     }
 }
@@ -1039,13 +1286,27 @@ async fn attempt_once(
 
     let is_csv = req.mode.as_deref() == Some("csv");
     let skip_errors = req.on_error.as_deref() == Some("skip");
+    let bulk_load = req.bulk_load.unwrap_or(false);
+    let use_pg_copy = is_csv && bulk_load && dialect == Dialect::Postgres;
 
     prog.file_pos.store(0, Ordering::Relaxed);
     let mut sql_rx = None;
     let mut csv_rx = None;
+    let mut pg_copy_meta: Option<PgCopyMeta> = None;
     if is_csv {
-        match spawn_csv_reader(req, resume, dialect, skip_errors, prog.file_pos.clone()) {
-            Ok(r) => csv_rx = Some(r),
+        match spawn_csv_reader(
+            req,
+            resume,
+            dialect,
+            skip_errors,
+            bulk_load,
+            use_pg_copy,
+            prog.file_pos.clone(),
+        ) {
+            Ok((r, meta)) => {
+                csv_rx = Some(r);
+                pg_copy_meta = meta;
+            }
             Err(e) => return Outcome::Fatal { msg: e, offset: resume },
         }
     } else {
@@ -1055,15 +1316,38 @@ async fn attempt_once(
         }
     }
 
+    let (commit_every_stmts, commit_every_bytes, commit_every_batches) = if bulk_load {
+        (
+            BULK_COMMIT_EVERY_STATEMENTS,
+            BULK_COMMIT_EVERY_BYTES,
+            BULK_CSV_COMMIT_EVERY_BATCHES,
+        )
+    } else {
+        (
+            COMMIT_EVERY_STATEMENTS,
+            COMMIT_EVERY_BYTES,
+            CSV_COMMIT_EVERY_BATCHES,
+        )
+    };
+
     let mut ex = Exec {
         conn,
         dialect,
         stop,
         prog,
         skip_errors,
-        tx: Tx { open: false, stmts: 0, bytes: 0, last_end: resume },
+        tx: Tx {
+            open: false,
+            stmts: 0,
+            batches: 0,
+            bytes: 0,
+            last_end: resume,
+        },
+        commit_every_stmts,
+        commit_every_bytes,
+        commit_every_batches,
         committed_off: resume,
-        committed_snap: prog.snapshot(),
+        committed_snap: prog.committed_snapshot(),
         error_log_lines: 0,
         error_log_path: prog.error_log.clone(),
     };
@@ -1080,8 +1364,20 @@ async fn attempt_once(
         }
     }
 
+    if bulk_load && dialect == Dialect::Sqlite {
+        for pragma in [
+            "PRAGMA synchronous = NORMAL",
+            "PRAGMA cache_size = -64000",
+            "PRAGMA temp_store = MEMORY",
+        ] {
+            if let Err(o) = ex.run(pragma).await {
+                return o;
+            }
+        }
+    }
+
     let drive_res = if let Some(mut rx) = csv_rx {
-        drive_csv(&mut ex, &mut rx).await
+        drive_csv(&mut ex, &mut rx, pg_copy_meta.as_ref()).await
     } else if let Some(mut rx) = sql_rx {
         drive(&mut ex, &mut rx).await
     } else {
@@ -1143,7 +1439,12 @@ async fn drive(ex: &mut Exec<'_>, rx: &mut mpsc::Receiver<ReaderMsg>) -> Result<
                     while batch.len() < BATCH_MAX_STATEMENTS && bytes < BATCH_MAX_BYTES {
                         match rx.try_recv() {
                             Ok(ReaderMsg::Stmt(s)) if is_batchable_insert(&s.sql) => {
-                                bytes += s.sql.len();
+                                let next_len = s.sql.len() + 2;
+                                if bytes + next_len > BATCH_MAX_BYTES {
+                                    carry = Some(ReaderMsg::Stmt(s));
+                                    break;
+                                }
+                                bytes += next_len;
                                 batch.push(s);
                             }
                             Ok(other) => {
@@ -1174,6 +1475,7 @@ pub async fn run_import(
     stop: Arc<AtomicU8>,
     cb: ImportCallback,
 ) {
+    let mut resume = req.start_offset.unwrap_or(0);
     let total_bytes = std::fs::metadata(&req.file_path).map(|m| m.len()).unwrap_or(0);
     let error_log = format!("{}.import-errors.log", req.file_path);
     let prog = Progress {
@@ -1185,19 +1487,20 @@ pub async fn run_import(
         rows: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         attempt: AtomicU32::new(0),
+        committed_off: AtomicU64::new(resume),
+        committed_snap: Mutex::new(Snapshot::default()),
         cb,
         error_log: if req.on_error.as_deref() == Some("skip") { error_log } else { String::new() },
         last_emit: Mutex::new(Instant::now() - EMIT_INTERVAL),
         rate: Mutex::new(RateState { at: Instant::now(), rows: 0, ema: 0.0 }),
     };
 
-    let mut resume = req.start_offset.unwrap_or(0);
     let mut attempt: u32 = 0;
-    let mut last_snap = prog.snapshot();
+    let mut total_progress_retries: u32 = 0;
     prog.emit_tick(resume, 0, true);
 
     loop {
-        let outcome = attempt_once(&resolver, &req, &stop, &prog, None, resume, attempt > 0).await;
+        let outcome = attempt_once(&resolver, &req, &stop, &prog, None, resume, attempt > 0 || total_progress_retries > 0).await;
         let is_csv = req.mode.as_deref() == Some("csv");
         let unit_label = if is_csv { "baris" } else { "statement" };
         match outcome {
@@ -1232,26 +1535,66 @@ pub async fn run_import(
                 return;
             }
             Outcome::ConnError { msg, offset } => {
-                attempt += 1;
-                prog.attempt.store(attempt, Ordering::Relaxed);
-                if attempt > MAX_RECONNECTS {
+                let safe_off = prog.committed_offset().max(offset);
+                let made_progress = safe_off > resume;
+                prog.restore(prog.committed_snapshot());
+                resume = safe_off;
+
+                let wait_secs = if made_progress {
+                    total_progress_retries += 1;
+                    if total_progress_retries > MAX_TOTAL_PROGRESS_RETRIES {
+                        prog.emit_final(
+                            "error",
+                            format!(
+                                "Koneksi terputus terlalu sering ({} kali pemulihan): {}",
+                                total_progress_retries - 1,
+                                msg
+                            ),
+                            resume,
+                            true,
+                        );
+                        return;
+                    }
+                    attempt = 0;
+                    prog.attempt.store(0, Ordering::Relaxed);
                     prog.emit_final(
-                        "error",
-                        format!("Koneksi terputus dan gagal tersambung ulang: {}", msg),
-                        offset,
+                        "reconnecting",
+                        format!(
+                            "Koneksi terputus setelah progres tersimpan ({}). Menyambung ulang cepat...",
+                            msg
+                        ),
+                        resume,
                         true,
                     );
-                    return;
-                }
-                prog.restore(last_snap);
-                resume = offset;
-                prog.emit_final(
-                    "reconnecting",
-                    format!("Koneksi bermasalah ({}). Menyambung ulang ({}/{})...", msg, attempt, MAX_RECONNECTS),
-                    offset,
-                    true,
-                );
-                let wait = Duration::from_secs((2u64 << attempt.min(4)).min(30));
+                    RETRY_BACKOFF_SECS[0]
+                } else {
+                    attempt += 1;
+                    prog.attempt.store(attempt, Ordering::Relaxed);
+                    if attempt > MAX_RECONNECTS {
+                        prog.emit_final(
+                            "error",
+                            format!("Koneksi terputus dan gagal tersambung ulang: {}", msg),
+                            resume,
+                            true,
+                        );
+                        return;
+                    }
+                    prog.emit_final(
+                        "reconnecting",
+                        format!(
+                            "Koneksi bermasalah ({}). Menyambung ulang ({}/{})...",
+                            msg, attempt, MAX_RECONNECTS
+                        ),
+                        resume,
+                        true,
+                    );
+                    RETRY_BACKOFF_SECS
+                        .get((attempt - 1) as usize)
+                        .copied()
+                        .unwrap_or(8)
+                };
+
+                let wait = Duration::from_secs(wait_secs);
                 let mut waited = Duration::ZERO;
                 while waited < wait {
                     if stop.load(Ordering::SeqCst) != STOP_NONE {
@@ -1260,8 +1603,6 @@ pub async fn run_import(
                     tokio::time::sleep(STOP_POLL).await;
                     waited += STOP_POLL;
                 }
-                // counters at the last commit of the failed attempt were restored; keep as the new base
-                last_snap = prog.snapshot();
             }
         }
     }
@@ -1319,11 +1660,6 @@ fn read_csv_record<R: BufRead>(
 ) -> Result<Option<CsvRecord>, String> {
     let mut fields: Vec<CsvField> = Vec::new();
     let mut field_bytes: Vec<u8> = Vec::new();
-    let mut in_quotes = false;
-    let mut quoted_field = false;
-    let mut pending_quote_end = false;
-    let mut pending_cr = false;
-    let mut saw_any_byte = false;
     let mut bom_buf: Vec<u8> = Vec::new();
 
     let push_field = |fields: &mut Vec<CsvField>, buf: &mut Vec<u8>, quoted: bool| {
@@ -1337,155 +1673,40 @@ fn read_csv_record<R: BufRead>(
         fields.push(CsvField { value, quoted });
     };
 
-    loop {
-        let chunk = match reader.fill_buf() {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("Gagal membaca file CSV: {}", e)),
-        };
+    'record: loop {
+        fields.clear();
+        field_bytes.clear();
+        let mut in_quotes = false;
+        let mut quoted_field = false;
+        let mut pending_quote_end = false;
+        let mut pending_cr = false;
+        let mut saw_any_byte = false;
+        let mut field_has_non_ws = false;
 
-        if chunk.is_empty() {
-            if in_quotes {
-                return Err(format!(
-                    "CSV tidak valid di baris data #{}: tanda kutip penutup tidak ditemukan",
-                    record_num
-                ));
-            }
-            if !saw_any_byte && bom_buf.is_empty() {
-                return Ok(None);
-            }
-            if !bom_buf.is_empty() {
-                field_bytes.extend_from_slice(&bom_buf);
-                bom_buf.clear();
-                saw_any_byte = true;
-            }
-            push_field(&mut fields, &mut field_bytes, quoted_field);
-            if fields.len() == 1 && !fields[0].quoted && fields[0].value.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(CsvRecord {
-                fields,
-                end_offset: *offset,
-            }));
-        }
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Gagal membaca file CSV: {}", e)),
+            };
 
-        let mut consumed = 0usize;
-        while consumed < chunk.len() {
-            let b = chunk[consumed];
-            consumed += 1;
-            *offset += 1;
-
-            if *strip_bom {
-                if bom_buf.is_empty() && b == 0xEF {
-                    bom_buf.push(b);
-                    continue;
-                } else if bom_buf.len() == 1 && b == 0xBB {
-                    bom_buf.push(b);
-                    continue;
-                } else if bom_buf.len() == 2 && b == 0xBF {
+            if chunk.is_empty() {
+                if in_quotes {
+                    return Err(format!(
+                        "CSV tidak valid di baris data #{}: tanda kutip penutup tidak ditemukan",
+                        record_num
+                    ));
+                }
+                if !saw_any_byte && bom_buf.is_empty() {
+                    return Ok(None);
+                }
+                if !bom_buf.is_empty() {
+                    field_bytes.extend_from_slice(&bom_buf);
                     bom_buf.clear();
-                    *strip_bom = false;
-                    continue;
-                } else {
-                    *strip_bom = false;
-                    if !bom_buf.is_empty() {
-                        field_bytes.extend_from_slice(&bom_buf);
-                        bom_buf.clear();
-                        saw_any_byte = true;
-                    }
                 }
-            }
-
-            if pending_cr {
-                pending_cr = false;
-                if b == b'\n' {
-                    reader.consume(consumed);
-                    push_field(&mut fields, &mut field_bytes, quoted_field);
-                    if fields.len() == 1 && !fields[0].quoted && fields[0].value.is_empty() {
-                        fields.clear();
-                        quoted_field = false;
-                        pending_quote_end = false;
-                        saw_any_byte = false;
-                        return read_csv_record(reader, delim, offset, strip_bom, record_num);
-                    }
-                    return Ok(Some(CsvRecord {
-                        fields,
-                        end_offset: *offset,
-                    }));
-                } else {
-                    // CR alone terminated the previous record; rewind this byte
-                    consumed -= 1;
-                    *offset -= 1;
-                    reader.consume(consumed);
-                    push_field(&mut fields, &mut field_bytes, quoted_field);
-                    if fields.len() == 1 && !fields[0].quoted && fields[0].value.is_empty() {
-                        fields.clear();
-                        quoted_field = false;
-                        pending_quote_end = false;
-                        saw_any_byte = false;
-                        return read_csv_record(reader, delim, offset, strip_bom, record_num);
-                    }
-                    return Ok(Some(CsvRecord {
-                        fields,
-                        end_offset: *offset,
-                    }));
-                }
-            }
-
-            if in_quotes {
-                saw_any_byte = true;
-                if b == b'"' {
-                    in_quotes = false;
-                    pending_quote_end = true;
-                } else {
-                    field_bytes.push(b);
-                    if field_bytes.len() > CSV_MAX_FIELD_BYTES {
-                        reader.consume(consumed);
-                        return Err(format!(
-                            "Field CSV terlalu besar (> {} MB) di baris #{}",
-                            CSV_MAX_FIELD_BYTES / 1024 / 1024,
-                            record_num
-                        ));
-                    }
-                }
-                continue;
-            }
-
-            if pending_quote_end {
-                pending_quote_end = false;
-                if b == b'"' {
-                    // Escaped double quote inside quoted field
-                    field_bytes.push(b'"');
-                    in_quotes = true;
-                    continue;
-                }
-                // Otherwise fall through to normal delimiter/newline handling
-            }
-
-            if b == b'"' && !quoted_field && field_bytes.iter().all(|c| c.is_ascii_whitespace()) {
-                field_bytes.clear();
-                quoted_field = true;
-                in_quotes = true;
-                saw_any_byte = true;
-                continue;
-            }
-
-            if b == delim {
-                saw_any_byte = true;
-                push_field(&mut fields, &mut field_bytes, quoted_field);
-                quoted_field = false;
-                continue;
-            }
-
-            if b == b'\n' {
-                reader.consume(consumed);
                 push_field(&mut fields, &mut field_bytes, quoted_field);
                 if fields.len() == 1 && !fields[0].quoted && fields[0].value.is_empty() {
-                    fields.clear();
-                    quoted_field = false;
-                    pending_quote_end = false;
-                    saw_any_byte = false;
-                    return read_csv_record(reader, delim, offset, strip_bom, record_num);
+                    return Ok(None);
                 }
                 return Ok(Some(CsvRecord {
                     fields,
@@ -1493,24 +1714,195 @@ fn read_csv_record<R: BufRead>(
                 }));
             }
 
-            if b == b'\r' {
-                pending_cr = true;
-                continue;
+            let mut consumed = 0usize;
+            while consumed < chunk.len() {
+                // Fast SIMD scan while inside a quoted field: copy straight to the next '"'.
+                if in_quotes {
+                    let rest = &chunk[consumed..];
+                    saw_any_byte = true;
+                    match memchr::memchr(b'"', rest) {
+                        Some(rel) => {
+                            if field_bytes.len() + rel > CSV_MAX_FIELD_BYTES {
+                                consumed += rel;
+                                *offset += rel as u64;
+                                reader.consume(consumed);
+                                return Err(format!(
+                                    "Field CSV terlalu besar (> {} MB) di baris #{}",
+                                    CSV_MAX_FIELD_BYTES / 1024 / 1024,
+                                    record_num
+                                ));
+                            }
+                            field_bytes.extend_from_slice(&rest[..rel]);
+                            consumed += rel + 1;
+                            *offset += (rel + 1) as u64;
+                            in_quotes = false;
+                            pending_quote_end = true;
+                        }
+                        None => {
+                            let rest_len = rest.len();
+                            if field_bytes.len() + rest_len > CSV_MAX_FIELD_BYTES {
+                                reader.consume(consumed + rest_len);
+                                *offset += rest_len as u64;
+                                return Err(format!(
+                                    "Field CSV terlalu besar (> {} MB) di baris #{}",
+                                    CSV_MAX_FIELD_BYTES / 1024 / 1024,
+                                    record_num
+                                ));
+                            }
+                            field_bytes.extend_from_slice(rest);
+                            consumed += rest_len;
+                            *offset += rest_len as u64;
+                        }
+                    }
+                    continue;
+                }
+
+                // Fast SIMD scan inside an unquoted field once non-whitespace has been seen.
+                if !*strip_bom && !pending_cr && !pending_quote_end && !quoted_field && field_has_non_ws {
+                    let rest = &chunk[consumed..];
+                    match memchr::memchr3(delim, b'\n', b'\r', rest) {
+                        Some(rel) => {
+                            if field_bytes.len() + rel > CSV_MAX_FIELD_BYTES {
+                                consumed += rel;
+                                *offset += rel as u64;
+                                reader.consume(consumed);
+                                return Err(format!(
+                                    "Field CSV terlalu besar (> {} MB) di baris #{}",
+                                    CSV_MAX_FIELD_BYTES / 1024 / 1024,
+                                    record_num
+                                ));
+                            }
+                            field_bytes.extend_from_slice(&rest[..rel]);
+                            consumed += rel;
+                            *offset += rel as u64;
+                            saw_any_byte = true;
+                        }
+                        None => {
+                            let rest_len = rest.len();
+                            if field_bytes.len() + rest_len > CSV_MAX_FIELD_BYTES {
+                                reader.consume(consumed + rest_len);
+                                *offset += rest_len as u64;
+                                return Err(format!(
+                                    "Field CSV terlalu besar (> {} MB) di baris #{}",
+                                    CSV_MAX_FIELD_BYTES / 1024 / 1024,
+                                    record_num
+                                ));
+                            }
+                            field_bytes.extend_from_slice(rest);
+                            consumed += rest_len;
+                            *offset += rest_len as u64;
+                            saw_any_byte = true;
+                            continue;
+                        }
+                    }
+                }
+
+                let b = chunk[consumed];
+                consumed += 1;
+                *offset += 1;
+
+                if *strip_bom {
+                    if bom_buf.is_empty() && b == 0xEF {
+                        bom_buf.push(b);
+                        continue;
+                    } else if bom_buf.len() == 1 && b == 0xBB {
+                        bom_buf.push(b);
+                        continue;
+                    } else if bom_buf.len() == 2 && b == 0xBF {
+                        bom_buf.clear();
+                        *strip_bom = false;
+                        continue;
+                    } else {
+                        *strip_bom = false;
+                        if !bom_buf.is_empty() {
+                            field_has_non_ws = bom_buf.iter().any(|c| !c.is_ascii_whitespace());
+                            field_bytes.extend_from_slice(&bom_buf);
+                            bom_buf.clear();
+                            saw_any_byte = true;
+                        }
+                    }
+                }
+
+                if pending_cr {
+                    if b == b'\n' {
+                        reader.consume(consumed);
+                    } else {
+                        // CR alone terminated the previous record; rewind this byte.
+                        consumed -= 1;
+                        *offset -= 1;
+                        reader.consume(consumed);
+                    }
+                    push_field(&mut fields, &mut field_bytes, quoted_field);
+                    if fields.len() == 1 && !fields[0].quoted && fields[0].value.is_empty() {
+                        continue 'record;
+                    }
+                    return Ok(Some(CsvRecord {
+                        fields,
+                        end_offset: *offset,
+                    }));
+                }
+
+                if pending_quote_end {
+                    pending_quote_end = false;
+                    if b == b'"' {
+                        // Escaped double quote inside quoted field.
+                        field_bytes.push(b'"');
+                        in_quotes = true;
+                        continue;
+                    }
+                    // Otherwise fall through to normal delimiter/newline handling.
+                }
+
+                if b == b'"' && !quoted_field && !field_has_non_ws {
+                    field_bytes.clear();
+                    quoted_field = true;
+                    in_quotes = true;
+                    saw_any_byte = true;
+                    continue;
+                }
+
+                if b == delim {
+                    saw_any_byte = true;
+                    push_field(&mut fields, &mut field_bytes, quoted_field);
+                    quoted_field = false;
+                    field_has_non_ws = false;
+                    continue;
+                }
+
+                if b == b'\n' {
+                    reader.consume(consumed);
+                    push_field(&mut fields, &mut field_bytes, quoted_field);
+                    if fields.len() == 1 && !fields[0].quoted && fields[0].value.is_empty() {
+                        continue 'record;
+                    }
+                    return Ok(Some(CsvRecord {
+                        fields,
+                        end_offset: *offset,
+                    }));
+                }
+
+                if b == b'\r' {
+                    pending_cr = true;
+                    continue;
+                }
+
+                saw_any_byte = true;
+                if !b.is_ascii_whitespace() {
+                    field_has_non_ws = true;
+                }
+                field_bytes.push(b);
+                if field_bytes.len() > CSV_MAX_FIELD_BYTES {
+                    reader.consume(consumed);
+                    return Err(format!(
+                        "Field CSV terlalu besar (> {} MB) di baris #{}",
+                        CSV_MAX_FIELD_BYTES / 1024 / 1024,
+                        record_num
+                    ));
+                }
             }
 
-            saw_any_byte = true;
-            field_bytes.push(b);
-            if field_bytes.len() > CSV_MAX_FIELD_BYTES {
-                reader.consume(consumed);
-                return Err(format!(
-                    "Field CSV terlalu besar (> {} MB) di baris #{}",
-                    CSV_MAX_FIELD_BYTES / 1024 / 1024,
-                    record_num
-                ));
-            }
+            reader.consume(consumed);
         }
-
-        reader.consume(consumed);
     }
 }
 
@@ -1530,43 +1922,131 @@ fn write_csv_cell(dialect: Dialect, field: &CsvField, empty_as_null: bool, out: 
         }
     }
     out.push('\'');
+    let raw = field.value.as_bytes();
+    let mut start = 0usize;
     match dialect {
         Dialect::MySql => {
-            for ch in field.value.chars() {
-                match ch {
-                    '\0' => out.push_str("\\0"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\\' => out.push_str("\\\\"),
-                    '\'' => out.push_str("\\'"),
-                    '\x1a' => out.push_str("\\Z"),
-                    c => out.push(c),
+            for i in 0..raw.len() {
+                let esc = match raw[i] {
+                    0 => "\\0",
+                    b'\n' => "\\n",
+                    b'\r' => "\\r",
+                    b'\\' => "\\\\",
+                    b'\'' => "\\'",
+                    0x1a => "\\Z",
+                    _ => continue,
+                };
+                if i > start {
+                    // Safety: raw comes from UTF-8 `&str` and every matched byte is ASCII (< 0x80).
+                    out.push_str(&field.value[start..i]);
                 }
+                out.push_str(esc);
+                start = i + 1;
             }
         }
         Dialect::Postgres => {
-            for ch in field.value.chars() {
-                if ch == '\0' {
-                    continue;
+            while let Some(rel) = memchr::memchr2(b'\'', 0, &raw[start..]) {
+                let idx = start + rel;
+                if idx > start {
+                    out.push_str(&field.value[start..idx]);
                 }
-                if ch == '\'' {
+                if raw[idx] == b'\'' {
                     out.push_str("''");
-                } else {
-                    out.push(ch);
                 }
+                start = idx + 1;
             }
         }
         Dialect::Sqlite => {
-            for ch in field.value.chars() {
-                if ch == '\'' {
-                    out.push_str("''");
-                } else {
-                    out.push(ch);
+            while let Some(rel) = memchr::memchr(b'\'', &raw[start..]) {
+                let idx = start + rel;
+                if idx > start {
+                    out.push_str(&field.value[start..idx]);
                 }
+                out.push_str("''");
+                start = idx + 1;
             }
         }
     }
+    if start < raw.len() {
+        out.push_str(&field.value[start..]);
+    }
     out.push('\'');
+}
+
+fn build_pg_copy_sql(target_table: &str, header_cols: &[String], delim: u8) -> String {
+    let q_tbl = quote_ident(Dialect::Postgres, target_table);
+    let delim_lit = match delim {
+        b'\t' => "E'\\t'".to_string(),
+        b'\'' => "''''".to_string(),
+        b'\\' => "E'\\\\'".to_string(),
+        b => format!("'{}'", b as char),
+    };
+    if header_cols.is_empty() {
+        format!(
+            "COPY {} FROM STDIN WITH (FORMAT csv, DELIMITER {}, NULL '', QUOTE '\"', ESCAPE '\"')",
+            q_tbl, delim_lit
+        )
+    } else {
+        let cols = header_cols
+            .iter()
+            .map(|c| quote_ident(Dialect::Postgres, c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "COPY {} ({}) FROM STDIN WITH (FORMAT csv, DELIMITER {}, NULL '', QUOTE '\"', ESCAPE '\"')",
+            q_tbl, cols, delim_lit
+        )
+    }
+}
+
+fn append_pg_csv_record(fields: &[CsvField], delim: u8, empty_as_null: bool, out: &mut Vec<u8>) {
+    for (idx, f) in fields.iter().enumerate() {
+        if idx > 0 {
+            out.push(delim);
+        }
+        if !f.quoted && empty_as_null {
+            let trimmed = f.value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NULL") {
+                continue;
+            }
+        }
+        let bytes = f.value.as_bytes();
+        // Empty string MUST be quoted as "" so PG COPY with NULL '' keeps it as '' instead of NULL.
+        // Quoted "NULL" also stays quoted so fallback re-parsing with empty_as_null preserves 'NULL'.
+        let needs_quote = bytes.is_empty()
+            || (f.quoted && empty_as_null && f.value.trim().eq_ignore_ascii_case("NULL"))
+            || memchr::memchr3(delim, b'\n', b'\r', bytes).is_some()
+            || memchr::memchr(b'"', bytes).is_some();
+        if !needs_quote {
+            if memchr::memchr(0, bytes).is_none() {
+                out.extend_from_slice(bytes);
+            } else {
+                for &b in bytes {
+                    if b != 0 {
+                        out.push(b);
+                    }
+                }
+            }
+        } else {
+            out.push(b'"');
+            let mut start = 0usize;
+            while let Some(rel) = memchr::memchr2(b'"', 0, &bytes[start..]) {
+                let pos = start + rel;
+                if pos > start {
+                    out.extend_from_slice(&bytes[start..pos]);
+                }
+                if bytes[pos] == b'"' {
+                    out.extend_from_slice(b"\"\"");
+                }
+                start = pos + 1;
+            }
+            if start < bytes.len() {
+                out.extend_from_slice(&bytes[start..]);
+            }
+            out.push(b'"');
+        }
+    }
+    out.push(b'\n');
 }
 
 fn format_csv_row_tuple(
@@ -1688,16 +2168,32 @@ pub fn preview_csv(path: &str, delimiter_override: Option<&str>) -> Result<CsvPr
     })
 }
 
+struct PgCopyMeta {
+    copy_sql: String,
+    insert_prefix: String,
+    delim: u8,
+    empty_as_null: bool,
+}
+
+struct PgCopyChunk {
+    data: Vec<u8>,
+    row_count: u64,
+    start_row_num: u64,
+    end_offset: u64,
+}
+
 struct CsvBatch {
     sql: String,
+    /// Populated only when `skip_errors` is true so failing batches slice row tuples lazily.
+    insert_prefix: String,
+    row_ranges: Vec<(u64, usize, usize)>,
     row_count: u64,
     end_offset: u64,
-    /// Populated only when `skip_errors` is true so a failing batch can retry row-by-row.
-    single_rows: Vec<(u64, String)>,
 }
 
 enum CsvReaderMsg {
     Batch(CsvBatch),
+    PgCopy(PgCopyChunk),
     SkippedRow { row_num: u64, err: String, snippet: String },
     Eof,
     Err(String),
@@ -1730,8 +2226,10 @@ fn spawn_csv_reader(
     start_offset: u64,
     dialect: Dialect,
     skip_errors: bool,
+    bulk_load: bool,
+    use_pg_copy: bool,
     pos: Arc<AtomicU64>,
-) -> Result<mpsc::Receiver<CsvReaderMsg>, String> {
+) -> Result<(mpsc::Receiver<CsvReaderMsg>, Option<PgCopyMeta>), String> {
     let target_table = req
         .target_table
         .as_deref()
@@ -1741,61 +2239,82 @@ fn spawn_csv_reader(
         .to_string();
     let delim = parse_delimiter_byte(req.csv_delimiter.as_deref())?;
     let has_header = req.csv_has_header.unwrap_or(true);
+    let default_rows = if bulk_load {
+        CSV_BULK_DEFAULT_BATCH_ROWS
+    } else {
+        CSV_DEFAULT_BATCH_ROWS
+    };
     let batch_rows = req
         .csv_batch_rows
-        .unwrap_or(CSV_DEFAULT_BATCH_ROWS)
+        .unwrap_or(default_rows)
         .clamp(100, 10_000);
+    let batch_max_bytes = if bulk_load {
+        CSV_BULK_BATCH_MAX_BYTES
+    } else {
+        CSV_BATCH_MAX_BYTES
+    };
     let empty_as_null = req.csv_empty_as_null.unwrap_or(true);
     let path = req.file_path.clone();
 
     // Open synchronously so file errors surface immediately.
     let (mut reader, is_gzip) = open_csv_file_at(&path, pos.clone())?;
+    let mut header_offset = 0u64;
+    let mut header_strip_bom = true;
+    let header_cols: Vec<String> = if has_header {
+        match read_csv_record(&mut reader, delim, &mut header_offset, &mut header_strip_bom, 1) {
+            Ok(Some(rec)) => {
+                let cols: Vec<String> = rec.fields.into_iter().map(|f| f.value).collect();
+                if cols.is_empty() || cols.iter().any(|c| c.trim().is_empty()) {
+                    return Err("CSV tidak valid: header kolom tidak boleh kosong".to_string());
+                }
+                cols
+            }
+            Ok(None) => return Err("CSV tidak berisi header atau data".to_string()),
+            Err(e) => return Err(e),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let q_tbl = quote_ident(dialect, &target_table);
+    let insert_prefix = if header_cols.is_empty() {
+        format!("INSERT INTO {} VALUES ", q_tbl)
+    } else {
+        let col_list = header_cols
+            .iter()
+            .map(|c| quote_ident(dialect, c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("INSERT INTO {} ({}) VALUES ", q_tbl, col_list)
+    };
+
+    let pg_copy_meta = if use_pg_copy {
+        Some(PgCopyMeta {
+            copy_sql: build_pg_copy_sql(&target_table, &header_cols, delim),
+            insert_prefix: insert_prefix.clone(),
+            delim,
+            empty_as_null,
+        })
+    } else {
+        None
+    };
+
     let (tx, rx) = mpsc::channel::<CsvReaderMsg>(CSV_CHANNEL_BATCHES);
+    let expected_cols = header_cols.len();
+    let copy_chunk_bytes = if skip_errors {
+        PG_COPY_SKIP_CHUNK_BYTES
+    } else {
+        PG_COPY_CHUNK_BYTES
+    };
+    let copy_chunk_rows = if skip_errors {
+        PG_COPY_SKIP_CHUNK_ROWS
+    } else {
+        PG_COPY_CHUNK_ROWS
+    };
 
     std::thread::spawn(move || {
-        let mut offset = 0u64;
-        let mut strip_bom = true;
-        let q_tbl = quote_ident(dialect, &target_table);
-
-        // Read header (or peek column count if no header) from offset 0.
-        let header_cols: Vec<String> = if has_header {
-            match read_csv_record(&mut reader, delim, &mut offset, &mut strip_bom, 1) {
-                Ok(Some(rec)) => {
-                    let cols: Vec<String> = rec.fields.into_iter().map(|f| f.value).collect();
-                    if cols.is_empty() || cols.iter().any(|c| c.trim().is_empty()) {
-                        let _ = tx.blocking_send(CsvReaderMsg::Err(
-                            "CSV tidak valid: header kolom tidak boleh kosong".to_string(),
-                        ));
-                        return;
-                    }
-                    cols
-                }
-                Ok(None) => {
-                    let _ = tx.blocking_send(CsvReaderMsg::Err(
-                        "CSV tidak berisi header atau data".to_string(),
-                    ));
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx.blocking_send(CsvReaderMsg::Err(e));
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
-
-        let expected_cols = header_cols.len();
-        let insert_prefix = if header_cols.is_empty() {
-            format!("INSERT INTO {} VALUES ", q_tbl)
-        } else {
-            let col_list = header_cols
-                .iter()
-                .map(|c| quote_ident(dialect, c.trim()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("INSERT INTO {} ({}) VALUES ", q_tbl, col_list)
-        };
+        let mut offset = header_offset;
+        let mut strip_bom = header_strip_bom;
 
         // Fast-forward to `start_offset` on resume.
         if start_offset > offset {
@@ -1836,34 +2355,90 @@ fn spawn_csv_reader(
             }
         }
 
-        let mut sql_buf = String::with_capacity(CSV_BATCH_MAX_BYTES + 4096);
-        let mut single_rows: Vec<(u64, String)> = Vec::new();
+        let mut sql_buf = String::with_capacity(if use_pg_copy { 0 } else { batch_max_bytes + 4096 });
+        let mut row_ranges: Vec<(u64, usize, usize)> = Vec::new();
+        let mut copy_buf: Vec<u8> = Vec::with_capacity(if use_pg_copy { copy_chunk_bytes + 4096 } else { 0 });
+        let mut pending_skips: Vec<(u64, String, String)> = Vec::new();
         let mut rows_in_batch = 0u64;
+        let mut chunk_start_row = 0u64;
         let mut last_end = offset;
         let mut row_num = if has_header { 1u64 } else { 0u64 };
 
-        let flush = |sql_buf: &mut String,
-                     single_rows: &mut Vec<(u64, String)>,
-                     rows_in_batch: &mut u64,
-                     last_end: u64|
-         -> bool {
-            if *rows_in_batch == 0 {
-                return true;
+        let flush_pending_skips = |pending_skips: &mut Vec<(u64, String, String)>| -> bool {
+            for (rn, err, snippet) in pending_skips.drain(..) {
+                if tx
+                    .blocking_send(CsvReaderMsg::SkippedRow {
+                        row_num: rn,
+                        err,
+                        snippet,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
             }
-            let sql = std::mem::replace(
-                sql_buf,
-                String::with_capacity(CSV_BATCH_MAX_BYTES + 4096),
-            );
-            let sr = std::mem::take(single_rows);
-            let rc = *rows_in_batch;
-            *rows_in_batch = 0;
-            tx.blocking_send(CsvReaderMsg::Batch(CsvBatch {
-                sql,
-                row_count: rc,
-                end_offset: last_end,
-                single_rows: sr,
-            }))
-            .is_ok()
+            true
+        };
+
+        let flush_sql = |sql_buf: &mut String,
+                         row_ranges: &mut Vec<(u64, usize, usize)>,
+                         pending_skips: &mut Vec<(u64, String, String)>,
+                         rows_in_batch: &mut u64,
+                         last_end: u64|
+         -> bool {
+            if *rows_in_batch > 0 {
+                let sql = std::mem::replace(
+                    sql_buf,
+                    String::with_capacity(batch_max_bytes + 4096),
+                );
+                let ranges = std::mem::take(row_ranges);
+                let rc = *rows_in_batch;
+                *rows_in_batch = 0;
+                if tx
+                    .blocking_send(CsvReaderMsg::Batch(CsvBatch {
+                        sql,
+                        insert_prefix: if skip_errors {
+                            insert_prefix.clone()
+                        } else {
+                            String::new()
+                        },
+                        row_ranges: ranges,
+                        row_count: rc,
+                        end_offset: last_end,
+                    }))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            flush_pending_skips(pending_skips)
+        };
+
+        let flush_copy = |copy_buf: &mut Vec<u8>,
+                          pending_skips: &mut Vec<(u64, String, String)>,
+                          rows_in_batch: &mut u64,
+                          chunk_start_row: &mut u64,
+                          last_end: u64|
+         -> bool {
+            if *rows_in_batch > 0 {
+                let data = std::mem::replace(copy_buf, Vec::with_capacity(copy_chunk_bytes + 4096));
+                let rc = *rows_in_batch;
+                let sr = *chunk_start_row;
+                *rows_in_batch = 0;
+                *chunk_start_row = 0;
+                if tx
+                    .blocking_send(CsvReaderMsg::PgCopy(PgCopyChunk {
+                        data,
+                        row_count: rc,
+                        start_row_num: sr,
+                        end_offset: last_end,
+                    }))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            flush_pending_skips(pending_skips)
         };
 
         loop {
@@ -1871,7 +2446,11 @@ fn spawn_csv_reader(
                 Ok(Some(r)) => r,
                 Ok(None) => break,
                 Err(e) => {
-                    let _ = flush(&mut sql_buf, &mut single_rows, &mut rows_in_batch, last_end);
+                    if use_pg_copy {
+                        let _ = flush_copy(&mut copy_buf, &mut pending_skips, &mut rows_in_batch, &mut chunk_start_row, last_end);
+                    } else {
+                        let _ = flush_sql(&mut sql_buf, &mut row_ranges, &mut pending_skips, &mut rows_in_batch, last_end);
+                    }
                     let _ = tx.blocking_send(CsvReaderMsg::Err(e));
                     return;
                 }
@@ -1893,60 +2472,131 @@ fn spawn_csv_reader(
                         .map(|f| f.value.as_str())
                         .collect::<Vec<_>>()
                         .join(",");
-                    if tx
-                        .blocking_send(CsvReaderMsg::SkippedRow {
-                            row_num,
-                            err: msg,
-                            snippet,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
+                    pending_skips.push((row_num, msg, snippet));
                     last_end = rec.end_offset;
                     continue;
                 } else {
-                    let _ = flush(&mut sql_buf, &mut single_rows, &mut rows_in_batch, last_end);
+                    if use_pg_copy {
+                        let _ = flush_copy(&mut copy_buf, &mut pending_skips, &mut rows_in_batch, &mut chunk_start_row, last_end);
+                    } else {
+                        let _ = flush_sql(&mut sql_buf, &mut row_ranges, &mut pending_skips, &mut rows_in_batch, last_end);
+                    }
                     let _ = tx.blocking_send(CsvReaderMsg::Err(msg));
                     return;
                 }
             }
 
-            if rows_in_batch == 0 {
-                sql_buf.push_str(&insert_prefix);
+            if use_pg_copy {
+                if rows_in_batch == 0 {
+                    chunk_start_row = row_num;
+                }
+                append_pg_csv_record(&rec.fields, delim, empty_as_null, &mut copy_buf);
+                rows_in_batch += 1;
+                last_end = rec.end_offset;
+                if rows_in_batch >= copy_chunk_rows || copy_buf.len() >= copy_chunk_bytes {
+                    if !flush_copy(&mut copy_buf, &mut pending_skips, &mut rows_in_batch, &mut chunk_start_row, last_end) {
+                        return;
+                    }
+                }
             } else {
-                sql_buf.push_str(", ");
-            }
-            let tup_start = sql_buf.len();
-            format_csv_row_tuple(dialect, &rec.fields, empty_as_null, &mut sql_buf);
-            if skip_errors {
-                let mut one = String::with_capacity(insert_prefix.len() + (sql_buf.len() - tup_start));
-                one.push_str(&insert_prefix);
-                one.push_str(&sql_buf[tup_start..]);
-                single_rows.push((row_num, one));
-            }
-            rows_in_batch += 1;
-            last_end = rec.end_offset;
+                if rows_in_batch == 0 {
+                    sql_buf.push_str(&insert_prefix);
+                } else {
+                    sql_buf.push_str(", ");
+                }
+                let tup_start = sql_buf.len();
+                format_csv_row_tuple(dialect, &rec.fields, empty_as_null, &mut sql_buf);
+                let tup_end = sql_buf.len();
+                if skip_errors {
+                    row_ranges.push((row_num, tup_start, tup_end));
+                }
+                rows_in_batch += 1;
+                last_end = rec.end_offset;
 
-            if rows_in_batch as usize >= batch_rows || sql_buf.len() >= CSV_BATCH_MAX_BYTES {
-                if !flush(&mut sql_buf, &mut single_rows, &mut rows_in_batch, last_end) {
-                    return;
+                if rows_in_batch as usize >= batch_rows || sql_buf.len() >= batch_max_bytes {
+                    if !flush_sql(&mut sql_buf, &mut row_ranges, &mut pending_skips, &mut rows_in_batch, last_end) {
+                        return;
+                    }
                 }
             }
         }
 
-        if flush(&mut sql_buf, &mut single_rows, &mut rows_in_batch, last_end) {
+        let ok = if use_pg_copy {
+            flush_copy(&mut copy_buf, &mut pending_skips, &mut rows_in_batch, &mut chunk_start_row, last_end)
+        } else {
+            flush_sql(&mut sql_buf, &mut row_ranges, &mut pending_skips, &mut rows_in_batch, last_end)
+        };
+        if ok {
             let _ = tx.blocking_send(CsvReaderMsg::Eof);
         }
     });
 
-    Ok(rx)
+    Ok((rx, pg_copy_meta))
 }
 
-async fn drive_csv(ex: &mut Exec<'_>, rx: &mut mpsc::Receiver<CsvReaderMsg>) -> Result<(), Outcome> {
+async fn replay_pg_copy_chunk_rows(
+    ex: &mut Exec<'_>,
+    chunk: &PgCopyChunk,
+    meta: &PgCopyMeta,
+) -> Result<(), Outcome> {
+    let mut cursor = std::io::Cursor::new(&chunk.data);
+    let mut offset = 0u64;
+    let mut strip_bom = false;
+    let mut row_num = chunk.start_row_num;
+    let mut one_sql = String::with_capacity(meta.insert_prefix.len() + 256);
+
+    ex.begin().await?;
+    loop {
+        let rec = match read_csv_record(&mut cursor, meta.delim, &mut offset, &mut strip_bom, row_num) {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(e) => {
+                ex.prog.failed.fetch_add(1, Ordering::Relaxed);
+                ex.log_skipped(row_num, "(pg copy fallback)", &e);
+                row_num += 1;
+                continue;
+            }
+        };
+        one_sql.clear();
+        one_sql.push_str(&meta.insert_prefix);
+        format_csv_row_tuple(Dialect::Postgres, &rec.fields, meta.empty_as_null, &mut one_sql);
+
+        let sp_ok = ex.try_savepoint("boba_row").await?;
+        match ex.run(&one_sql).await? {
+            Ok(n) => {
+                if sp_ok {
+                    ex.release_savepoint("boba_row").await?;
+                }
+                let affected = if n > 0 { n } else { 1 };
+                ex.prog.rows.fetch_add(affected, Ordering::Relaxed);
+                ex.prog.stmts.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(row_err) => {
+                if sp_ok {
+                    ex.rollback_to_savepoint("boba_row").await?;
+                }
+                ex.prog.failed.fetch_add(1, Ordering::Relaxed);
+                ex.log_skipped(row_num, &one_sql, &row_err.to_string());
+            }
+        }
+        row_num += 1;
+    }
+    ex.tx.last_end = chunk.end_offset;
+    ex.commit().await
+}
+
+async fn drive_csv(
+    ex: &mut Exec<'_>,
+    rx: &mut mpsc::Receiver<CsvReaderMsg>,
+    pg_copy_meta: Option<&PgCopyMeta>,
+) -> Result<(), Outcome> {
+    let mut one_sql = String::new();
     loop {
         let sig = ex.stop.load(Ordering::SeqCst);
         if sig != STOP_NONE {
+            if sig == STOP_PAUSE {
+                ex.commit().await?;
+            }
             return Err(Outcome::Stopped {
                 cancel: sig == STOP_CANCEL,
                 offset: ex.committed_off,
@@ -1966,46 +2616,126 @@ async fn drive_csv(ex: &mut Exec<'_>, rx: &mut mpsc::Receiver<CsvReaderMsg>) -> 
             }
         };
         match msg {
-            CsvReaderMsg::Eof => return Ok(()),
+            CsvReaderMsg::Eof => {
+                ex.commit().await?;
+                return Ok(());
+            }
             CsvReaderMsg::Err(e) => {
+                let _ = ex.commit().await;
                 return Err(Outcome::Fatal {
                     msg: e,
                     offset: ex.committed_off,
-                })
+                });
             }
             CsvReaderMsg::SkippedRow { row_num, err, snippet } => {
                 ex.prog.failed.fetch_add(1, Ordering::Relaxed);
                 ex.log_skipped(row_num, &snippet, &err);
             }
-            CsvReaderMsg::Batch(batch) => {
+            CsvReaderMsg::PgCopy(chunk) => {
+                let meta = pg_copy_meta.ok_or_else(|| Outcome::Fatal {
+                    msg: "Konfigurasi COPY PostgreSQL tidak tersedia".to_string(),
+                    offset: ex.committed_off,
+                })?;
+                ex.commit().await?;
                 ex.begin().await?;
-                match ex.run(&batch.sql).await? {
+                match ex.exec_pg_copy_chunk(&meta.copy_sql, &chunk.data).await? {
                     Ok(n) => {
-                        let affected = if n > 0 { n } else { batch.row_count };
+                        let affected = if n > 0 { n } else { chunk.row_count };
                         ex.prog.rows.fetch_add(affected, Ordering::Relaxed);
                         ex.prog.stmts.fetch_add(1, Ordering::Relaxed);
-                        ex.tx.last_end = batch.end_offset;
+                        ex.tx.last_end = chunk.end_offset;
                         ex.commit().await?;
                     }
                     Err(e) => {
                         ex.rollback_quiet().await;
-                        if ex.skip_errors && !batch.single_rows.is_empty() {
+                        if ex.skip_errors {
+                            replay_pg_copy_chunk_rows(ex, &chunk, meta).await?;
+                        } else {
+                            let msg = format!(
+                                "COPY PostgreSQL ({} baris) gagal: {}",
+                                chunk.row_count, e
+                            );
+                            return Err(Outcome::SqlError {
+                                msg,
+                                offset: ex.committed_off,
+                            });
+                        }
+                    }
+                }
+                ex.prog.emit_tick(ex.committed_off, 0, false);
+            }
+            CsvReaderMsg::Batch(batch) => {
+                ex.begin().await?;
+                let sp_ok = if ex.skip_errors {
+                    ex.try_savepoint("boba_batch").await?
+                } else {
+                    false
+                };
+                if ex.skip_errors && !sp_ok {
+                    // Flush earlier successful batches so a rollback on this batch cannot erase them.
+                    ex.commit().await?;
+                    ex.begin().await?;
+                }
+                match ex.run(&batch.sql).await? {
+                    Ok(n) => {
+                        if sp_ok {
+                            ex.release_savepoint("boba_batch").await?;
+                        }
+                        let affected = if n > 0 { n } else { batch.row_count };
+                        ex.prog.rows.fetch_add(affected, Ordering::Relaxed);
+                        ex.prog.stmts.fetch_add(1, Ordering::Relaxed);
+                        ex.tx.last_end = batch.end_offset;
+                        ex.tx.bytes += batch.sql.len();
+                        ex.tx.batches += 1;
+                        if ex.tx.bytes >= ex.commit_every_bytes
+                            || ex.tx.batches >= ex.commit_every_batches
+                        {
+                            ex.commit().await?;
+                        }
+                    }
+                    Err(e) => {
+                        if sp_ok {
+                            ex.rollback_to_savepoint("boba_batch").await?;
+                        } else {
+                            ex.rollback_quiet().await;
+                        }
+                        if ex.skip_errors && !batch.row_ranges.is_empty() {
                             ex.begin().await?;
-                            for (row_num, single_sql) in &batch.single_rows {
-                                match ex.run(single_sql).await? {
+                            for &(row_num, tup_start, tup_end) in &batch.row_ranges {
+                                one_sql.clear();
+                                one_sql.push_str(&batch.insert_prefix);
+                                one_sql.push_str(&batch.sql[tup_start..tup_end]);
+                                let row_sp = if ex.dialect == Dialect::Postgres {
+                                    ex.try_savepoint("boba_row").await?
+                                } else {
+                                    false
+                                };
+                                match ex.run(&one_sql).await? {
                                     Ok(n) => {
+                                        if row_sp {
+                                            ex.release_savepoint("boba_row").await?;
+                                        }
                                         let affected = if n > 0 { n } else { 1 };
                                         ex.prog.rows.fetch_add(affected, Ordering::Relaxed);
                                         ex.prog.stmts.fetch_add(1, Ordering::Relaxed);
                                     }
                                     Err(row_err) => {
+                                        if row_sp {
+                                            ex.rollback_to_savepoint("boba_row").await?;
+                                        }
                                         ex.prog.failed.fetch_add(1, Ordering::Relaxed);
-                                        ex.log_skipped(*row_num, single_sql, &row_err.to_string());
+                                        ex.log_skipped(row_num, &one_sql, &row_err.to_string());
                                     }
                                 }
                             }
                             ex.tx.last_end = batch.end_offset;
-                            ex.commit().await?;
+                            ex.tx.bytes += batch.sql.len();
+                            ex.tx.batches += 1;
+                            if ex.tx.bytes >= ex.commit_every_bytes
+                                || ex.tx.batches >= ex.commit_every_batches
+                            {
+                                ex.commit().await?;
+                            }
                         } else {
                             let msg = format!(
                                 "Batch CSV ({} baris) gagal: {} | {}",
@@ -2137,6 +2867,7 @@ mod tests {
             csv_has_header: None,
             csv_batch_rows: None,
             csv_empty_as_null: None,
+            bulk_load: None,
         };
         run_import(resolver, req, stop, cb).await;
         let v = events.lock().clone();
@@ -2275,6 +3006,7 @@ mod tests {
             csv_has_header: Some(true),
             csv_batch_rows: Some(100),
             csv_empty_as_null: Some(true),
+            bulk_load: None,
         };
         run_import(resolver, req, Arc::new(AtomicU8::new(STOP_NONE)), cb).await;
         let last = events.lock().last().cloned().unwrap();
@@ -2297,6 +3029,210 @@ mod tests {
                 (5, Some("00005".into()), Some("ok".into())),
             ]
         );
+        pool.close().await;
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(format!("{}.import-errors.log", file.to_string_lossy()));
+    }
+
+    #[test]
+    fn pg_copy_sql_and_csv_roundtrip_preserve_nulls_and_quotes() {
+        assert_eq!(
+            build_pg_copy_sql("public_items", &["id".into(), "note".into()], b','),
+            "COPY \"public_items\" (\"id\", \"note\") FROM STDIN WITH (FORMAT csv, DELIMITER ',', NULL '', QUOTE '\"', ESCAPE '\"')"
+        );
+        assert_eq!(
+            build_pg_copy_sql("items", &[], b'\t'),
+            "COPY \"items\" FROM STDIN WITH (FORMAT csv, DELIMITER E'\\t', NULL '', QUOTE '\"', ESCAPE '\"')"
+        );
+        assert_eq!(
+            build_pg_copy_sql("items", &["a".into()], b'\''),
+            "COPY \"items\" (\"a\") FROM STDIN WITH (FORMAT csv, DELIMITER '''', NULL '', QUOTE '\"', ESCAPE '\"')"
+        );
+
+        let fields = vec![
+            CsvField { value: "00123".into(), quoted: false },
+            CsvField { value: "".into(), quoted: false },
+            CsvField { value: "NULL".into(), quoted: false },
+            CsvField { value: "".into(), quoted: true },
+            CsvField { value: "NULL".into(), quoted: true },
+            CsvField { value: "a, \"b\"\nc\0".into(), quoted: true },
+        ];
+
+        // empty_as_null = true
+        let mut out = Vec::new();
+        append_pg_csv_record(&fields, b',', true, &mut out);
+        assert_eq!(
+            String::from_utf8(out.clone()).unwrap(),
+            "00123,,,\"\",\"NULL\",\"a, \"\"b\"\"\nc\"\n"
+        );
+        let mut cur = Cursor::new(out);
+        let mut off = 0u64;
+        let mut bom = false;
+        let parsed = read_csv_record(&mut cur, b',', &mut off, &mut bom, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.fields.len(), 6);
+        assert_eq!(parsed.fields[1].value, "");
+        assert!(!parsed.fields[1].quoted);
+        assert_eq!(parsed.fields[2].value, "");
+        assert!(!parsed.fields[2].quoted);
+        assert_eq!(parsed.fields[3].value, "");
+        assert!(parsed.fields[3].quoted);
+        assert_eq!(parsed.fields[4].value, "NULL");
+        assert!(parsed.fields[4].quoted);
+        assert_eq!(parsed.fields[5].value, "a, \"b\"\nc");
+
+        // empty_as_null = false: NULL '' only treats empty unquoted field as NULL, so unquoted NULL is literal 'NULL'.
+        let mut out2 = Vec::new();
+        append_pg_csv_record(&fields, b',', false, &mut out2);
+        assert_eq!(
+            String::from_utf8(out2).unwrap(),
+            "00123,\"\",NULL,\"\",NULL,\"a, \"\"b\"\"\nc\"\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn imports_sql_resume_with_seek_and_bulk_load_pragmas() {
+        let db = tmp("seek.db");
+        let file = tmp("seek.sql");
+        let _ = std::fs::remove_file(&db);
+        std::fs::File::create(&db).unwrap();
+
+        let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\nINSERT INTO t VALUES (1, 'a');\nINSERT INTO t VALUES (2, 'b');\nINSERT INTO t VALUES (3, 'c');\n";
+        std::fs::write(&file, sql).unwrap();
+        let stmts = split(sql, Dialect::Sqlite);
+        let resume_off = stmts[1].1;
+
+        // Seed schema + first row so resume skips directly to row 2 via File::seek.
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.to_string_lossy()))
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let cfg = DbConnectionConfig {
+            id: "t".into(),
+            name: "t".into(),
+            engine: "sqlite".into(),
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            database: None,
+            ssl: None,
+            sqlite_path: Some(db.to_string_lossy().to_string()),
+            is_remote_sqlite: None,
+            ssh_tunnel_enabled: None,
+            ssh_session_id: None,
+            folder_id: None,
+            color: None,
+        };
+        let resolver: ConfigResolver = Arc::new(move |_| {
+            let c = cfg.clone();
+            Box::pin(async move { Ok(c) })
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev2 = events.clone();
+        let cb: ImportCallback = Arc::new(move |e| ev2.lock().push(e));
+        let req = DbImportRequest {
+            import_id: "seek1".into(),
+            selected_db: None,
+            file_path: file.to_string_lossy().to_string(),
+            start_offset: Some(resume_off),
+            disable_fk_checks: false,
+            on_error: Some("stop".into()),
+            mode: Some("sql".into()),
+            target_table: None,
+            csv_delimiter: None,
+            csv_has_header: None,
+            csv_batch_rows: None,
+            csv_empty_as_null: None,
+            bulk_load: Some(true),
+        };
+        run_import(resolver, req, Arc::new(AtomicU8::new(STOP_NONE)), cb).await;
+        let last = events.lock().last().cloned().unwrap();
+        assert_eq!(last.status, "completed", "{}", last.message);
+        assert_eq!(last.statements_done, 2);
+
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM t").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 3);
+        pool.close().await;
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[tokio::test]
+    async fn imports_csv_bulk_load_handles_blank_lines_and_lazy_skip() {
+        let db = tmp("bulk_csv.db");
+        let file = tmp("bulk_csv.csv");
+        let _ = std::fs::remove_file(&db);
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db.to_string_lossy()))
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, note TEXT);")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let csv = concat!(
+            "id,code,note\r\n",
+            "\r\n",
+            "1,00123,\"hello \"\"csv\"\"\"\r\n",
+            "\n",
+            "2,,NULL\r\n",
+            "1,99999,dup\r\n",
+            "3,00345,ok\r\n"
+        );
+        std::fs::write(&file, csv).unwrap();
+
+        let cfg = DbConnectionConfig {
+            id: "t".into(),
+            name: "t".into(),
+            engine: "sqlite".into(),
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            database: None,
+            ssl: None,
+            sqlite_path: Some(db.to_string_lossy().to_string()),
+            is_remote_sqlite: None,
+            ssh_tunnel_enabled: None,
+            ssh_session_id: None,
+            folder_id: None,
+            color: None,
+        };
+        let resolver: ConfigResolver = Arc::new(move |_| {
+            let c = cfg.clone();
+            Box::pin(async move { Ok(c) })
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev2 = events.clone();
+        let cb: ImportCallback = Arc::new(move |e| ev2.lock().push(e));
+        let req = DbImportRequest {
+            import_id: "bulk_csv1".into(),
+            selected_db: None,
+            file_path: file.to_string_lossy().to_string(),
+            start_offset: Some(0),
+            disable_fk_checks: false,
+            on_error: Some("skip".into()),
+            mode: Some("csv".into()),
+            target_table: Some("items".into()),
+            csv_delimiter: Some(",".into()),
+            csv_has_header: Some(true),
+            csv_batch_rows: Some(100),
+            csv_empty_as_null: Some(true),
+            bulk_load: Some(true),
+        };
+        run_import(resolver, req, Arc::new(AtomicU8::new(STOP_NONE)), cb).await;
+        let last = events.lock().last().cloned().unwrap();
+        assert_eq!(last.status, "completed", "{}", last.message);
+        assert_eq!(last.statements_failed, 1, "{}", last.message);
+        assert_eq!(last.rows_affected, 3, "{}", last.message);
+
         pool.close().await;
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&file);

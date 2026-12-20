@@ -209,6 +209,7 @@ export interface DbImportRequest {
   csvHasHeader?: boolean;
   csvBatchRows?: number;
   csvEmptyAsNull?: boolean;
+  bulkLoad?: boolean;
 }
 
 export interface CsvImportPreview {
