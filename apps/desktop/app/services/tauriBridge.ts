@@ -504,6 +504,19 @@ export const tauriBridge = {
     return await invoke('read_recent_logs');
   },
 
+  async readLogFileTail(path?: string | null, maxBytes?: number): Promise<{
+    path: string;
+    content: string;
+    totalBytes: number;
+    truncated: boolean;
+    exists: boolean;
+  }> {
+    return await invoke('read_log_file_tail', {
+      path: path || null,
+      maxBytes: maxBytes ?? null,
+    });
+  },
+
   async fetchAiModels(endpoint: string, apiKey?: string): Promise<string[]> {
     return await invoke('fetch_ai_models', { endpoint, apiKey: apiKey || null });
   },

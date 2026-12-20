@@ -79,6 +79,20 @@
 
         <div class="flex items-center space-x-1 shrink-0">
           <button
+            type="button"
+            @click="openDumpLogs"
+            :class="[
+              'px-1.5 py-0.5 rounded text-[10px] transition flex items-center space-x-1',
+              hasProblemJob
+                ? 'text-rose-300 bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40'
+                : 'text-slate-400 hover:text-sky-300 hover:bg-boba-800'
+            ]"
+            title="Lihat log error & aktivitas dump di dalam BOBA"
+          >
+            <Icon icon="lucide:scroll-text" class="w-3 h-3" />
+            <span>Log</span>
+          </button>
+          <button
             v-if="dumpStore.finishedJobs.length > 0"
             type="button"
             @click="dumpStore.clearFinishedJobs()"
@@ -173,6 +187,17 @@
               </button>
 
               <button
+                v-if="job.status === 'error' || job.status === 'interrupted'"
+                type="button"
+                @click="logViewerStore.open({ initialFilter: 'error', title: 'Log Error Database Dump' })"
+                class="px-1.5 py-1 rounded bg-rose-950/80 hover:bg-rose-600 border border-rose-500/40 text-rose-200 hover:text-white text-[10px] transition flex items-center space-x-1"
+                title="Lihat detail error di boba.log"
+              >
+                <Icon icon="lucide:scroll-text" class="w-2.5 h-2.5" />
+                <span>Log</span>
+              </button>
+
+              <button
                 v-if="job.status === 'completed' || job.status === 'cancelled' || job.status === 'error'"
                 type="button"
                 @click="dumpStore.removeJob(job.id, false)"
@@ -198,24 +223,28 @@
                   ? 'bg-rose-500'
                   : job.status === 'cancelled'
                   ? 'bg-slate-600'
-                  : 'bg-gradient-to-r from-sky-500 to-emerald-400'
+                  : 'bg-gradient-to-r from-sky-500 to-emerald-400',
+                isIndeterminate(job) ? 'animate-pulse opacity-60' : ''
               ]"
-              :style="{ width: `${job.status === 'completed' ? 100 : job.percent}%` }"
+              :style="{ width: `${job.status === 'completed' || isIndeterminate(job) ? 100 : job.percent}%` }"
             ></div>
           </div>
 
           <!-- Metrics Footer -->
-          <div class="flex items-center justify-between text-[10px] font-mono text-slate-400">
-            <span>
+          <div class="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
+            <span
+              class="truncate"
+              :title="job.estimatedTotalRows > 0 ? `Estimasi total: ~${formatNumber(job.estimatedTotalRows)} baris` : undefined"
+            >
               <strong class="text-slate-200">{{ job.completedTables }}/{{ job.totalTables }}</strong> tabel
               • <strong class="text-emerald-300">{{ formatNumber(job.dumpedRows) }}</strong> baris
             </span>
-            <span>
+            <span class="shrink-0">
               <strong v-if="job.status === 'running' && job.rowsPerSec > 0" class="text-amber-300">
                 {{ formatNumber(job.rowsPerSec) }}/dtk •
               </strong>
               <span>{{ formatBytes(job.bytesWritten) }}</span>
-              <span v-if="job.elapsedMs > 0"> • {{ (job.elapsedMs / 1000).toFixed(1) }}s</span>
+              <span v-if="job.elapsedMs > 0"> • {{ formatDuration(job.elapsedMs) }}</span>
             </span>
           </div>
         </div>
@@ -225,11 +254,36 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted } from 'vue';
+import { computed, onMounted } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
+import { useLogViewerStore } from '../stores/logViewerStore.js';
+import { formatDuration } from '../utils/formatDuration.js';
+import type { DbDumpJobInfo } from '../types/index.js';
 
 const dumpStore = useDbDumpQueueStore();
+const logViewerStore = useLogViewerStore();
+
+function isIndeterminate(job: DbDumpJobInfo): boolean {
+  return (
+    job.status === 'running' &&
+    job.percent === 0 &&
+    job.estimatedTotalRows === 0 &&
+    job.completedTables === 0 &&
+    job.dumpedRows > 0
+  );
+}
+
+const hasProblemJob = computed(() =>
+  dumpStore.jobs.some(j => j.status === 'error' || j.status === 'interrupted')
+);
+
+function openDumpLogs() {
+  logViewerStore.open({
+    initialFilter: hasProblemJob.value ? 'error' : 'dump',
+    title: hasProblemJob.value ? 'Log Error Database Dump' : 'Log Aktivitas Database Dump',
+  });
+}
 
 onMounted(() => {
   void dumpStore.ensureListener();

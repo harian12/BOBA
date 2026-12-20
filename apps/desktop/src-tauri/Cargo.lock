@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "boba-desktop"
-version = "0.2.37"
+version = "0.2.38"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -533,7 +533,9 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "itoa",
  "keyring",
+ "memchr",
  "parking_lot",
  "rand 0.8.8",
  "redis",
@@ -543,6 +545,7 @@ dependencies = [
  "russh-keys",
  "russh-sftp",
  "rust_decimal",
+ "ryu",
  "serde",
  "serde_json",
  "sha2 0.10.9",

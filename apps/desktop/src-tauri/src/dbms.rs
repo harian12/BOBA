@@ -784,12 +784,34 @@ impl DbmsManager {
                     }
 
                     // Tier 2: information_schema.TABLES with case-insensitive schema match
+                    let mut row_counts_by_table: HashMap<String, i64> = HashMap::new();
+                    let decode_table_rows = |r: &sqlx::mysql::MySqlRow, idx: usize| -> Option<i64> {
+                        r.try_get::<Option<u64>, _>(idx)
+                            .ok()
+                            .flatten()
+                            .map(|v| v.min(i64::MAX as u64) as i64)
+                            .or_else(|| r.try_get::<Option<i64>, _>(idx).ok().flatten())
+                            .or_else(|| {
+                                r.try_get::<Option<String>, _>(idx)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    .map(|v| v.min(i64::MAX as u64) as i64)
+                            })
+                            .filter(|&v| v >= 0)
+                    };
+
                     if t_rows.is_empty() {
-                        let info_query = "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE LOWER(TABLE_SCHEMA) = LOWER(?) ORDER BY TABLE_NAME";
+                        let info_query = "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS FROM information_schema.TABLES WHERE LOWER(TABLE_SCHEMA) = LOWER(?) ORDER BY TABLE_NAME";
                         if let Ok(rows) = sqlx::query(info_query).bind(active_db).fetch_all(&pool).await {
                             for r in rows {
                                 if let Ok(name) = r.try_get::<String, _>(0) {
                                     let kind = r.try_get::<String, _>(1).unwrap_or_else(|_| "BASE TABLE".to_string());
+                                    if !kind.to_uppercase().contains("VIEW") {
+                                        if let Some(rc) = decode_table_rows(&r, 2) {
+                                            row_counts_by_table.insert(name.clone(), rc);
+                                        }
+                                    }
                                     t_rows.push((name, kind));
                                 }
                             }
@@ -803,6 +825,32 @@ impl DbmsManager {
                             for r in rows {
                                 if let Ok(name) = r.try_get::<String, _>(0) {
                                     t_rows.push((name, "BASE TABLE".to_string()));
+                                }
+                            }
+                        }
+                    }
+
+                    // 1b. Fetch approximate row counts (O(1) InnoDB/MyISAM metadata estimate)
+                    if row_counts_by_table.is_empty() && !t_rows.is_empty() {
+                        let rc_query = "SELECT TABLE_NAME, TABLE_ROWS FROM information_schema.TABLES WHERE LOWER(TABLE_SCHEMA) = LOWER(?)";
+                        if let Ok(Ok(rc_rows)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            sqlx::query(rc_query).bind(active_db).fetch_all(&pool),
+                        )
+                        .await
+                        {
+                            for r in rc_rows {
+                                let name: String = r
+                                    .try_get::<String, _>(0)
+                                    .or_else(|_| {
+                                        r.try_get::<Vec<u8>, _>(0)
+                                            .map(|b| String::from_utf8_lossy(&b).to_string())
+                                    })
+                                    .unwrap_or_default();
+                                if !name.is_empty() {
+                                    if let Some(rc) = decode_table_rows(&r, 1) {
+                                        row_counts_by_table.insert(name, rc);
+                                    }
                                 }
                             }
                         }
@@ -890,16 +938,22 @@ impl DbmsManager {
                     }
 
                     for (table_name, table_kind) in t_rows {
+                        let is_view = table_kind.to_uppercase().contains("VIEW");
+                        let row_count = if is_view {
+                            None
+                        } else {
+                            row_counts_by_table.get(&table_name).copied()
+                        };
                         tables.push(DbTableMeta {
                             columns: columns_by_table.remove(&table_name).unwrap_or_default(),
                             name: table_name,
                             schema: Some(active_db.clone()),
-                            table_type: if table_kind.to_uppercase().contains("VIEW") {
+                            table_type: if is_view {
                                 "VIEW".to_string()
                             } else {
                                 "TABLE".to_string()
                             },
-                            row_count: None,
+                            row_count,
                         });
                     }
                 }
@@ -981,6 +1035,25 @@ impl DbmsManager {
                 .await
                 .unwrap_or_default();
                 let mut table_indexes: HashMap<String, usize> = HashMap::new();
+                let mut pg_row_counts: HashMap<String, i64> = HashMap::new();
+                if let Ok(Ok(rc_rows)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    sqlx::query_as::<_, (String, String, i64)>(
+                        "SELECT n.nspname, c.relname, c.reltuples::bigint
+                         FROM pg_class c
+                         JOIN pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                           AND c.relkind IN ('r', 'p', 'm')
+                           AND c.reltuples >= 0",
+                    )
+                    .fetch_all(&pool),
+                )
+                .await
+                {
+                    for (schema_name, table_name, est) in rc_rows {
+                        pg_row_counts.insert(format!("{}\0{}", schema_name, table_name), est);
+                    }
+                }
 
                 for (
                     schema_name,
@@ -998,6 +1071,11 @@ impl DbmsManager {
                         Some(index) => *index,
                         None => {
                             let index = tables.len();
+                            let row_count = if table_kind.contains("VIEW") {
+                                None
+                            } else {
+                                pg_row_counts.get(&table_key).copied()
+                            };
                             table_indexes.insert(table_key, index);
                             tables.push(DbTableMeta {
                                 name: table_name.clone(),
@@ -1007,7 +1085,7 @@ impl DbmsManager {
                                 } else {
                                     "TABLE".to_string()
                                 },
-                                row_count: None,
+                                row_count,
                                 columns: Vec::new(),
                             });
                             index

@@ -234,6 +234,37 @@
                 <option :value="4">4x (Cepat)</option>
                 <option :value="6">6x (Turbo)</option>
                 <option :value="8">8x (Maks)</option>
+                <option :value="12">12x (Ekstrem)</option>
+              </select>
+            </div>
+            <div class="flex items-center justify-between bg-boba-950/60 px-2.5 py-1.5 rounded-lg border border-boba-800/80">
+              <span class="text-slate-300 flex items-center space-x-1.5" title="Jumlah baris per satu perintah INSERT INTO ... VALUES">
+                <Icon icon="lucide:list-plus" class="w-3.5 h-3.5 text-emerald-400" />
+                <span>Batch Rows:</span>
+              </span>
+              <select
+                v-model.number="batchRows"
+                class="bg-boba-900 border border-boba-700 rounded px-2 py-0.5 text-[11px] font-mono text-emerald-300 focus:outline-none"
+              >
+                <option :value="1000">1.000</option>
+                <option :value="2000">2.000 (Default)</option>
+                <option :value="5000">5.000 (Cepat)</option>
+                <option :value="10000">10.000 (Turbo)</option>
+              </select>
+            </div>
+            <div class="flex items-center justify-between bg-boba-950/60 px-2.5 py-1.5 rounded-lg border border-boba-800/80">
+              <span class="text-slate-300 flex items-center space-x-1.5" title="Batas ukuran per perintah INSERT (pastikan di bawah max_allowed_packet server tujuan)">
+                <Icon icon="lucide:file-code" class="w-3.5 h-3.5 text-amber-400" />
+                <span>Max INSERT:</span>
+              </span>
+              <select
+                v-model.number="maxStatementMb"
+                class="bg-boba-900 border border-boba-700 rounded px-2 py-0.5 text-[11px] font-mono text-amber-300 focus:outline-none"
+              >
+                <option :value="1">1 MB (Aman)</option>
+                <option :value="2">2 MB (Default)</option>
+                <option :value="4">4 MB (Cepat)</option>
+                <option :value="8">8 MB (Turbo)</option>
               </select>
             </div>
           </div>
@@ -352,14 +383,30 @@
             </span>
           </div>
 
-          <button
-            v-if="dumpStore.finishedJobs.length > 0"
-            type="button"
-            @click="dumpStore.clearFinishedJobs()"
-            class="text-[11px] text-slate-400 hover:text-slate-200 transition"
-          >
-            Bersihkan Selesai
-          </button>
+          <div class="flex items-center space-x-2">
+            <button
+              type="button"
+              @click="logViewerStore.open({ initialFilter: hasProblemJob ? 'error' : 'dump', title: hasProblemJob ? 'Log Error Database Dump' : 'Log Aktivitas Database Dump' })"
+              :class="[
+                'px-2 py-0.5 rounded text-[11px] flex items-center space-x-1 transition border',
+                hasProblemJob
+                  ? 'bg-rose-950/70 border-rose-500/40 text-rose-300 hover:bg-rose-900'
+                  : 'bg-boba-950 border-boba-800 text-slate-300 hover:text-sky-300 hover:bg-boba-800'
+              ]"
+              title="Lihat log error & diagnostik dump langsung di BOBA"
+            >
+              <Icon icon="lucide:scroll-text" class="w-3 h-3" />
+              <span>Lihat Log</span>
+            </button>
+            <button
+              v-if="dumpStore.finishedJobs.length > 0"
+              type="button"
+              @click="dumpStore.clearFinishedJobs()"
+              class="text-[11px] text-slate-400 hover:text-slate-200 transition"
+            >
+              Bersihkan Selesai
+            </button>
+          </div>
         </div>
 
         <!-- Penjelasan Auto-Resume -->
@@ -428,21 +475,29 @@
             <div class="space-y-1">
               <div class="w-full bg-boba-900 rounded-full h-2 overflow-hidden">
                 <div
-                  :class="['h-2 transition-all duration-150', progressBarClass(job.status)]"
-                  :style="{ width: `${job.status === 'completed' ? 100 : job.percent}%` }"
+                  :class="[
+                    'h-2 transition-all duration-150',
+                    progressBarClass(job.status),
+                    isIndeterminate(job) ? 'animate-pulse opacity-60' : ''
+                  ]"
+                  :style="{ width: `${job.status === 'completed' || isIndeterminate(job) ? 100 : job.percent}%` }"
                 ></div>
               </div>
-              <div class="flex items-center justify-between text-[10px] font-mono text-slate-400">
-                <span>
+              <div class="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
+                <span class="truncate">
                   <strong class="text-slate-200">{{ job.completedTables }}/{{ job.totalTables }}</strong> tabel •
-                  <strong class="text-emerald-300">{{ formatNumber(job.dumpedRows) }}</strong> baris
+                  <strong class="text-emerald-300">{{ formatNumber(job.dumpedRows) }}</strong>
+                  <span v-if="job.estimatedTotalRows > 0" class="text-slate-500">
+                    / ~{{ formatNumber(job.estimatedTotalRows) }}
+                  </span>
+                  baris
                 </span>
-                <span>
+                <span class="shrink-0">
                   <strong v-if="job.rowsPerSec > 0" class="text-amber-300">
                     {{ formatNumber(job.rowsPerSec) }}/dtk •
                   </strong>
                   <span>{{ formatBytes(job.bytesWritten) }}</span>
-                  <span v-if="job.elapsedMs > 0"> • {{ (job.elapsedMs / 1000).toFixed(1) }}s</span>
+                  <span v-if="job.elapsedMs > 0"> • {{ formatDuration(job.elapsedMs) }}</span>
                 </span>
               </div>
             </div>
@@ -511,6 +566,7 @@
         </div>
       </div>
     </div>
+    <AppErrorLogModal />
   </div>
 </template>
 
@@ -519,9 +575,12 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { Icon } from '@iconify/vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import WindowControls from './WindowControls.vue';
+import AppErrorLogModal from './AppErrorLogModal.vue';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
+import { useLogViewerStore } from '../stores/logViewerStore.js';
+import { formatDuration } from '../utils/formatDuration.js';
 import type {
   DbConnectionConfig,
   DbTableMeta,
@@ -537,6 +596,10 @@ const props = defineProps<{
 
 const dialogStore = useDialogStore();
 const dumpStore = useDbDumpQueueStore();
+const logViewerStore = useLogViewerStore();
+const hasProblemJob = computed(() =>
+  dumpStore.jobs.some(j => j.status === 'error' || j.status === 'interrupted')
+);
 
 const loadingContext = ref(true);
 const refreshingSchema = ref(false);
@@ -550,6 +613,8 @@ const dropTableIfExists = ref(true);
 const disableFkChecks = ref(true);
 const compressGzip = ref(false);
 const concurrency = ref(4);
+const batchRows = ref(2000);
+const maxStatementMb = ref(2);
 const revealWhenDone = ref(false);
 const sortByLargest = ref(true);
 
@@ -818,7 +883,8 @@ async function startNewOrResumeDump() {
       disableFkChecks: disableFkChecks.value,
       compressGzip: compressGzip.value,
       concurrency: isSqlite.value ? 1 : concurrency.value,
-      batchRows: 2000,
+      batchRows: batchRows.value,
+      maxStatementBytes: maxStatementMb.value * 1024 * 1024,
       resume: shouldResume,
       autoRetryCount: 5,
     },
@@ -833,10 +899,20 @@ async function startNewOrResumeDump() {
   }
 }
 
+function isIndeterminate(job: DbDumpJobInfo): boolean {
+  return (
+    job.status === 'running' &&
+    job.percent === 0 &&
+    job.estimatedTotalRows === 0 &&
+    job.completedTables === 0 &&
+    job.dumpedRows > 0
+  );
+}
+
 function statusLabel(job: DbDumpJobInfo): string {
   switch (job.status) {
     case 'running':
-      return `${job.percent}%`;
+      return isIndeterminate(job) ? 'BERJALAN' : `${job.percent}%`;
     case 'reconnecting':
       return `RECONNECT ${job.retryAttempt}/${job.maxRetries}`;
     case 'paused':

@@ -413,6 +413,7 @@
     <AppDialog />
     <AiProviderModal />
     <DbDumpTray />
+    <AppErrorLogModal />
 
     <!-- Tab Context Menu Floating Overlay -->
     <div
@@ -527,6 +528,7 @@ import CommandPaletteModal from './components/CommandPaletteModal.vue';
 import AutoLockSettingsModal from './components/AutoLockSettingsModal.vue';
 import DbConnectionModal from './components/DbConnectionModal.vue';
 import DbDumpTray from './components/DbDumpTray.vue';
+import AppErrorLogModal from './components/AppErrorLogModal.vue';
 import WindowControls from './components/WindowControls.vue';
 
 import { useVaultStore } from './stores/vaultStore.js';

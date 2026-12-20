@@ -117,6 +117,7 @@ pub fn run() {
             commands::get_app_log_path,
             commands::open_log_file,
             commands::read_recent_logs,
+            commands::read_log_file_tail,
             commands::fetch_ai_models,
             commands::detect_local_ai_providers,
             commands::ai_http_stream,

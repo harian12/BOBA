@@ -181,8 +181,17 @@ export interface DbDumpRequest {
   compressGzip: boolean;
   concurrency?: number;
   batchRows?: number;
+  maxStatementBytes?: number;
   resume?: boolean;
   autoRetryCount?: number;
+}
+
+export interface LogFileContent {
+  path: string;
+  content: string;
+  totalBytes: number;
+  truncated: boolean;
+  exists: boolean;
 }
 
 export type DbImportStatus = 'running' | 'reconnecting' | 'paused' | 'cancelled' | 'completed' | 'error';

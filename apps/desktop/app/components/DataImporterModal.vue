@@ -238,9 +238,19 @@
           <span>Sisa (perkiraan): {{ importEta }}</span>
         </div>
         <p v-if="importProgress.message" class="text-[11px] text-slate-400 break-words">{{ importProgress.message }}</p>
-        <p v-if="importProgress.statementsFailed > 0 && importProgress.errorLogPath" class="text-[11px] text-amber-300/80 break-all">
-          Log error yang dilewati: {{ importProgress.errorLogPath }}
-        </p>
+        <div v-if="importProgress.statementsFailed > 0 && importProgress.errorLogPath" class="flex items-center justify-between gap-2 text-[11px] text-amber-300/80">
+          <span class="truncate" :title="importProgress.errorLogPath">
+            Log error yang dilewati: {{ importProgress.errorLogPath }}
+          </span>
+          <button
+            type="button"
+            @click="logViewerStore.open({ filePath: importProgress.errorLogPath, title: 'Log Error Import', initialFilter: 'all' })"
+            class="px-2 py-0.5 rounded bg-amber-950/80 hover:bg-amber-600 border border-amber-500/40 text-amber-200 hover:text-white text-[10px] font-sans font-medium transition shrink-0 flex items-center space-x-1"
+          >
+            <Icon icon="lucide:scroll-text" class="w-3 h-3" />
+            <span>Lihat Log Error</span>
+          </button>
+        </div>
       </div>
 
       <!-- Status Result (when no live progress panel shown) -->
@@ -309,7 +319,9 @@
 import { ref, watch, computed, onMounted, onBeforeUnmount } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useDialogStore } from '../stores/dialogStore.js';
+import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { tauriBridge } from '../services/tauriBridge.js';
+import { formatDuration } from '../utils/formatDuration.js';
 import type {
   DbConnectionConfig,
   DbTableMeta,
@@ -328,6 +340,7 @@ const props = defineProps<{
 const emit = defineEmits(['close', 'imported']);
 
 const dialogStore = useDialogStore();
+const logViewerStore = useLogViewerStore();
 
 const importMode = ref<'sql' | 'csv'>('sql');
 const sqlFilePath = ref('');
@@ -429,16 +442,6 @@ function formatBytes(n: number): string {
   let i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
   return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
-}
-
-function formatDuration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  if (h > 0) return `${h}j ${m}m ${sec}d`;
-  if (m > 0) return `${m}m ${sec}d`;
-  return `${sec}d`;
 }
 
 async function browseSqlFile() {

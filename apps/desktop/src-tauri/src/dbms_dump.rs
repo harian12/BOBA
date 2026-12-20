@@ -15,22 +15,42 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 
-const WRITER_BUF_CAPACITY: usize = 4 * 1024 * 1024; // 4 MiB OS write buffer
-const CHUNK_FLUSH_THRESHOLD: usize = 1024 * 1024; // 1 MiB pipelined chunk
-const CHECKPOINT_SYNC_BYTES: usize = 4 * 1024 * 1024; // Persist disk checkpoint every 4 MiB
-const MAX_STATEMENT_BYTES: usize = 1024 * 1024; // 1 MiB max per INSERT statement
+const WRITER_BUF_CAPACITY: usize = 16 * 1024 * 1024; // 16 MiB OS write buffer
+const CHUNK_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024; // 4 MiB pipelined chunk
+const CHECKPOINT_SYNC_BYTES: usize = 32 * 1024 * 1024; // Persist disk checkpoint every 32 MiB
+const CHECKPOINT_SYNC_INTERVAL: Duration = Duration::from_secs(5); // Or every 5 seconds on slow links
+const DEFAULT_MAX_STATEMENT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB default max per INSERT statement
+const MIN_MAX_STATEMENT_BYTES: usize = 256 * 1024;
+const MAX_MAX_STATEMENT_BYTES: usize = 16 * 1024 * 1024;
+const WRITER_CHANNEL_CAPACITY: usize = 16;
 const DEFAULT_BATCH_ROWS: usize = 2000;
 const COMMIT_EVERY_STATEMENTS: usize = 50;
 const MIN_PK_SPAN_FOR_PARALLEL: i128 = 10_000;
 const MIN_UUID_ROWS_FOR_PARALLEL: usize = 10_000;
+const MAX_DYNAMIC_INT_CHUNKS: usize = 64;
+const MAX_DYNAMIC_UUID_CHUNKS: usize = 32;
 const DEFAULT_MAX_AUTO_RETRIES: u32 = 5;
-const KEYSET_PAGE_ROWS: usize = 25_000;
-const STREAM_ROW_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_TOTAL_PROGRESS_RETRIES: u32 = 50;
+const STREAM_FIRST_ROW_TIMEOUT: Duration = Duration::from_secs(45);
+const STREAM_ROW_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const META_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
-const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const WRITER_JOIN_ABORT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITER_JOIN_ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const GZIP_ASYNC_THRESHOLD: usize = 16 * 1024;
+
+#[inline]
+fn retry_backoff_secs(consecutive_attempt: u32) -> u64 {
+    match consecutive_attempt {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 5,
+        _ => 8,
+    }
+}
 
 pub const STOP_NONE: u8 = 0;
 pub const STOP_PAUSE: u8 = 1;
@@ -61,6 +81,8 @@ pub struct DbDumpRequest {
     pub compress_gzip: bool,
     pub concurrency: Option<usize>,
     pub batch_rows: Option<usize>,
+    #[serde(default)]
+    pub max_statement_bytes: Option<usize>,
     #[serde(default)]
     pub resume: Option<bool>,
     #[serde(default)]
@@ -182,11 +204,11 @@ fn save_checkpoint_manifest(ckpt_path: &Path, manifest: &DumpCheckpointManifest)
     if let Some(parent) = ckpt_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(manifest) {
+    if let Ok(json) = serde_json::to_vec(manifest) {
         let tmp_path = ckpt_path.with_extension("json.tmp");
-        if std::fs::write(&tmp_path, json.as_bytes()).is_ok() {
+        if std::fs::write(&tmp_path, &json).is_ok() {
             if std::fs::rename(&tmp_path, ckpt_path).is_err() {
-                let _ = std::fs::write(ckpt_path, json.as_bytes());
+                let _ = std::fs::write(ckpt_path, &json);
                 let _ = std::fs::remove_file(&tmp_path);
             }
         }
@@ -402,96 +424,290 @@ pub fn sanitize_filename_part(s: &str) -> String {
     }
 }
 
+#[inline]
+fn write_int<T: itoa::Integer>(v: T, out: &mut String) {
+    let mut buf = itoa::Buffer::new();
+    out.push_str(buf.format(v));
+}
+
+#[inline]
+fn write_f64(v: f64, out: &mut String) {
+    if v.is_finite() {
+        let mut buf = ryu::Buffer::new();
+        out.push_str(buf.format_finite(v));
+    } else {
+        out.push_str("NULL");
+    }
+}
+
+#[inline]
+fn write_f32(v: f32, out: &mut String) {
+    if v.is_finite() {
+        let mut buf = ryu::Buffer::new();
+        out.push_str(buf.format_finite(v));
+    } else {
+        out.push_str("NULL");
+    }
+}
+
+#[inline]
+fn push_2d(buf: &mut [u8], pos: &mut usize, v: u32) {
+    buf[*pos] = b'0' + ((v / 10) % 10) as u8;
+    buf[*pos + 1] = b'0' + (v % 10) as u8;
+    *pos += 2;
+}
+
+#[inline]
+fn push_4d_year(buf: &mut [u8], pos: &mut usize, year: i32) {
+    if year >= 0 && year <= 9999 {
+        let y = year as u32;
+        buf[*pos] = b'0' + ((y / 1000) % 10) as u8;
+        buf[*pos + 1] = b'0' + ((y / 100) % 10) as u8;
+        buf[*pos + 2] = b'0' + ((y / 10) % 10) as u8;
+        buf[*pos + 3] = b'0' + (y % 10) as u8;
+        *pos += 4;
+    } else {
+        let mut ibuf = itoa::Buffer::new();
+        let s = ibuf.format(year).as_bytes();
+        buf[*pos..*pos + s.len()].copy_from_slice(s);
+        *pos += s.len();
+    }
+}
+
+#[inline]
+fn push_frac_nanos(buf: &mut [u8], pos: &mut usize, ns: u32) {
+    if ns == 0 {
+        return;
+    }
+    let digits = if ns % 1_000_000 == 0 {
+        3
+    } else if ns % 1_000 == 0 {
+        6
+    } else {
+        9
+    };
+    buf[*pos] = b'.';
+    *pos += 1;
+    let mut tmp = ns;
+    for i in (0..9).rev() {
+        let d = b'0' + (tmp % 10) as u8;
+        tmp /= 10;
+        if i < digits {
+            buf[*pos + i] = d;
+        }
+    }
+    *pos += digits;
+}
+
+#[inline]
+fn write_naive_date(d: chrono::NaiveDate, out: &mut String) {
+    use chrono::Datelike;
+    let mut buf = [0u8; 24];
+    let mut pos = 0;
+    buf[pos] = b'\'';
+    pos += 1;
+    push_4d_year(&mut buf, &mut pos, d.year());
+    buf[pos] = b'-';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, d.month());
+    buf[pos] = b'-';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, d.day());
+    buf[pos] = b'\'';
+    pos += 1;
+    out.push_str(std::str::from_utf8(&buf[..pos]).unwrap());
+}
+
+#[inline]
+fn write_naive_time(t: chrono::NaiveTime, out: &mut String) {
+    use chrono::Timelike;
+    let mut buf = [0u8; 24];
+    let mut pos = 0;
+    buf[pos] = b'\'';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, t.hour());
+    buf[pos] = b':';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, t.minute());
+    buf[pos] = b':';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, t.second());
+    push_frac_nanos(&mut buf, &mut pos, t.nanosecond());
+    buf[pos] = b'\'';
+    pos += 1;
+    out.push_str(std::str::from_utf8(&buf[..pos]).unwrap());
+}
+
+#[inline]
+fn write_naive_datetime(dt: chrono::NaiveDateTime, out: &mut String, utc_suffix: bool) {
+    use chrono::{Datelike, Timelike};
+    let mut buf = [0u8; 48];
+    let mut pos = 0;
+    buf[pos] = b'\'';
+    pos += 1;
+    push_4d_year(&mut buf, &mut pos, dt.year());
+    buf[pos] = b'-';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, dt.month());
+    buf[pos] = b'-';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, dt.day());
+    buf[pos] = b' ';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, dt.hour());
+    buf[pos] = b':';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, dt.minute());
+    buf[pos] = b':';
+    pos += 1;
+    push_2d(&mut buf, &mut pos, dt.second());
+    push_frac_nanos(&mut buf, &mut pos, dt.nanosecond());
+    if utc_suffix {
+        buf[pos] = b'+';
+        buf[pos + 1] = b'0';
+        buf[pos + 2] = b'0';
+        pos += 3;
+    }
+    buf[pos] = b'\'';
+    pos += 1;
+    out.push_str(std::str::from_utf8(&buf[..pos]).unwrap());
+}
+
+#[inline]
+fn write_hex_bytes(bytes: &[u8], table: &[u8; 16], out: &mut String) {
+    let mut buf = [0u8; 128];
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let take = (bytes.len() - idx).min(64);
+        let mut p = 0;
+        for &b in &bytes[idx..idx + take] {
+            buf[p] = table[(b >> 4) as usize];
+            buf[p + 1] = table[(b & 0x0F) as usize];
+            p += 2;
+        }
+        out.push_str(std::str::from_utf8(&buf[..p]).unwrap());
+        idx += take;
+    }
+}
+
 fn write_hex_mysql_sqlite(bytes: &[u8], out: &mut String) {
     out.reserve(3 + bytes.len() * 2);
     out.push_str("X'");
-    for &b in bytes {
-        out.push(HEX_UPPER[(b >> 4) as usize] as char);
-        out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
-    }
+    write_hex_bytes(bytes, HEX_UPPER, out);
     out.push('\'');
 }
 
 fn write_hex_postgres(bytes: &[u8], out: &mut String) {
     out.reserve(12 + bytes.len() * 2);
     out.push_str("'\\x");
-    for &b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0F) as usize] as char);
-    }
+    write_hex_bytes(bytes, HEX_LOWER, out);
     out.push_str("'::bytea");
 }
 
 fn write_mysql_escaped_str(s: &str, out: &mut String) {
-    out.reserve(s.len() + 4);
+    let bytes = s.as_bytes();
+    out.reserve(bytes.len() + 4);
     out.push('\'');
-    for ch in s.chars() {
-        match ch {
-            '\0' => out.push_str("\\0"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\x1a' => out.push_str("\\Z"),
-            c => out.push(c),
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let esc = match bytes[i] {
+            0x00 => "\\0",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\\' => "\\\\",
+            b'\'' => "\\'",
+            0x1a => "\\Z",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if i > start {
+            // All matched bytes are ASCII (< 0x80), so start and i are valid UTF-8 boundaries.
+            out.push_str(&s[start..i]);
         }
+        out.push_str(esc);
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('\'');
 }
 
 fn write_ansi_escaped_str(s: &str, strip_nul: bool, out: &mut String) {
-    out.reserve(s.len() + 4);
+    let bytes = s.as_bytes();
+    out.reserve(bytes.len() + 4);
     out.push('\'');
-    for ch in s.chars() {
-        if strip_nul && ch == '\0' {
-            continue;
+    let mut start = 0;
+    if strip_nul {
+        while let Some(rel) = memchr::memchr2(b'\'', 0x00, &bytes[start..]) {
+            let idx = start + rel;
+            if idx > start {
+                out.push_str(&s[start..idx]);
+            }
+            if bytes[idx] == b'\'' {
+                out.push_str("''");
+            }
+            start = idx + 1;
         }
-        if ch == '\'' {
+    } else {
+        while let Some(rel) = memchr::memchr(b'\'', &bytes[start..]) {
+            let idx = start + rel;
+            if idx > start {
+                out.push_str(&s[start..idx]);
+            }
             out.push_str("''");
-        } else {
-            out.push(ch);
+            start = idx + 1;
         }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('\'');
 }
 
 fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out: &mut String) {
-    if row.try_get_raw(idx).map(|v| v.is_null()).unwrap_or(true) {
+    let raw = match row.try_get_raw(idx) {
+        Ok(r) => r,
+        Err(_) => {
+            out.push_str("NULL");
+            return;
+        }
+    };
+    if raw.is_null() {
         out.push_str("NULL");
         return;
     }
 
     let fast_hit = match kind {
-        ColKind::Int64 => row.try_get::<i64, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Int32 => row.try_get::<i32, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Int16 => row.try_get::<i16, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Int8 => row.try_get::<i8, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Uint64 => row.try_get::<u64, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Uint32 => row.try_get::<u32, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Uint16 => row.try_get::<u16, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Uint8 => row.try_get::<u8, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| {
-            if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
-        }).is_ok(),
-        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| {
-            if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
-        }).is_ok(),
+        ColKind::Int64 => row.try_get::<i64, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Int32 => row.try_get::<i32, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Int16 => row.try_get::<i16, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Int8 => row.try_get::<i8, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Uint64 => row.try_get::<u64, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Uint32 => row.try_get::<u32, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Uint16 => row.try_get::<u16, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Uint8 => row.try_get::<u8, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_f64(v, out)).is_ok(),
+        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_f32(v, out)).is_ok(),
         ColKind::Decimal => row.try_get::<rust_decimal::Decimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::BigDecimal => row.try_get::<bigdecimal::BigDecimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Str => row.try_get::<&str, _>(idx).map(|s| write_mysql_escaped_str(s, out)).is_ok(),
-        ColKind::Json => row.try_get::<serde_json::Value, _>(idx).map(|j| write_mysql_escaped_str(&j.to_string(), out)).is_ok(),
-        ColKind::NaiveDateTime => row.try_get::<chrono::NaiveDateTime, _>(idx).map(|dt| {
-            let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
-        }).is_ok(),
-        ColKind::DateTimeUtc => row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx).map(|dt| {
-            let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
-        }).is_ok(),
-        ColKind::NaiveDate => row.try_get::<chrono::NaiveDate, _>(idx).map(|d| {
-            let _ = write!(out, "'{}'", d.format("%Y-%m-%d"));
-        }).is_ok(),
-        ColKind::NaiveTime => row.try_get::<chrono::NaiveTime, _>(idx).map(|t| {
-            let _ = write!(out, "'{}'", t.format("%H:%M:%S%.f"));
-        }).is_ok(),
+        ColKind::Json => row
+            .try_get::<&str, _>(idx)
+            .map(|s| write_mysql_escaped_str(s, out))
+            .is_ok()
+            || row
+                .try_get::<serde_json::Value, _>(idx)
+                .map(|j| write_mysql_escaped_str(&j.to_string(), out))
+                .is_ok(),
+        ColKind::NaiveDateTime => row.try_get::<chrono::NaiveDateTime, _>(idx).map(|dt| write_naive_datetime(dt, out, false)).is_ok(),
+        ColKind::DateTimeUtc => row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx).map(|dt| write_naive_datetime(dt.naive_utc(), out, false)).is_ok(),
+        ColKind::NaiveDate => row.try_get::<chrono::NaiveDate, _>(idx).map(|d| write_naive_date(d, out)).is_ok(),
+        ColKind::NaiveTime => row.try_get::<chrono::NaiveTime, _>(idx).map(|t| write_naive_time(t, out)).is_ok(),
         ColKind::Binary => row.try_get::<&[u8], _>(idx).map(|b| write_hex_mysql_sqlite(b, out)).is_ok(),
         ColKind::Bool => row.try_get::<bool, _>(idx).map(|b| out.push_str(if b { "1" } else { "0" })).is_ok(),
         ColKind::Uuid | ColKind::Unknown => false,
@@ -504,23 +720,23 @@ fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out:
     if let Ok(s) = row.try_get::<&str, _>(idx) {
         write_mysql_escaped_str(s, out);
     } else if let Ok(v) = row.try_get::<i64, _>(idx) {
-        let _ = write!(out, "{}", v);
+        write_int(v, out);
     } else if let Ok(v) = row.try_get::<u64, _>(idx) {
-        let _ = write!(out, "{}", v);
+        write_int(v, out);
     } else if let Ok(d) = row.try_get::<rust_decimal::Decimal, _>(idx) {
         let _ = write!(out, "{}", d);
     } else if let Ok(bd) = row.try_get::<bigdecimal::BigDecimal, _>(idx) {
         let _ = write!(out, "{}", bd);
     } else if let Ok(v) = row.try_get::<f64, _>(idx) {
-        if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+        write_f64(v, out);
     } else if let Ok(dt) = row.try_get::<chrono::NaiveDateTime, _>(idx) {
-        let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+        write_naive_datetime(dt, out, false);
     } else if let Ok(dt) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
-        let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+        write_naive_datetime(dt.naive_utc(), out, false);
     } else if let Ok(d) = row.try_get::<chrono::NaiveDate, _>(idx) {
-        let _ = write!(out, "'{}'", d.format("%Y-%m-%d"));
+        write_naive_date(d, out);
     } else if let Ok(t) = row.try_get::<chrono::NaiveTime, _>(idx) {
-        let _ = write!(out, "'{}'", t.format("%H:%M:%S%.f"));
+        write_naive_time(t, out);
     } else if let Ok(j) = row.try_get::<serde_json::Value, _>(idx) {
         write_mysql_escaped_str(&j.to_string(), out);
     } else if let Ok(b) = row.try_get::<bool, _>(idx) {
@@ -534,40 +750,60 @@ fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out:
     }
 }
 
+fn write_pg_json_raw_or_fallback(
+    row: &sqlx::postgres::PgRow,
+    idx: usize,
+    raw: &sqlx::postgres::PgValueRef<'_>,
+    out: &mut String,
+) -> bool {
+    if let Ok(bytes) = raw.as_bytes() {
+        let payload = if raw.type_info().name().eq_ignore_ascii_case("JSONB") {
+            match bytes.first() {
+                Some(&1) => &bytes[1..],
+                _ => return row.try_get::<serde_json::Value, _>(idx).map(|j| write_ansi_escaped_str(&j.to_string(), true, out)).is_ok(),
+            }
+        } else {
+            bytes
+        };
+        if let Ok(s) = std::str::from_utf8(payload) {
+            write_ansi_escaped_str(s, true, out);
+            return true;
+        }
+    }
+    row.try_get::<serde_json::Value, _>(idx)
+        .map(|j| write_ansi_escaped_str(&j.to_string(), true, out))
+        .is_ok()
+}
+
 fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &mut String) {
-    if row.try_get_raw(idx).map(|v| v.is_null()).unwrap_or(true) {
+    let raw = match row.try_get_raw(idx) {
+        Ok(r) => r,
+        Err(_) => {
+            out.push_str("NULL");
+            return;
+        }
+    };
+    if raw.is_null() {
         out.push_str("NULL");
         return;
     }
 
     let fast_hit = match kind {
         ColKind::Bool => row.try_get::<bool, _>(idx).map(|b| out.push_str(if b { "TRUE" } else { "FALSE" })).is_ok(),
-        ColKind::Int64 => row.try_get::<i64, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Int32 => row.try_get::<i32, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Int16 => row.try_get::<i16, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
-        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| {
-            if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
-        }).is_ok(),
-        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| {
-            if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
-        }).is_ok(),
+        ColKind::Int64 => row.try_get::<i64, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Int32 => row.try_get::<i32, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Int16 => row.try_get::<i16, _>(idx).map(|v| write_int(v, out)).is_ok(),
+        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_f64(v, out)).is_ok(),
+        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_f32(v, out)).is_ok(),
         ColKind::BigDecimal => row.try_get::<bigdecimal::BigDecimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Decimal => row.try_get::<rust_decimal::Decimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Uuid => row.try_get::<uuid::Uuid, _>(idx).map(|u| { let _ = write!(out, "'{}'", u); }).is_ok(),
         ColKind::Str => row.try_get::<&str, _>(idx).map(|s| write_ansi_escaped_str(s, true, out)).is_ok(),
-        ColKind::Json => row.try_get::<serde_json::Value, _>(idx).map(|j| write_ansi_escaped_str(&j.to_string(), true, out)).is_ok(),
-        ColKind::DateTimeUtc => row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx).map(|dt| {
-            let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f+00"));
-        }).is_ok(),
-        ColKind::NaiveDateTime => row.try_get::<chrono::NaiveDateTime, _>(idx).map(|dt| {
-            let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
-        }).is_ok(),
-        ColKind::NaiveDate => row.try_get::<chrono::NaiveDate, _>(idx).map(|d| {
-            let _ = write!(out, "'{}'", d.format("%Y-%m-%d"));
-        }).is_ok(),
-        ColKind::NaiveTime => row.try_get::<chrono::NaiveTime, _>(idx).map(|t| {
-            let _ = write!(out, "'{}'", t.format("%H:%M:%S%.f"));
-        }).is_ok(),
+        ColKind::Json => write_pg_json_raw_or_fallback(row, idx, &raw, out),
+        ColKind::DateTimeUtc => row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx).map(|dt| write_naive_datetime(dt.naive_utc(), out, true)).is_ok(),
+        ColKind::NaiveDateTime => row.try_get::<chrono::NaiveDateTime, _>(idx).map(|dt| write_naive_datetime(dt, out, false)).is_ok(),
+        ColKind::NaiveDate => row.try_get::<chrono::NaiveDate, _>(idx).map(|d| write_naive_date(d, out)).is_ok(),
+        ColKind::NaiveTime => row.try_get::<chrono::NaiveTime, _>(idx).map(|t| write_naive_time(t, out)).is_ok(),
         ColKind::Binary => row.try_get::<&[u8], _>(idx).map(|b| write_hex_postgres(b, out)).is_ok(),
         _ => false,
     };
@@ -581,31 +817,31 @@ fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &m
     } else if let Ok(s) = row.try_get::<String, _>(idx) {
         write_ansi_escaped_str(&s, true, out);
     } else if let Ok(v) = row.try_get::<i64, _>(idx) {
-        let _ = write!(out, "{}", v);
+        write_int(v, out);
     } else if let Ok(v) = row.try_get::<i32, _>(idx) {
-        let _ = write!(out, "{}", v);
+        write_int(v, out);
     } else if let Ok(v) = row.try_get::<i16, _>(idx) {
-        let _ = write!(out, "{}", v);
+        write_int(v, out);
     } else if let Ok(bd) = row.try_get::<bigdecimal::BigDecimal, _>(idx) {
         let _ = write!(out, "{}", bd);
     } else if let Ok(d) = row.try_get::<rust_decimal::Decimal, _>(idx) {
         let _ = write!(out, "{}", d);
     } else if let Ok(v) = row.try_get::<f64, _>(idx) {
-        if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+        write_f64(v, out);
     } else if let Ok(v) = row.try_get::<f32, _>(idx) {
-        if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+        write_f32(v, out);
     } else if let Ok(b) = row.try_get::<bool, _>(idx) {
         out.push_str(if b { "TRUE" } else { "FALSE" });
     } else if let Ok(u) = row.try_get::<uuid::Uuid, _>(idx) {
         let _ = write!(out, "'{}'", u);
     } else if let Ok(dt) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
-        let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f+00"));
+        write_naive_datetime(dt.naive_utc(), out, true);
     } else if let Ok(dt) = row.try_get::<chrono::NaiveDateTime, _>(idx) {
-        let _ = write!(out, "'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f"));
+        write_naive_datetime(dt, out, false);
     } else if let Ok(d) = row.try_get::<chrono::NaiveDate, _>(idx) {
-        let _ = write!(out, "'{}'", d.format("%Y-%m-%d"));
+        write_naive_date(d, out);
     } else if let Ok(t) = row.try_get::<chrono::NaiveTime, _>(idx) {
-        let _ = write!(out, "'{}'", t.format("%H:%M:%S%.f"));
+        write_naive_time(t, out);
     } else if let Ok(j) = row.try_get::<serde_json::Value, _>(idx) {
         write_ansi_escaped_str(&j.to_string(), true, out);
     } else if let Ok(bytes) = row.try_get::<&[u8], _>(idx) {
@@ -633,17 +869,13 @@ fn write_sqlite_cell(row: &sqlx::sqlite::SqliteRow, idx: usize, _kind: ColKind, 
     match raw.type_info().name() {
         "INTEGER" => {
             if let Ok(v) = row.try_get::<i64, _>(idx) {
-                let _ = write!(out, "{}", v);
+                write_int(v, out);
                 return;
             }
         }
         "REAL" => {
             if let Ok(v) = row.try_get::<f64, _>(idx) {
-                if v.is_finite() {
-                    let _ = write!(out, "{}", v);
-                } else {
-                    out.push_str("NULL");
-                }
+                write_f64(v, out);
                 return;
             }
         }
@@ -663,9 +895,9 @@ fn write_sqlite_cell(row: &sqlx::sqlite::SqliteRow, idx: usize, _kind: ColKind, 
     }
 
     if let Ok(v) = row.try_get::<i64, _>(idx) {
-        let _ = write!(out, "{}", v);
+        write_int(v, out);
     } else if let Ok(v) = row.try_get::<f64, _>(idx) {
-        if v.is_finite() { let _ = write!(out, "{}", v); } else { out.push_str("NULL"); }
+        write_f64(v, out);
     } else if let Ok(s) = row.try_get::<&str, _>(idx) {
         write_ansi_escaped_str(s, false, out);
     } else if let Ok(bytes) = row.try_get::<&[u8], _>(idx) {
@@ -696,24 +928,28 @@ impl IoWrite for CountingFile {
     }
 }
 
-enum DumpSink {
-    Plain(BufWriter<CountingFile>),
-    Gzip {
-        idle_buf: Option<BufWriter<CountingFile>>,
-        active_gz: Option<GzEncoder<BufWriter<CountingFile>>>,
-    },
+fn gzip_compress_bytes(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder =
+        GzEncoder::new(Vec::with_capacity(raw.len() / 3 + 64), Compression::fast());
+    encoder.write_all(raw)?;
+    encoder.finish()
+}
+
+fn maybe_compress_bytes(raw: Vec<u8>, compress_gzip: bool) -> Result<Vec<u8>, String> {
+    if !compress_gzip || raw.is_empty() {
+        return Ok(raw);
+    }
+    gzip_compress_bytes(&raw).map_err(|e| format!("Gagal kompresi gzip: {}", e))
+}
+
+struct DumpSink {
+    buffered: BufWriter<CountingFile>,
 }
 
 impl DumpSink {
-    fn new(file: CountingFile, compress_gzip: bool) -> Self {
-        let buffered = BufWriter::with_capacity(WRITER_BUF_CAPACITY, file);
-        if compress_gzip {
-            Self::Gzip {
-                idle_buf: Some(buffered),
-                active_gz: None,
-            }
-        } else {
-            Self::Plain(buffered)
+    fn new(file: CountingFile) -> Self {
+        Self {
+            buffered: BufWriter::with_capacity(WRITER_BUF_CAPACITY, file),
         }
     }
 
@@ -721,51 +957,15 @@ impl DumpSink {
         if data.is_empty() {
             return Ok(());
         }
-        match self {
-            Self::Plain(w) => w.write_all(data),
-            Self::Gzip {
-                idle_buf,
-                active_gz,
-            } => {
-                if active_gz.is_none() {
-                    if let Some(buf) = idle_buf.take() {
-                        *active_gz = Some(GzEncoder::new(buf, Compression::fast()));
-                    }
-                }
-                if let Some(gz) = active_gz.as_mut() {
-                    gz.write_all(data)?;
-                }
-                Ok(())
-            }
-        }
+        self.buffered.write_all(data)
     }
 
-    /// Flushes buffered data cleanly to OS file (closing current RFC-1952 Gzip member if active)
-    /// and returns the exact valid byte length on disk for safe `set_len` resume!
+    /// Flushes buffered data cleanly to OS file and returns the exact valid byte length
+    /// on disk for safe `set_len` resume. Gzip chunks are already complete RFC-1952 members
+    /// compressed in parallel by worker tasks before entering the writer queue.
     fn checkpoint_flush(&mut self) -> std::io::Result<u64> {
-        match self {
-            Self::Plain(w) => {
-                w.flush()?;
-                Ok(w.get_ref().file_bytes)
-            }
-            Self::Gzip {
-                idle_buf,
-                active_gz,
-            } => {
-                if let Some(gz) = active_gz.take() {
-                    let mut buf = gz.finish()?;
-                    buf.flush()?;
-                    let pos = buf.get_ref().file_bytes;
-                    *idle_buf = Some(buf);
-                    Ok(pos)
-                } else if let Some(buf) = idle_buf.as_mut() {
-                    buf.flush()?;
-                    Ok(buf.get_ref().file_bytes)
-                } else {
-                    Ok(0)
-                }
-            }
-        }
+        self.buffered.flush()?;
+        Ok(self.buffered.get_ref().file_bytes)
     }
 
     fn finish(mut self) -> std::io::Result<u64> {
@@ -885,7 +1085,6 @@ fn apply_staged_deltas_to_manifest(
 fn spawn_checkpointed_writer(
     file_path: PathBuf,
     resume_from_len: u64,
-    compress_gzip: bool,
     bytes_counter: Arc<AtomicU64>,
     manifest: Arc<parking_lot::Mutex<DumpCheckpointManifest>>,
     ckpt_path: PathBuf,
@@ -898,12 +1097,13 @@ fn spawn_checkpointed_writer(
         bytes_counter,
         file_bytes: actual_start_len,
     };
-    let mut sink = DumpSink::new(counting, compress_gzip);
-    let (tx, mut rx) = mpsc::channel::<WriterCmd>(8);
+    let mut sink = DumpSink::new(counting);
+    let (tx, mut rx) = mpsc::channel::<WriterCmd>(WRITER_CHANNEL_CAPACITY);
     let path_label = file_path.display().to_string();
 
     let handle = tokio::task::spawn_blocking(move || -> Result<u64, String> {
         let mut unsynced_bytes: usize = 0;
+        let mut last_sync = Instant::now();
         let mut staged_deltas: HashMap<String, StagedTableDelta> = HashMap::new();
 
         let sync_manifest = |sink: &mut DumpSink,
@@ -950,6 +1150,7 @@ fn spawn_checkpointed_writer(
                     guard.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                     save_checkpoint_manifest(&ckpt_path, &guard);
                     unsynced_bytes = 0;
+                    last_sync = Instant::now();
                 }
                 WriterCmd::TableDdl { table_name, bytes } => {
                     sink.write_all(&bytes)
@@ -989,6 +1190,7 @@ fn spawn_checkpointed_writer(
                     }
                     last_touched_table = Some(table_name);
                     unsynced_bytes = 0;
+                    last_sync = Instant::now();
                 }
                 WriterCmd::InitRanges {
                     table_name,
@@ -1026,9 +1228,12 @@ fn spawn_checkpointed_writer(
                     }
                     last_touched_table = Some(table_name.clone());
                     unsynced_bytes += len;
-                    if unsynced_bytes >= CHECKPOINT_SYNC_BYTES {
+                    if unsynced_bytes >= CHECKPOINT_SYNC_BYTES
+                        || (unsynced_bytes > 0 && last_sync.elapsed() >= CHECKPOINT_SYNC_INTERVAL)
+                    {
                         sync_manifest(&mut sink, &manifest, &mut staged_deltas, Some(&table_name))?;
                         unsynced_bytes = 0;
+                        last_sync = Instant::now();
                     }
                 }
                 WriterCmd::RangeCompleted {
@@ -1040,9 +1245,16 @@ fn spawn_checkpointed_writer(
                         let rng_delta = tbl_delta.ranges.entry(range_idx).or_default();
                         rng_delta.completed = true;
                     }
-                    sync_manifest(&mut sink, &manifest, &mut staged_deltas, Some(&table_name))?;
+                    // Avoid churning NTFS renames on dozens of empty sparse-PK ranges;
+                    // unsynced ranges are still persisted on the next sync interval, TableCompleted, or channel close.
+                    if unsynced_bytes >= CHECKPOINT_SYNC_BYTES
+                        || last_sync.elapsed() >= CHECKPOINT_SYNC_INTERVAL
+                    {
+                        sync_manifest(&mut sink, &manifest, &mut staged_deltas, Some(&table_name))?;
+                        unsynced_bytes = 0;
+                        last_sync = Instant::now();
+                    }
                     last_touched_table = Some(table_name);
-                    unsynced_bytes = 0;
                 }
                 WriterCmd::TableCompleted {
                     table_name,
@@ -1074,6 +1286,7 @@ fn spawn_checkpointed_writer(
                     }
                     last_touched_table = None;
                     unsynced_bytes = 0;
+                    last_sync = Instant::now();
                 }
                 WriterCmd::RawBytes { bytes } => {
                     sink.write_all(&bytes)
@@ -1188,7 +1401,7 @@ fn build_postamble(dialect: SqlDialect, disable_fk: bool) -> String {
     out
 }
 
-pub(crate) fn build_range_query_suffix(
+fn build_range_query_suffix(
     dialect: SqlDialect,
     pk_column: Option<&str>,
     range: &RangeCheckpoint,
@@ -1218,21 +1431,6 @@ pub(crate) fn build_range_query_suffix(
     } else {
         String::new()
     }
-}
-
-fn build_paged_range_query_suffix(
-    dialect: SqlDialect,
-    pk_column: Option<&str>,
-    range: &RangeCheckpoint,
-    page_limit: Option<usize>,
-) -> String {
-    let base = build_range_query_suffix(dialect, pk_column, range);
-    if pk_column.is_some() {
-        if let Some(limit) = page_limit {
-            return format!("{} LIMIT {}", base, limit);
-        }
-    }
-    base
 }
 
 async fn await_with_stop<F, T>(
@@ -1274,6 +1472,7 @@ async fn next_stream_row<S, R>(
     stop_signal: &Arc<AtomicU8>,
     table_name: &str,
     engine_label: &str,
+    idle_timeout: Duration,
 ) -> Result<Option<R>, String>
 where
     S: futures_util::stream::TryStream<Ok = R, Error = sqlx::Error> + Unpin,
@@ -1296,11 +1495,11 @@ where
                 if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
                     return Err("STOPPED".to_string());
                 }
-                if start.elapsed() >= STREAM_ROW_IDLE_TIMEOUT {
+                if start.elapsed() >= idle_timeout {
                     return Err(format!(
                         "Stream {} tidak merespons selama {} detik pada tabel '{}'",
                         engine_label,
-                        STREAM_ROW_IDLE_TIMEOUT.as_secs(),
+                        idle_timeout.as_secs(),
                         table_name
                     ));
                 }
@@ -1328,6 +1527,14 @@ async fn send_writer_cmd_with_stop(
     .await
 }
 
+fn target_uuid_chunks(workers: usize) -> usize {
+    if workers <= 1 {
+        1
+    } else {
+        workers.saturating_mul(4).min(MAX_DYNAMIC_UUID_CHUNKS).max(workers)
+    }
+}
+
 fn create_int_pk_range_checkpoints(min_id: i128, max_id: i128, workers: usize) -> Vec<RangeCheckpoint> {
     let span = max_id.saturating_sub(min_id);
     if workers <= 1 || span < MIN_PK_SPAN_FOR_PARALLEL {
@@ -1341,11 +1548,22 @@ fn create_int_pk_range_checkpoints(min_id: i128, max_id: i128, workers: usize) -
         }];
     }
 
-    let k = workers as i128;
-    let step = (span / k).max(1);
-    let mut out = Vec::with_capacity(workers);
+    let chunks = if span >= (workers as i128).saturating_mul(MIN_PK_SPAN_FOR_PARALLEL) {
+        let max_by_span = (span / MIN_PK_SPAN_FOR_PARALLEL).max(1) as usize;
+        workers
+            .saturating_mul(8)
+            .min(MAX_DYNAMIC_INT_CHUNKS)
+            .min(max_by_span)
+            .max(workers)
+    } else {
+        workers
+    };
 
-    for i in 0..workers {
+    let k = chunks as i128;
+    let step = (span / k).max(1);
+    let mut out = Vec::with_capacity(chunks);
+
+    for i in 0..chunks {
         let idx = i as i128;
         if i == 0 {
             out.push(RangeCheckpoint {
@@ -1356,7 +1574,7 @@ fn create_int_pk_range_checkpoints(min_id: i128, max_id: i128, workers: usize) -
                 rows_dumped: 0,
                 completed: false,
             });
-        } else if i + 1 == workers {
+        } else if i + 1 == chunks {
             out.push(RangeCheckpoint {
                 range_idx: i,
                 lower_inclusive: Some((min_id + step * idx).to_string()),
@@ -1785,7 +2003,7 @@ async fn plan_mysql_pk_and_ranges(
                         if let Some(ranges) = create_binary16_pk_range_checkpoints(
                             &min_bytes,
                             &max_bytes,
-                            workers,
+                            target_uuid_chunks(workers),
                             SqlDialect::MySql,
                         ) {
                             return Ok((Some(pk_col), ranges));
@@ -1843,7 +2061,7 @@ async fn plan_mysql_pk_and_ranges(
                         if let Some(ranges) = create_uuid_pk_range_checkpoints(
                             &min_str,
                             &max_str,
-                            workers,
+                            target_uuid_chunks(workers),
                             allow_compact_upper,
                         ) {
                             return Ok((Some(pk_col), ranges));
@@ -1912,26 +2130,109 @@ async fn fetch_mysql_ddl(
     Ok((ddl, is_view))
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<Result<(), String>>>);
+
+impl AbortOnDrop {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    fn replace(&mut self, handle: tokio::task::JoinHandle<Result<(), String>>) {
+        if let Some(old) = self.0.replace(handle) {
+            old.abort();
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+
+    async fn await_finish(&mut self) -> Result<(), String> {
+        if let Some(handle) = self.0.take() {
+            return handle
+                .await
+                .map_err(|e| format!("Task kompresi/tulis chunk gagal: {}", e))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn dispatch_chunk_async(
+    pending_chunk_task: &mut AbortOnDrop,
+    table_name: &str,
+    range_idx: usize,
+    rows_in_chunk: u64,
+    last_pk_literal: Option<String>,
+    raw_bytes: Vec<u8>,
+    compress_gzip: bool,
+    writer_tx: &mpsc::Sender<WriterCmd>,
+    stop_signal: &Arc<AtomicU8>,
+) -> Result<(), String> {
+    // Preserve strict per-range chunk ordering before starting the next background compress/send.
+    pending_chunk_task.await_finish().await?;
+
+    let tbl = table_name.to_string();
+    let tx = writer_tx.clone();
+    let ss = stop_signal.clone();
+    pending_chunk_task.replace(tokio::spawn(async move {
+        let final_bytes = if compress_gzip && raw_bytes.len() >= GZIP_ASYNC_THRESHOLD {
+            tokio::task::spawn_blocking(move || maybe_compress_bytes(raw_bytes, true))
+                .await
+                .map_err(|e| format!("Task kompresi gzip gagal: {}", e))??
+        } else {
+            maybe_compress_bytes(raw_bytes, compress_gzip)?
+        };
+        send_writer_cmd_with_stop(
+            &tx,
+            &ss,
+            WriterCmd::DataChunk {
+                table_name: tbl,
+                range_idx,
+                rows_in_chunk,
+                last_pk_literal,
+                bytes: final_bytes,
+            },
+        )
+        .await
+    }));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn flush_pending_chunk_before_exit(
     table_name: &str,
     range_idx: usize,
     rows_in_stmt: &mut usize,
     stmts_since_commit: &mut usize,
     rows_in_chunk: &mut u64,
-    last_pk_in_chunk: &mut Option<String>,
-    stmt_buf: &mut String,
+    last_pk_buf: &str,
     chunk_buf: &mut String,
+    compress_gzip: bool,
+    pending_chunk_task: &mut AbortOnDrop,
     writer_tx: &mpsc::Sender<WriterCmd>,
     stop_signal: &Arc<AtomicU8>,
 ) {
-    if stop_signal.load(Ordering::Relaxed) == STOP_CANCEL || *rows_in_chunk == 0 {
+    if stop_signal.load(Ordering::Relaxed) == STOP_CANCEL {
+        pending_chunk_task.abort();
+        return;
+    }
+    let _ = pending_chunk_task.await_finish().await;
+    if *rows_in_chunk == 0 {
         return;
     }
     if *rows_in_stmt > 0 {
-        stmt_buf.push_str(";\n");
+        chunk_buf.push_str(";\n");
         *stmts_since_commit += 1;
-        chunk_buf.push_str(stmt_buf);
-        stmt_buf.clear();
         *rows_in_stmt = 0;
     }
     if *stmts_since_commit > 0 {
@@ -1939,19 +2240,32 @@ async fn flush_pending_chunk_before_exit(
         *stmts_since_commit = 0;
     }
     if !chunk_buf.is_empty() {
-        let payload = std::mem::take(chunk_buf);
+        let raw_bytes = std::mem::take(chunk_buf).into_bytes();
+        let final_bytes = if compress_gzip {
+            match tokio::task::spawn_blocking(move || maybe_compress_bytes(raw_bytes, true)).await {
+                Ok(Ok(b)) => b,
+                _ => return,
+            }
+        } else {
+            raw_bytes
+        };
         let cmd = WriterCmd::DataChunk {
             table_name: table_name.to_string(),
             range_idx,
             rows_in_chunk: *rows_in_chunk,
-            last_pk_literal: last_pk_in_chunk.take(),
-            bytes: payload.into_bytes(),
+            last_pk_literal: if last_pk_buf.is_empty() {
+                None
+            } else {
+                Some(last_pk_buf.to_string())
+            },
+            bytes: final_bytes,
         };
         let _ = tokio::time::timeout(Duration::from_secs(3), writer_tx.send(cmd)).await;
         *rows_in_chunk = 0;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_mysql_range(
     pool: sqlx::MySqlPool,
     db_name: Option<String>,
@@ -1962,6 +2276,8 @@ async fn stream_mysql_range(
     stop_signal: Arc<AtomicU8>,
     rows_counter: Arc<AtomicU64>,
     batch_rows: usize,
+    max_stmt_bytes: usize,
+    compress_gzip: bool,
 ) -> Result<u64, String> {
     if range.completed {
         return Ok(0);
@@ -1971,19 +2287,18 @@ async fn stream_mysql_range(
 
     let mut range_rows: u64 = 0;
     let mut rows_in_chunk: u64 = 0;
-    let mut last_pk_in_chunk: Option<String> = None;
+    let mut last_pk_buf = String::with_capacity(64);
+    let mut pending_chunk_task = AbortOnDrop::new();
 
     {
         let mut insert_prefix = String::new();
         let mut col_kinds: Vec<ColKind> = Vec::new();
         let mut pk_idx: Option<usize> = None;
         let mut chunk_buf = String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536);
-        let mut stmt_buf = String::with_capacity(65536);
+        let mut stmt_start: usize = 0;
         let mut rows_in_stmt: usize = 0;
         let mut stmts_since_commit: usize = 0;
-        let mut cur_range = range.clone();
         let mut use_force_primary = pk_column.is_some();
-        let page_limit = pk_column.as_ref().map(|_| KEYSET_PAGE_ROWS);
 
         loop {
             if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
@@ -1997,9 +2312,10 @@ async fn stream_mysql_range(
                     &mut rows_in_stmt,
                     &mut stmts_since_commit,
                     &mut rows_in_chunk,
-                    &mut last_pk_in_chunk,
-                    &mut stmt_buf,
+                    &last_pk_buf,
                     &mut chunk_buf,
+                    compress_gzip,
+                    &mut pending_chunk_task,
                     &writer_tx,
                     &stop_signal,
                 )
@@ -2007,36 +2323,38 @@ async fn stream_mysql_range(
                 return Err("STOPPED".to_string());
             }
 
-            let suffix = build_paged_range_query_suffix(
-                SqlDialect::MySql,
-                pk_column.as_deref(),
-                &cur_range,
-                page_limit,
-            );
+            let suffix = build_range_query_suffix(SqlDialect::MySql, pk_column.as_deref(), &range);
             let force_clause = if use_force_primary {
                 " FORCE INDEX (PRIMARY)"
             } else {
                 ""
             };
             let select_sql = format!("SELECT * FROM {}{}{}", q_from, force_clause, suffix);
-
-            let mut page_rows: usize = 0;
-            let mut page_last_pk: Option<String> = None;
             let mut retry_without_force = false;
 
             {
                 let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
 
                 loop {
-                    let next_res =
-                        next_stream_row(&mut stream, &stop_signal, &table_name, "MySQL").await;
+                    let idle_timeout = if range_rows == 0 {
+                        STREAM_FIRST_ROW_TIMEOUT
+                    } else {
+                        STREAM_ROW_IDLE_TIMEOUT
+                    };
+                    let next_res = next_stream_row(
+                        &mut stream,
+                        &stop_signal,
+                        &table_name,
+                        "MySQL",
+                        idle_timeout,
+                    )
+                    .await;
                     let row = match next_res {
                         Ok(Some(r)) => r,
                         Ok(None) => break,
                         Err(err) => {
                             let lower = err.to_ascii_lowercase();
                             if range_rows == 0
-                                && page_rows == 0
                                 && use_force_primary
                                 && err != "STOPPED"
                                 && !err.starts_with("Stream ")
@@ -2049,8 +2367,8 @@ async fn stream_mysql_range(
                             }
                             if err != "STOPPED" {
                                 crate::commands::log_msg(&format!(
-                                    "[dbms_dump] stream_mysql_range error table='{}' range={} rows={} last_pk={:?}: {}",
-                                    table_name, range.range_idx, range_rows, last_pk_in_chunk, err
+                                    "[dbms_dump] stream_mysql_range error table='{}' range={} rows={} last_pk='{}': {}",
+                                    table_name, range.range_idx, range_rows, last_pk_buf, err
                                 ));
                             }
                             let remainder = range_rows & 0x1FF;
@@ -2063,9 +2381,10 @@ async fn stream_mysql_range(
                                 &mut rows_in_stmt,
                                 &mut stmts_since_commit,
                                 &mut rows_in_chunk,
-                                &mut last_pk_in_chunk,
-                                &mut stmt_buf,
+                                &last_pk_buf,
                                 &mut chunk_buf,
+                                compress_gzip,
+                                &mut pending_chunk_task,
                                 &writer_tx,
                                 &stop_signal,
                             )
@@ -2095,45 +2414,42 @@ async fn stream_mysql_range(
 
                     if rows_in_stmt == 0 {
                         if stmts_since_commit == 0 {
-                            stmt_buf.push_str("START TRANSACTION;\n");
+                            chunk_buf.push_str("START TRANSACTION;\n");
                         }
-                        stmt_buf.push_str(&insert_prefix);
-                        stmt_buf.push_str("  (");
+                        stmt_start = chunk_buf.len();
+                        chunk_buf.push_str(&insert_prefix);
+                        chunk_buf.push_str("  (");
                     } else {
-                        stmt_buf.push_str(",\n  (");
+                        chunk_buf.push_str(",\n  (");
                     }
 
                     for (idx, &kind) in col_kinds.iter().enumerate() {
                         if idx > 0 {
-                            stmt_buf.push_str(", ");
+                            chunk_buf.push_str(", ");
                         }
-                        let cell_start = stmt_buf.len();
-                        write_mysql_cell(&row, idx, kind, &mut stmt_buf);
+                        let cell_start = chunk_buf.len();
+                        write_mysql_cell(&row, idx, kind, &mut chunk_buf);
                         if Some(idx) == pk_idx {
-                            let lit = stmt_buf[cell_start..].to_string();
-                            last_pk_in_chunk = Some(lit.clone());
-                            page_last_pk = Some(lit);
+                            last_pk_buf.clear();
+                            last_pk_buf.push_str(&chunk_buf[cell_start..]);
                         }
                     }
-                    stmt_buf.push(')');
+                    chunk_buf.push(')');
                     rows_in_stmt += 1;
                     rows_in_chunk += 1;
                     range_rows += 1;
-                    page_rows += 1;
 
                     if (range_rows & 0x1FF) == 0 {
                         rows_counter.fetch_add(512, Ordering::Relaxed);
                     }
 
-                    if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
-                        stmt_buf.push_str(";\n");
+                    if rows_in_stmt >= batch_rows || (chunk_buf.len() - stmt_start) >= max_stmt_bytes {
+                        chunk_buf.push_str(";\n");
                         stmts_since_commit += 1;
                         if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
-                            stmt_buf.push_str("COMMIT;\n");
+                            chunk_buf.push_str("COMMIT;\n");
                             stmts_since_commit = 0;
                         }
-                        chunk_buf.push_str(&stmt_buf);
-                        stmt_buf.clear();
                         rows_in_stmt = 0;
 
                         if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
@@ -2145,16 +2461,21 @@ async fn stream_mysql_range(
                                 &mut chunk_buf,
                                 String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
                             );
-                            if let Err(send_err) = send_writer_cmd_with_stop(
+                            let pk_snapshot = if last_pk_buf.is_empty() {
+                                None
+                            } else {
+                                Some(last_pk_buf.clone())
+                            };
+                            if let Err(send_err) = dispatch_chunk_async(
+                                &mut pending_chunk_task,
+                                &table_name,
+                                range.range_idx,
+                                rows_in_chunk,
+                                pk_snapshot,
+                                payload.into_bytes(),
+                                compress_gzip,
                                 &writer_tx,
                                 &stop_signal,
-                                WriterCmd::DataChunk {
-                                    table_name: table_name.clone(),
-                                    range_idx: range.range_idx,
-                                    rows_in_chunk,
-                                    last_pk_literal: last_pk_in_chunk.clone(),
-                                    bytes: payload.into_bytes(),
-                                },
                             )
                             .await
                             {
@@ -2174,22 +2495,7 @@ async fn stream_mysql_range(
                 use_force_primary = false;
                 continue;
             }
-
-            if pk_column.is_none() || page_rows < KEYSET_PAGE_ROWS {
-                break;
-            }
-            match page_last_pk {
-                Some(pk_lit) => {
-                    cur_range.lower_exclusive = Some(pk_lit);
-                    cur_range.lower_inclusive = None;
-                }
-                None => {
-                    return Err(format!(
-                        "Kolom primary key tidak ditemukan saat keyset pagination pada '{}'",
-                        table_name
-                    ));
-                }
-            }
+            break;
         }
 
         let remainder = range_rows & 0x1FF;
@@ -2198,29 +2504,34 @@ async fn stream_mysql_range(
         }
 
         if rows_in_stmt > 0 {
-            stmt_buf.push_str(";\n");
+            chunk_buf.push_str(";\n");
             stmts_since_commit += 1;
-            chunk_buf.push_str(&stmt_buf);
-            stmt_buf.clear();
         }
         if stmts_since_commit > 0 {
             chunk_buf.push_str("COMMIT;\n");
         }
         if !chunk_buf.is_empty() {
-            send_writer_cmd_with_stop(
+            let pk_snapshot = if last_pk_buf.is_empty() {
+                None
+            } else {
+                Some(last_pk_buf.clone())
+            };
+            dispatch_chunk_async(
+                &mut pending_chunk_task,
+                &table_name,
+                range.range_idx,
+                rows_in_chunk,
+                pk_snapshot,
+                chunk_buf.into_bytes(),
+                compress_gzip,
                 &writer_tx,
                 &stop_signal,
-                WriterCmd::DataChunk {
-                    table_name: table_name.clone(),
-                    range_idx: range.range_idx,
-                    rows_in_chunk,
-                    last_pk_literal: last_pk_in_chunk,
-                    bytes: chunk_buf.into_bytes(),
-                },
             )
             .await?;
         }
     }
+
+    pending_chunk_task.await_finish().await?;
 
     send_writer_cmd_with_stop(
         &writer_tx,
@@ -2421,9 +2732,12 @@ async fn plan_pg_ranges(
                     .await
             {
                 let allow_compact_upper = tname != "uuid";
-                if let Some(ranges) =
-                    create_uuid_pk_range_checkpoints(&min_s, &max_s, workers, allow_compact_upper)
-                {
+                if let Some(ranges) = create_uuid_pk_range_checkpoints(
+                    &min_s,
+                    &max_s,
+                    target_uuid_chunks(workers),
+                    allow_compact_upper,
+                ) {
                     return ranges;
                 }
             }
@@ -2447,7 +2761,7 @@ async fn plan_pg_ranges(
                 if let Some(ranges) = create_binary16_pk_range_checkpoints(
                     &min_b,
                     &max_b,
-                    workers,
+                    target_uuid_chunks(workers),
                     SqlDialect::Postgres,
                 ) {
                     return ranges;
@@ -2602,6 +2916,7 @@ async fn fetch_pg_ddl(
     Ok(ddl)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_pg_range(
     pool: sqlx::PgPool,
     table_name: String,
@@ -2611,6 +2926,8 @@ async fn stream_pg_range(
     stop_signal: Arc<AtomicU8>,
     rows_counter: Arc<AtomicU64>,
     batch_rows: usize,
+    max_stmt_bytes: usize,
+    compress_gzip: bool,
 ) -> Result<u64, String> {
     if range.completed {
         return Ok(0);
@@ -2619,206 +2936,172 @@ async fn stream_pg_range(
 
     let mut range_rows: u64 = 0;
     let mut rows_in_chunk: u64 = 0;
-    let mut last_pk_in_chunk: Option<String> = None;
+    let mut last_pk_buf = String::with_capacity(64);
+    let mut pending_chunk_task = AbortOnDrop::new();
 
     {
         let mut insert_prefix = String::new();
         let mut col_kinds: Vec<ColKind> = Vec::new();
         let mut pk_idx: Option<usize> = None;
         let mut chunk_buf = String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536);
-        let mut stmt_buf = String::with_capacity(65536);
+        let mut stmt_start: usize = 0;
         let mut rows_in_stmt: usize = 0;
         let mut stmts_since_commit: usize = 0;
-        let mut cur_range = range.clone();
-        let page_limit = plan.pk_sortable_col.as_ref().map(|_| KEYSET_PAGE_ROWS);
 
-        loop {
-            if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
-                let remainder = range_rows & 0x1FF;
-                if remainder > 0 {
-                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
-                }
-                flush_pending_chunk_before_exit(
-                    &table_name,
-                    range.range_idx,
-                    &mut rows_in_stmt,
-                    &mut stmts_since_commit,
-                    &mut rows_in_chunk,
-                    &mut last_pk_in_chunk,
-                    &mut stmt_buf,
-                    &mut chunk_buf,
-                    &writer_tx,
+        if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+            return Err("STOPPED".to_string());
+        }
+
+        let suffix =
+            build_range_query_suffix(SqlDialect::Postgres, plan.pk_sortable_col.as_deref(), &range);
+        let select_sql = format!("SELECT {} FROM {}{}", plan.select_expr_list, q_tbl, suffix);
+
+        {
+            let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
+
+            loop {
+                let idle_timeout = if range_rows == 0 {
+                    STREAM_FIRST_ROW_TIMEOUT
+                } else {
+                    STREAM_ROW_IDLE_TIMEOUT
+                };
+                let row = match next_stream_row(
+                    &mut stream,
                     &stop_signal,
+                    &table_name,
+                    "PostgreSQL",
+                    idle_timeout,
                 )
-                .await;
-                return Err("STOPPED".to_string());
-            }
+                .await
+                {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(err) => {
+                        if err != "STOPPED" {
+                            crate::commands::log_msg(&format!(
+                                "[dbms_dump] stream_pg_range error table='{}' range={} rows={} last_pk='{}': {}",
+                                table_name, range.range_idx, range_rows, last_pk_buf, err
+                            ));
+                        }
+                        let remainder = range_rows & 0x1FF;
+                        if remainder > 0 {
+                            rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                        }
+                        flush_pending_chunk_before_exit(
+                            &table_name,
+                            range.range_idx,
+                            &mut rows_in_stmt,
+                            &mut stmts_since_commit,
+                            &mut rows_in_chunk,
+                            &last_pk_buf,
+                            &mut chunk_buf,
+                            compress_gzip,
+                            &mut pending_chunk_task,
+                            &writer_tx,
+                            &stop_signal,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                };
 
-            let suffix = build_paged_range_query_suffix(
-                SqlDialect::Postgres,
-                plan.pk_sortable_col.as_deref(),
-                &cur_range,
-                page_limit,
-            );
-            let select_sql = format!("SELECT {} FROM {}{}", plan.select_expr_list, q_tbl, suffix);
+                if insert_prefix.is_empty() {
+                    let cols = row.columns();
+                    col_kinds = cols
+                        .iter()
+                        .map(|c| classify_pg_col(c.type_info().name()))
+                        .collect();
+                    if let Some(ref pk_name) = plan.pk_sortable_col {
+                        pk_idx = cols
+                            .iter()
+                            .position(|c| c.name().eq_ignore_ascii_case(pk_name));
+                    }
+                    let col_list = if !plan.quoted_col_list.is_empty() {
+                        plan.quoted_col_list.clone()
+                    } else {
+                        cols.iter()
+                            .map(|c| SqlDialect::Postgres.quote_ident(c.name()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
+                }
 
-            let mut page_rows: usize = 0;
-            let mut page_last_pk: Option<String> = None;
+                if rows_in_stmt == 0 {
+                    if stmts_since_commit == 0 {
+                        chunk_buf.push_str("BEGIN;\n");
+                    }
+                    stmt_start = chunk_buf.len();
+                    chunk_buf.push_str(&insert_prefix);
+                    chunk_buf.push_str("  (");
+                } else {
+                    chunk_buf.push_str(",\n  (");
+                }
 
-            {
-                let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
+                for (idx, &kind) in col_kinds.iter().enumerate() {
+                    if idx > 0 {
+                        chunk_buf.push_str(", ");
+                    }
+                    let cell_start = chunk_buf.len();
+                    write_pg_cell(&row, idx, kind, &mut chunk_buf);
+                    if Some(idx) == pk_idx {
+                        last_pk_buf.clear();
+                        last_pk_buf.push_str(&chunk_buf[cell_start..]);
+                    }
+                }
+                chunk_buf.push(')');
+                rows_in_stmt += 1;
+                rows_in_chunk += 1;
+                range_rows += 1;
 
-                loop {
-                    let row = match next_stream_row(
-                        &mut stream,
-                        &stop_signal,
-                        &table_name,
-                        "PostgreSQL",
-                    )
-                    .await
-                    {
-                        Ok(Some(r)) => r,
-                        Ok(None) => break,
-                        Err(err) => {
-                            if err != "STOPPED" {
-                                crate::commands::log_msg(&format!(
-                                    "[dbms_dump] stream_pg_range error table='{}' range={} rows={} last_pk={:?}: {}",
-                                    table_name, range.range_idx, range_rows, last_pk_in_chunk, err
-                                ));
-                            }
+                if (range_rows & 0x1FF) == 0 {
+                    rows_counter.fetch_add(512, Ordering::Relaxed);
+                }
+
+                if rows_in_stmt >= batch_rows || (chunk_buf.len() - stmt_start) >= max_stmt_bytes {
+                    chunk_buf.push_str(";\n");
+                    stmts_since_commit += 1;
+                    if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
+                        chunk_buf.push_str("COMMIT;\n");
+                        stmts_since_commit = 0;
+                    }
+                    rows_in_stmt = 0;
+
+                    if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
+                        if stmts_since_commit > 0 {
+                            chunk_buf.push_str("COMMIT;\n");
+                            stmts_since_commit = 0;
+                        }
+                        let payload = std::mem::replace(
+                            &mut chunk_buf,
+                            String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
+                        );
+                        let pk_snapshot = if last_pk_buf.is_empty() {
+                            None
+                        } else {
+                            Some(last_pk_buf.clone())
+                        };
+                        if let Err(send_err) = dispatch_chunk_async(
+                            &mut pending_chunk_task,
+                            &table_name,
+                            range.range_idx,
+                            rows_in_chunk,
+                            pk_snapshot,
+                            payload.into_bytes(),
+                            compress_gzip,
+                            &writer_tx,
+                            &stop_signal,
+                        )
+                        .await
+                        {
                             let remainder = range_rows & 0x1FF;
                             if remainder > 0 {
                                 rows_counter.fetch_add(remainder, Ordering::Relaxed);
                             }
-                            flush_pending_chunk_before_exit(
-                                &table_name,
-                                range.range_idx,
-                                &mut rows_in_stmt,
-                                &mut stmts_since_commit,
-                                &mut rows_in_chunk,
-                                &mut last_pk_in_chunk,
-                                &mut stmt_buf,
-                                &mut chunk_buf,
-                                &writer_tx,
-                                &stop_signal,
-                            )
-                            .await;
-                            return Err(err);
+                            return Err(send_err);
                         }
-                    };
-
-                    if insert_prefix.is_empty() {
-                        let cols = row.columns();
-                        col_kinds = cols
-                            .iter()
-                            .map(|c| classify_pg_col(c.type_info().name()))
-                            .collect();
-                        if let Some(ref pk_name) = plan.pk_sortable_col {
-                            pk_idx = cols
-                                .iter()
-                                .position(|c| c.name().eq_ignore_ascii_case(pk_name));
-                        }
-                        let col_list = if !plan.quoted_col_list.is_empty() {
-                            plan.quoted_col_list.clone()
-                        } else {
-                            cols.iter()
-                                .map(|c| SqlDialect::Postgres.quote_ident(c.name()))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
+                        rows_in_chunk = 0;
                     }
-
-                    if rows_in_stmt == 0 {
-                        if stmts_since_commit == 0 {
-                            stmt_buf.push_str("BEGIN;\n");
-                        }
-                        stmt_buf.push_str(&insert_prefix);
-                        stmt_buf.push_str("  (");
-                    } else {
-                        stmt_buf.push_str(",\n  (");
-                    }
-
-                    for (idx, &kind) in col_kinds.iter().enumerate() {
-                        if idx > 0 {
-                            stmt_buf.push_str(", ");
-                        }
-                        let cell_start = stmt_buf.len();
-                        write_pg_cell(&row, idx, kind, &mut stmt_buf);
-                        if Some(idx) == pk_idx {
-                            let lit = stmt_buf[cell_start..].to_string();
-                            last_pk_in_chunk = Some(lit.clone());
-                            page_last_pk = Some(lit);
-                        }
-                    }
-                    stmt_buf.push(')');
-                    rows_in_stmt += 1;
-                    rows_in_chunk += 1;
-                    range_rows += 1;
-                    page_rows += 1;
-
-                    if (range_rows & 0x1FF) == 0 {
-                        rows_counter.fetch_add(512, Ordering::Relaxed);
-                    }
-
-                    if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
-                        stmt_buf.push_str(";\n");
-                        stmts_since_commit += 1;
-                        if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
-                            stmt_buf.push_str("COMMIT;\n");
-                            stmts_since_commit = 0;
-                        }
-                        chunk_buf.push_str(&stmt_buf);
-                        stmt_buf.clear();
-                        rows_in_stmt = 0;
-
-                        if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
-                            if stmts_since_commit > 0 {
-                                chunk_buf.push_str("COMMIT;\n");
-                                stmts_since_commit = 0;
-                            }
-                            let payload = std::mem::replace(
-                                &mut chunk_buf,
-                                String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
-                            );
-                            if let Err(send_err) = send_writer_cmd_with_stop(
-                                &writer_tx,
-                                &stop_signal,
-                                WriterCmd::DataChunk {
-                                    table_name: table_name.clone(),
-                                    range_idx: range.range_idx,
-                                    rows_in_chunk,
-                                    last_pk_literal: last_pk_in_chunk.clone(),
-                                    bytes: payload.into_bytes(),
-                                },
-                            )
-                            .await
-                            {
-                                let remainder = range_rows & 0x1FF;
-                                if remainder > 0 {
-                                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
-                                }
-                                return Err(send_err);
-                            }
-                            rows_in_chunk = 0;
-                        }
-                    }
-                }
-            }
-
-            if plan.pk_sortable_col.is_none() || page_rows < KEYSET_PAGE_ROWS {
-                break;
-            }
-            match page_last_pk {
-                Some(pk_lit) => {
-                    cur_range.lower_exclusive = Some(pk_lit);
-                    cur_range.lower_inclusive = None;
-                }
-                None => {
-                    return Err(format!(
-                        "Kolom primary key tidak ditemukan saat keyset pagination pada '{}'",
-                        table_name
-                    ));
                 }
             }
         }
@@ -2829,29 +3112,34 @@ async fn stream_pg_range(
         }
 
         if rows_in_stmt > 0 {
-            stmt_buf.push_str(";\n");
+            chunk_buf.push_str(";\n");
             stmts_since_commit += 1;
-            chunk_buf.push_str(&stmt_buf);
-            stmt_buf.clear();
         }
         if stmts_since_commit > 0 {
             chunk_buf.push_str("COMMIT;\n");
         }
         if !chunk_buf.is_empty() {
-            send_writer_cmd_with_stop(
+            let pk_snapshot = if last_pk_buf.is_empty() {
+                None
+            } else {
+                Some(last_pk_buf.clone())
+            };
+            dispatch_chunk_async(
+                &mut pending_chunk_task,
+                &table_name,
+                range.range_idx,
+                rows_in_chunk,
+                pk_snapshot,
+                chunk_buf.into_bytes(),
+                compress_gzip,
                 &writer_tx,
                 &stop_signal,
-                WriterCmd::DataChunk {
-                    table_name: table_name.clone(),
-                    range_idx: range.range_idx,
-                    rows_in_chunk,
-                    last_pk_literal: last_pk_in_chunk,
-                    bytes: chunk_buf.into_bytes(),
-                },
             )
             .await?;
         }
     }
+
+    pending_chunk_task.await_finish().await?;
 
     send_writer_cmd_with_stop(
         &writer_tx,
@@ -2939,6 +3227,7 @@ async fn fetch_sqlite_ddl(
     Ok((ddl, is_view))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_sqlite_range(
     pool: sqlx::SqlitePool,
     table_name: String,
@@ -2948,6 +3237,8 @@ async fn stream_sqlite_range(
     stop_signal: Arc<AtomicU8>,
     rows_counter: Arc<AtomicU64>,
     batch_rows: usize,
+    max_stmt_bytes: usize,
+    compress_gzip: bool,
 ) -> Result<u64, String> {
     if range.completed {
         return Ok(0);
@@ -2956,193 +3247,162 @@ async fn stream_sqlite_range(
 
     let mut total_rows: u64 = 0;
     let mut rows_in_chunk: u64 = 0;
-    let mut last_pk_in_chunk: Option<String> = None;
+    let mut last_pk_buf = String::with_capacity(64);
+    let mut pending_chunk_task = AbortOnDrop::new();
 
     {
         let mut insert_prefix = String::new();
         let mut col_kinds: Vec<ColKind> = Vec::new();
         let mut pk_idx: Option<usize> = None;
         let mut chunk_buf = String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536);
-        let mut stmt_buf = String::with_capacity(65536);
+        let mut stmt_start: usize = 0;
         let mut rows_in_stmt: usize = 0;
         let mut stmts_since_commit: usize = 0;
-        let mut cur_range = range.clone();
-        let page_limit = pk_column.as_ref().map(|_| KEYSET_PAGE_ROWS);
 
-        loop {
-            if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
-                let remainder = total_rows & 0x1FF;
-                if remainder > 0 {
-                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
-                }
-                flush_pending_chunk_before_exit(
-                    &table_name,
-                    range.range_idx,
-                    &mut rows_in_stmt,
-                    &mut stmts_since_commit,
-                    &mut rows_in_chunk,
-                    &mut last_pk_in_chunk,
-                    &mut stmt_buf,
-                    &mut chunk_buf,
-                    &writer_tx,
+        if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
+            return Err("STOPPED".to_string());
+        }
+
+        let suffix = build_range_query_suffix(SqlDialect::Sqlite, pk_column.as_deref(), &range);
+        let select_sql = format!("SELECT * FROM {}{}", q_tbl, suffix);
+
+        {
+            let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
+
+            loop {
+                let idle_timeout = if total_rows == 0 {
+                    STREAM_FIRST_ROW_TIMEOUT
+                } else {
+                    STREAM_ROW_IDLE_TIMEOUT
+                };
+                let row = match next_stream_row(
+                    &mut stream,
                     &stop_signal,
+                    &table_name,
+                    "SQLite",
+                    idle_timeout,
                 )
-                .await;
-                return Err("STOPPED".to_string());
-            }
-
-            let suffix = build_paged_range_query_suffix(
-                SqlDialect::Sqlite,
-                pk_column.as_deref(),
-                &cur_range,
-                page_limit,
-            );
-            let select_sql = format!("SELECT * FROM {}{}", q_tbl, suffix);
-
-            let mut page_rows: usize = 0;
-            let mut page_last_pk: Option<String> = None;
-
-            {
-                let mut stream = sqlx::query(select_sql.as_str()).fetch(&pool);
-
-                loop {
-                    let row =
-                        match next_stream_row(&mut stream, &stop_signal, &table_name, "SQLite")
-                            .await
-                        {
-                            Ok(Some(r)) => r,
-                            Ok(None) => break,
-                            Err(err) => {
-                                let remainder = total_rows & 0x1FF;
-                                if remainder > 0 {
-                                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
-                                }
-                                flush_pending_chunk_before_exit(
-                                    &table_name,
-                                    range.range_idx,
-                                    &mut rows_in_stmt,
-                                    &mut stmts_since_commit,
-                                    &mut rows_in_chunk,
-                                    &mut last_pk_in_chunk,
-                                    &mut stmt_buf,
-                                    &mut chunk_buf,
-                                    &writer_tx,
-                                    &stop_signal,
-                                )
-                                .await;
-                                return Err(err);
+                .await
+                {
+                        Ok(Some(r)) => r,
+                        Ok(None) => break,
+                        Err(err) => {
+                            let remainder = total_rows & 0x1FF;
+                            if remainder > 0 {
+                                rows_counter.fetch_add(remainder, Ordering::Relaxed);
                             }
-                        };
-
-                    if insert_prefix.is_empty() {
-                        let cols = row.columns();
-                        col_kinds = cols
-                            .iter()
-                            .map(|c| classify_sqlite_col(c.type_info().name()))
-                            .collect();
-                        if let Some(ref pk_name) = pk_column {
-                            pk_idx = cols
-                                .iter()
-                                .position(|c| c.name().eq_ignore_ascii_case(pk_name));
-                        }
-                        let col_list = cols
-                            .iter()
-                            .map(|c| SqlDialect::Sqlite.quote_ident(c.name()))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
-                    }
-
-                    if rows_in_stmt == 0 {
-                        if stmts_since_commit == 0 {
-                            stmt_buf.push_str("BEGIN TRANSACTION;\n");
-                        }
-                        stmt_buf.push_str(&insert_prefix);
-                        stmt_buf.push_str("  (");
-                    } else {
-                        stmt_buf.push_str(",\n  (");
-                    }
-
-                    for (idx, &kind) in col_kinds.iter().enumerate() {
-                        if idx > 0 {
-                            stmt_buf.push_str(", ");
-                        }
-                        let cell_start = stmt_buf.len();
-                        write_sqlite_cell(&row, idx, kind, &mut stmt_buf);
-                        if Some(idx) == pk_idx {
-                            let lit = stmt_buf[cell_start..].to_string();
-                            last_pk_in_chunk = Some(lit.clone());
-                            page_last_pk = Some(lit);
-                        }
-                    }
-                    stmt_buf.push(')');
-                    rows_in_stmt += 1;
-                    rows_in_chunk += 1;
-                    total_rows += 1;
-                    page_rows += 1;
-
-                    if (total_rows & 0x1FF) == 0 {
-                        rows_counter.fetch_add(512, Ordering::Relaxed);
-                    }
-
-                    if rows_in_stmt >= batch_rows || stmt_buf.len() >= MAX_STATEMENT_BYTES {
-                        stmt_buf.push_str(";\n");
-                        stmts_since_commit += 1;
-                        if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
-                            stmt_buf.push_str("COMMIT;\n");
-                            stmts_since_commit = 0;
-                        }
-                        chunk_buf.push_str(&stmt_buf);
-                        stmt_buf.clear();
-                        rows_in_stmt = 0;
-
-                        if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
-                            if stmts_since_commit > 0 {
-                                chunk_buf.push_str("COMMIT;\n");
-                                stmts_since_commit = 0;
-                            }
-                            let payload = std::mem::replace(
+                            flush_pending_chunk_before_exit(
+                                &table_name,
+                                range.range_idx,
+                                &mut rows_in_stmt,
+                                &mut stmts_since_commit,
+                                &mut rows_in_chunk,
+                                &last_pk_buf,
                                 &mut chunk_buf,
-                                String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
-                            );
-                            if let Err(send_err) = send_writer_cmd_with_stop(
+                                compress_gzip,
+                                &mut pending_chunk_task,
                                 &writer_tx,
                                 &stop_signal,
-                                WriterCmd::DataChunk {
-                                    table_name: table_name.clone(),
-                                    range_idx: range.range_idx,
-                                    rows_in_chunk,
-                                    last_pk_literal: last_pk_in_chunk.clone(),
-                                    bytes: payload.into_bytes(),
-                                },
                             )
-                            .await
-                            {
-                                let remainder = total_rows & 0x1FF;
-                                if remainder > 0 {
-                                    rows_counter.fetch_add(remainder, Ordering::Relaxed);
-                                }
-                                return Err(send_err);
-                            }
-                            rows_in_chunk = 0;
+                            .await;
+                            return Err(err);
                         }
+                    };
+
+                if insert_prefix.is_empty() {
+                    let cols = row.columns();
+                    col_kinds = cols
+                        .iter()
+                        .map(|c| classify_sqlite_col(c.type_info().name()))
+                        .collect();
+                    if let Some(ref pk_name) = pk_column {
+                        pk_idx = cols
+                            .iter()
+                            .position(|c| c.name().eq_ignore_ascii_case(pk_name));
+                    }
+                    let col_list = cols
+                        .iter()
+                        .map(|c| SqlDialect::Sqlite.quote_ident(c.name()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    insert_prefix = format!("INSERT INTO {} ({}) VALUES\n", q_tbl, col_list);
+                }
+
+                if rows_in_stmt == 0 {
+                    if stmts_since_commit == 0 {
+                        chunk_buf.push_str("BEGIN TRANSACTION;\n");
+                    }
+                    stmt_start = chunk_buf.len();
+                    chunk_buf.push_str(&insert_prefix);
+                    chunk_buf.push_str("  (");
+                } else {
+                    chunk_buf.push_str(",\n  (");
+                }
+
+                for (idx, &kind) in col_kinds.iter().enumerate() {
+                    if idx > 0 {
+                        chunk_buf.push_str(", ");
+                    }
+                    let cell_start = chunk_buf.len();
+                    write_sqlite_cell(&row, idx, kind, &mut chunk_buf);
+                    if Some(idx) == pk_idx {
+                        last_pk_buf.clear();
+                        last_pk_buf.push_str(&chunk_buf[cell_start..]);
                     }
                 }
-            }
+                chunk_buf.push(')');
+                rows_in_stmt += 1;
+                rows_in_chunk += 1;
+                total_rows += 1;
 
-            if pk_column.is_none() || page_rows < KEYSET_PAGE_ROWS {
-                break;
-            }
-            match page_last_pk {
-                Some(pk_lit) => {
-                    cur_range.lower_exclusive = Some(pk_lit);
-                    cur_range.lower_inclusive = None;
+                if (total_rows & 0x1FF) == 0 {
+                    rows_counter.fetch_add(512, Ordering::Relaxed);
                 }
-                None => {
-                    return Err(format!(
-                        "Kolom primary key tidak ditemukan saat keyset pagination pada '{}'",
-                        table_name
-                    ));
+
+                if rows_in_stmt >= batch_rows || (chunk_buf.len() - stmt_start) >= max_stmt_bytes {
+                    chunk_buf.push_str(";\n");
+                    stmts_since_commit += 1;
+                    if stmts_since_commit >= COMMIT_EVERY_STATEMENTS {
+                        chunk_buf.push_str("COMMIT;\n");
+                        stmts_since_commit = 0;
+                    }
+                    rows_in_stmt = 0;
+
+                    if chunk_buf.len() >= CHUNK_FLUSH_THRESHOLD {
+                        if stmts_since_commit > 0 {
+                            chunk_buf.push_str("COMMIT;\n");
+                            stmts_since_commit = 0;
+                        }
+                        let payload = std::mem::replace(
+                            &mut chunk_buf,
+                            String::with_capacity(CHUNK_FLUSH_THRESHOLD + 65536),
+                        );
+                        let pk_snapshot = if last_pk_buf.is_empty() {
+                            None
+                        } else {
+                            Some(last_pk_buf.clone())
+                        };
+                        if let Err(send_err) = dispatch_chunk_async(
+                            &mut pending_chunk_task,
+                            &table_name,
+                            range.range_idx,
+                            rows_in_chunk,
+                            pk_snapshot,
+                            payload.into_bytes(),
+                            compress_gzip,
+                            &writer_tx,
+                            &stop_signal,
+                        )
+                        .await
+                        {
+                            let remainder = total_rows & 0x1FF;
+                            if remainder > 0 {
+                                rows_counter.fetch_add(remainder, Ordering::Relaxed);
+                            }
+                            return Err(send_err);
+                        }
+                        rows_in_chunk = 0;
+                    }
                 }
             }
         }
@@ -3153,29 +3413,34 @@ async fn stream_sqlite_range(
         }
 
         if rows_in_stmt > 0 {
-            stmt_buf.push_str(";\n");
+            chunk_buf.push_str(";\n");
             stmts_since_commit += 1;
-            chunk_buf.push_str(&stmt_buf);
-            stmt_buf.clear();
         }
         if stmts_since_commit > 0 {
             chunk_buf.push_str("COMMIT;\n");
         }
         if !chunk_buf.is_empty() {
-            send_writer_cmd_with_stop(
+            let pk_snapshot = if last_pk_buf.is_empty() {
+                None
+            } else {
+                Some(last_pk_buf.clone())
+            };
+            dispatch_chunk_async(
+                &mut pending_chunk_task,
+                &table_name,
+                range.range_idx,
+                rows_in_chunk,
+                pk_snapshot,
+                chunk_buf.into_bytes(),
+                compress_gzip,
                 &writer_tx,
                 &stop_signal,
-                WriterCmd::DataChunk {
-                    table_name: table_name.clone(),
-                    range_idx: range.range_idx,
-                    rows_in_chunk,
-                    last_pk_literal: last_pk_in_chunk,
-                    bytes: chunk_buf.into_bytes(),
-                },
             )
             .await?;
         }
     }
+
+    pending_chunk_task.await_finish().await?;
 
     send_writer_cmd_with_stop(
         &writer_tx,
@@ -3227,14 +3492,20 @@ impl EnginePool {
                 let url = crate::dbms::DbmsManager::build_mysql_url(&cfg);
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(max_conns.max(2))
-                    .acquire_timeout(Duration::from_secs(20))
+                    .acquire_timeout(CONNECT_ACQUIRE_TIMEOUT)
                     .after_connect(|conn, _meta| {
                         Box::pin(async move {
-                            let _ = sqlx::Executor::execute(
+                            if let Err(e) = sqlx::Executor::execute(
                                 &mut *conn,
                                 "SET SESSION net_write_timeout = 3600, SESSION net_read_timeout = 3600, SESSION wait_timeout = 3600",
                             )
-                            .await;
+                            .await
+                            {
+                                crate::commands::log_msg(&format!(
+                                    "[dbms_dump] Peringatan: SET SESSION timeout MySQL ditolak: {}",
+                                    e
+                                ));
+                            }
                             Ok(())
                         })
                     })
@@ -3265,14 +3536,20 @@ impl EnginePool {
                 let url = crate::dbms::DbmsManager::build_pg_url(&cfg);
                 let pool = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(max_conns.max(2))
-                    .acquire_timeout(Duration::from_secs(20))
+                    .acquire_timeout(CONNECT_ACQUIRE_TIMEOUT)
                     .after_connect(|conn, _meta| {
                         Box::pin(async move {
-                            let _ = sqlx::Executor::execute(
+                            if let Err(e) = sqlx::Executor::execute(
                                 &mut *conn,
                                 "SET statement_timeout = 0",
                             )
-                            .await;
+                            .await
+                            {
+                                crate::commands::log_msg(&format!(
+                                    "[dbms_dump] Peringatan: SET statement_timeout PostgreSQL ditolak: {}",
+                                    e
+                                ));
+                            }
                             Ok(())
                         })
                     })
@@ -3341,6 +3618,9 @@ async fn dump_or_resume_one_table(
     drop_table_if_exists: bool,
     range_workers: usize,
     batch_rows: usize,
+    max_stmt_bytes: usize,
+    compress_gzip: bool,
+    global_db_sem: &Arc<Semaphore>,
     existing_ckpt: Option<TableCheckpoint>,
     writer_tx: &mpsc::Sender<WriterCmd>,
     stop_signal: &Arc<AtomicU8>,
@@ -3431,7 +3711,7 @@ async fn dump_or_resume_one_table(
             stop_signal,
             WriterCmd::TableDdl {
                 table_name: table_name.to_string(),
-                bytes: header_and_ddl.into_bytes(),
+                bytes: maybe_compress_bytes(header_and_ddl.into_bytes(), compress_gzip)?,
             },
         )
         .await?;
@@ -3472,42 +3752,82 @@ async fn dump_or_resume_one_table(
                     }
                 };
 
-                let pending_ranges: Vec<RangeCheckpoint> =
+                let mut pending_queue: std::collections::VecDeque<RangeCheckpoint> =
                     ranges.into_iter().filter(|r| !r.completed).collect();
 
-                if pending_ranges.len() <= 1 {
-                    if let Some(r) = pending_ranges.into_iter().next() {
+                if pending_queue.len() <= 1 || range_workers <= 1 {
+                    for r in pending_queue {
+                        let _permit = global_db_sem
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| "Semaphore DB ditutup".to_string())?;
                         stream_mysql_range(
                             pool.clone(),
                             db_name.clone(),
                             table_name.to_string(),
-                            pk_col,
+                            pk_col.clone(),
                             r,
                             writer_tx.clone(),
                             stop_signal.clone(),
                             rows_counter.clone(),
                             batch_rows,
+                            max_stmt_bytes,
+                            compress_gzip,
                         )
                         .await?;
                     }
                 } else {
                     let mut join_set = tokio::task::JoinSet::new();
-                    for r in pending_ranges {
-                        let p = pool.clone();
-                        let db = db_name.clone();
-                        let tbl = table_name.to_string();
-                        let pk = pk_col.clone();
-                        let tx = writer_tx.clone();
-                        let ss = stop_signal.clone();
-                        let rc = rows_counter.clone();
-                        join_set.spawn(async move {
-                            stream_mysql_range(p, db, tbl, pk, r, tx, ss, rc, batch_rows).await
-                        });
+                    let spawn_next = |q: &mut std::collections::VecDeque<RangeCheckpoint>,
+                                      js: &mut tokio::task::JoinSet<Result<u64, String>>| {
+                        if let Some(r) = q.pop_front() {
+                            let p = pool.clone();
+                            let db = db_name.clone();
+                            let tbl = table_name.to_string();
+                            let pk = pk_col.clone();
+                            let tx = writer_tx.clone();
+                            let ss = stop_signal.clone();
+                            let rc = rows_counter.clone();
+                            let sem = global_db_sem.clone();
+                            js.spawn(async move {
+                                let _permit = sem
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| "Semaphore DB ditutup".to_string())?;
+                                if ss.load(Ordering::Relaxed) != STOP_NONE {
+                                    return Err("STOPPED".to_string());
+                                }
+                                stream_mysql_range(
+                                    p,
+                                    db,
+                                    tbl,
+                                    pk,
+                                    r,
+                                    tx,
+                                    ss,
+                                    rc,
+                                    batch_rows,
+                                    max_stmt_bytes,
+                                    compress_gzip,
+                                )
+                                .await
+                            });
+                        }
+                    };
+                    for _ in 0..range_workers {
+                        spawn_next(&mut pending_queue, &mut join_set);
                     }
                     let mut first_err: Option<String> = None;
                     while let Some(res) = join_set.join_next().await {
                         match res {
-                            Ok(Ok(_)) => {}
+                            Ok(Ok(_)) => {
+                                if first_err.is_none()
+                                    && stop_signal.load(Ordering::Relaxed) == STOP_NONE
+                                {
+                                    spawn_next(&mut pending_queue, &mut join_set);
+                                }
+                            }
                             Ok(Err(e)) => {
                                 if first_err.is_none() {
                                     first_err = Some(e.clone());
@@ -3558,40 +3878,79 @@ async fn dump_or_resume_one_table(
                     }
                 };
 
-                let pending_ranges: Vec<RangeCheckpoint> =
+                let mut pending_queue: std::collections::VecDeque<RangeCheckpoint> =
                     ranges.into_iter().filter(|r| !r.completed).collect();
 
-                if pending_ranges.len() <= 1 {
-                    if let Some(r) = pending_ranges.into_iter().next() {
+                if pending_queue.len() <= 1 || range_workers <= 1 {
+                    for r in pending_queue {
+                        let _permit = global_db_sem
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| "Semaphore DB ditutup".to_string())?;
                         stream_pg_range(
                             pool.clone(),
                             table_name.to_string(),
-                            plan,
+                            plan.clone(),
                             r,
                             writer_tx.clone(),
                             stop_signal.clone(),
                             rows_counter.clone(),
                             batch_rows,
+                            max_stmt_bytes,
+                            compress_gzip,
                         )
                         .await?;
                     }
                 } else {
                     let mut join_set = tokio::task::JoinSet::new();
-                    for r in pending_ranges {
-                        let p = pool.clone();
-                        let tbl = table_name.to_string();
-                        let pl = plan.clone();
-                        let tx = writer_tx.clone();
-                        let ss = stop_signal.clone();
-                        let rc = rows_counter.clone();
-                        join_set.spawn(async move {
-                            stream_pg_range(p, tbl, pl, r, tx, ss, rc, batch_rows).await
-                        });
+                    let spawn_next = |q: &mut std::collections::VecDeque<RangeCheckpoint>,
+                                      js: &mut tokio::task::JoinSet<Result<u64, String>>| {
+                        if let Some(r) = q.pop_front() {
+                            let p = pool.clone();
+                            let tbl = table_name.to_string();
+                            let pl = plan.clone();
+                            let tx = writer_tx.clone();
+                            let ss = stop_signal.clone();
+                            let rc = rows_counter.clone();
+                            let sem = global_db_sem.clone();
+                            js.spawn(async move {
+                                let _permit = sem
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| "Semaphore DB ditutup".to_string())?;
+                                if ss.load(Ordering::Relaxed) != STOP_NONE {
+                                    return Err("STOPPED".to_string());
+                                }
+                                stream_pg_range(
+                                    p,
+                                    tbl,
+                                    pl,
+                                    r,
+                                    tx,
+                                    ss,
+                                    rc,
+                                    batch_rows,
+                                    max_stmt_bytes,
+                                    compress_gzip,
+                                )
+                                .await
+                            });
+                        }
+                    };
+                    for _ in 0..range_workers {
+                        spawn_next(&mut pending_queue, &mut join_set);
                     }
                     let mut first_err: Option<String> = None;
                     while let Some(res) = join_set.join_next().await {
                         match res {
-                            Ok(Ok(_)) => {}
+                            Ok(Ok(_)) => {
+                                if first_err.is_none()
+                                    && stop_signal.load(Ordering::Relaxed) == STOP_NONE
+                                {
+                                    spawn_next(&mut pending_queue, &mut join_set);
+                                }
+                            }
                             Ok(Err(e)) => {
                                 if first_err.is_none() {
                                     first_err = Some(e.clone());
@@ -3652,6 +4011,8 @@ async fn dump_or_resume_one_table(
                         stop_signal.clone(),
                         rows_counter.clone(),
                         batch_rows,
+                        max_stmt_bytes,
+                        compress_gzip,
                     )
                     .await?;
                 }
@@ -3678,7 +4039,7 @@ async fn dump_or_resume_one_table(
         stop_signal,
         WriterCmd::TableCompleted {
             table_name: table_name.to_string(),
-            footer_bytes: footer.into_bytes(),
+            footer_bytes: maybe_compress_bytes(footer.into_bytes(), compress_gzip)?,
         },
     )
     .await?;
@@ -3712,18 +4073,23 @@ pub async fn run_streaming_dump(
     }
 
     let concurrency = req.concurrency.unwrap_or(4).clamp(1, 12);
-    let batch_rows = req.batch_rows.unwrap_or(DEFAULT_BATCH_ROWS).clamp(100, 10_000);
+    let batch_rows = req.batch_rows.unwrap_or(DEFAULT_BATCH_ROWS).clamp(100, 20_000);
+    let max_stmt_bytes = req
+        .max_statement_bytes
+        .unwrap_or(DEFAULT_MAX_STATEMENT_BYTES)
+        .clamp(MIN_MAX_STATEMENT_BYTES, MAX_MAX_STATEMENT_BYTES);
     let max_retries = req.auto_retry_count.unwrap_or(DEFAULT_MAX_AUTO_RETRIES);
     let allow_resume = req.resume.unwrap_or(true);
     let total_tables = req.tables.len();
 
-    let estimated_total_rows: u64 = req
-        .tables
+    let mut table_hints = req.tables.clone();
+    let mut estimated_total_rows: u64 = table_hints
         .iter()
         .filter_map(|t| t.estimated_rows)
         .filter(|&c| c > 0)
         .map(|c| c as u64)
         .sum();
+    let mut attempted_row_estimate_refresh = false;
 
     // Normalize output file path if single mode received a directory
     let normalized_output_path = if req.split_mode == "single" && Path::new(&req.output_path).is_dir() {
@@ -3758,10 +4124,11 @@ pub async fn run_streaming_dump(
 
     let start_instant = Instant::now();
     let mut attempt: u32 = 0;
+    let mut total_recoveries: u32 = 0;
 
     crate::commands::log_msg(&format!(
-        "[dbms_dump] start dump_id={} split_mode={} tables={} concurrency={} batch_rows={} gzip={} resume={}",
-        req.dump_id, req.split_mode, total_tables, concurrency, batch_rows, req.compress_gzip, resumed_from_checkpoint
+        "[dbms_dump] start dump_id={} split_mode={} tables={} concurrency={} batch_rows={} max_stmt_bytes={} gzip={} resume={}",
+        req.dump_id, req.split_mode, total_tables, concurrency, batch_rows, max_stmt_bytes, req.compress_gzip, resumed_from_checkpoint
     ));
 
     loop {
@@ -3775,13 +4142,11 @@ pub async fn run_streaming_dump(
             Err(conn_err) => {
                 if attempt < max_retries && stop_signal.load(Ordering::Relaxed) == STOP_NONE {
                     attempt += 1;
-                    let backoff = match attempt {
-                        1 => 2,
-                        2 => 4,
-                        3 => 7,
-                        4 => 11,
-                        _ => 15,
-                    };
+                    let backoff = retry_backoff_secs(attempt);
+                    crate::commands::log_msg(&format!(
+                        "[dbms_dump] resolve_config gagal (attempt={}/{}, tunggu={}s): {}",
+                        attempt, max_retries, backoff, conn_err
+                    ));
                     if let Some(ref cb) = on_progress {
                         cb(DbDumpProgressEvent {
                             dump_id: req.dump_id.clone(),
@@ -3827,7 +4192,7 @@ pub async fn run_streaming_dump(
             }
         };
 
-        let pool_conns = (concurrency * 4 + 4).min(52) as u32;
+        let pool_conns = (concurrency + 4).clamp(4, 32) as u32;
         let (engine_pool, dialect, db_label) =
             match EnginePool::connect(&current_cfg, req.selected_db.as_deref(), pool_conns).await {
                 Ok(res) => res,
@@ -3837,13 +4202,11 @@ pub async fn run_streaming_dump(
                         && stop_signal.load(Ordering::Relaxed) == STOP_NONE
                     {
                         attempt += 1;
-                        let backoff = match attempt {
-                            1 => 2,
-                            2 => 4,
-                            3 => 7,
-                            4 => 11,
-                            _ => 15,
-                        };
+                        let backoff = retry_backoff_secs(attempt);
+                        crate::commands::log_msg(&format!(
+                            "[dbms_dump] connect gagal (attempt={}/{}, tunggu={}s): {}",
+                            attempt, max_retries, backoff, pool_err
+                        ));
                         if let Some(ref cb) = on_progress {
                             cb(DbDumpProgressEvent {
                                 dump_id: req.dump_id.clone(),
@@ -3888,6 +4251,35 @@ pub async fn run_streaming_dump(
                     }
                 }
             };
+
+        if !attempted_row_estimate_refresh
+            && req.include_data
+            && table_hints.iter().any(|t| t.estimated_rows.unwrap_or(0) <= 0)
+        {
+            attempted_row_estimate_refresh = true;
+            if let Err(e) = refresh_missing_estimated_rows(
+                &engine_pool,
+                dialect,
+                &mut table_hints,
+                &stop_signal,
+            )
+            .await
+            {
+                if e == "STOPPED" {
+                    break;
+                }
+            }
+            estimated_total_rows = table_hints
+                .iter()
+                .filter_map(|t| t.estimated_rows)
+                .filter(|&c| c > 0)
+                .map(|c| c as u64)
+                .sum();
+            crate::commands::log_msg(&format!(
+                "[dbms_dump] estimasi baris diperbarui (dump_id={}, estimated_total_rows={})",
+                req.dump_id, estimated_total_rows
+            ));
+        }
 
         // Load or create fresh checkpoint manifest for this attempt
         let manifest_data = load_checkpoint_manifest(&ckpt_path).unwrap_or_else(|| {
@@ -4000,13 +4392,7 @@ pub async fn run_streaming_dump(
                     };
                     let cur_tbl = lbl_c.lock().clone();
 
-                    let pct = if estimated_total_rows > 0 && inc_data {
-                        let row_pct = ((rows as f64 / estimated_total_rows as f64) * 95.0) as u8;
-                        let tbl_pct = ((comp as f64 / total_tables as f64) * 95.0) as u8;
-                        row_pct.max(tbl_pct).min(99)
-                    } else {
-                        (((comp as f64 / total_tables as f64) * 95.0) as u8).min(99)
-                    };
+                    let pct = calc_dump_percent(rows, estimated_total_rows, comp, total_tables, inc_data);
 
                     cb_clone(DbDumpProgressEvent {
                         dump_id: dump_id.clone(),
@@ -4039,6 +4425,11 @@ pub async fn run_streaming_dump(
         };
 
         let files_created_shared = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let global_db_sem = Arc::new(Semaphore::new(if dialect == SqlDialect::Sqlite {
+            1
+        } else {
+            concurrency
+        }));
 
         let attempt_res: Result<(), String> = if req.split_mode == "per_table" {
             let out_dir = PathBuf::from(&normalized_output_path);
@@ -4046,7 +4437,7 @@ pub async fn run_streaming_dump(
                 format!("Gagal membuat direktori output '{}': {}", out_dir.display(), e)
             })?;
 
-            let mut sorted_tables = req.tables.clone();
+            let mut sorted_tables = table_hints.clone();
             sorted_tables.sort_by(|a, b| {
                 b.estimated_rows
                     .unwrap_or(0)
@@ -4060,16 +4451,6 @@ pub async fn run_streaming_dump(
             }
             .max(1);
 
-            let per_table_range_workers = if dialect == SqlDialect::Sqlite {
-                1
-            } else if total_tables == 1 {
-                concurrency
-            } else if total_tables == 2 && concurrency >= 4 {
-                concurrency / 2
-            } else {
-                1
-            };
-
             let sem = Arc::new(Semaphore::new(effective_table_workers));
             let mut worker_set = tokio::task::JoinSet::new();
             let safe_db = sanitize_filename_part(&db_label);
@@ -4080,10 +4461,10 @@ pub async fn run_streaming_dump(
                 let tbl_name = tbl_hint.name;
                 let table_range_workers = if dialect == SqlDialect::Sqlite {
                     1
-                } else if per_table_range_workers > 1 {
-                    per_table_range_workers
-                } else if tbl_est_rows >= 100_000 && concurrency >= 4 {
-                    (concurrency / 2).clamp(2, 4)
+                } else if total_tables == 1 || tbl_est_rows >= 100_000 {
+                    concurrency
+                } else if total_tables == 2 && concurrency >= 2 {
+                    (concurrency / 2).max(1)
                 } else {
                     1
                 };
@@ -4128,6 +4509,7 @@ pub async fn run_streaming_dump(
                 let drop_if = req.drop_table_if_exists;
                 let dis_fk = req.disable_fk_checks;
                 let gzip = req.compress_gzip;
+                let db_sem = global_db_sem.clone();
 
                 worker_set.spawn(async move {
                     let _permit = permit;
@@ -4150,7 +4532,6 @@ pub async fn run_streaming_dump(
                     let (writer_tx, writer_join) = spawn_checkpointed_writer(
                         file_path.clone(),
                         resume_len,
-                        gzip,
                         bc,
                         mf,
                         cp,
@@ -4169,6 +4550,9 @@ pub async fn run_streaming_dump(
                         drop_if,
                         table_range_workers,
                         batch_rows,
+                        max_stmt_bytes,
+                        gzip,
+                        &db_sem,
                         valid_existing_tc,
                         &writer_tx,
                         &ss,
@@ -4265,7 +4649,6 @@ pub async fn run_streaming_dump(
             let (writer_tx, writer_join) = spawn_checkpointed_writer(
                 out_file.clone(),
                 resume_len,
-                req.compress_gzip,
                 bytes_counter.clone(),
                 manifest.clone(),
                 ckpt_path.clone(),
@@ -4290,13 +4673,13 @@ pub async fn run_streaming_dump(
                         &writer_tx,
                         &stop_signal,
                         WriterCmd::GlobalPreamble {
-                            bytes: preamble.into_bytes(),
+                            bytes: maybe_compress_bytes(preamble.into_bytes(), req.compress_gzip)?,
                         },
                     )
                     .await?;
                 }
 
-                for tbl_hint in &req.tables {
+                for tbl_hint in &table_hints {
                     if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
                         return Err("STOPPED".to_string());
                     }
@@ -4328,6 +4711,9 @@ pub async fn run_streaming_dump(
                         req.drop_table_if_exists,
                         range_workers,
                         batch_rows,
+                        max_stmt_bytes,
+                        req.compress_gzip,
+                        &global_db_sem,
                         existing_tc,
                         &writer_tx,
                         &stop_signal,
@@ -4343,7 +4729,7 @@ pub async fn run_streaming_dump(
                     &writer_tx,
                     &stop_signal,
                     WriterCmd::RawBytes {
-                        bytes: postamble.into_bytes(),
+                        bytes: maybe_compress_bytes(postamble.into_bytes(), req.compress_gzip)?,
                     },
                 )
                 .await?;
@@ -4416,10 +4802,10 @@ pub async fn run_streaming_dump(
                         can_resume: false,
                         output_path: normalized_output_path.clone(),
                         message: format!(
-                            "Selesai! {} tabel ({} baris) diekspor dalam {:.2}s",
+                            "Selesai! {} tabel ({} baris) diekspor dalam {}",
                             total_tables,
                             total_rows,
-                            elapsed_ms as f64 / 1000.0
+                            format_duration_id(elapsed_ms)
                         ),
                     });
                 }
@@ -4449,51 +4835,79 @@ pub async fn run_streaming_dump(
                     break;
                 }
 
-                if !is_non_retriable_error(&err) && attempt < max_retries {
-                    attempt += 1;
-                    let backoff = match attempt {
-                        1 => 2,
-                        2 => 4,
-                        3 => 7,
-                        4 => 11,
-                        _ => 15,
-                    };
-                    let comp = completed_tables.load(Ordering::Relaxed);
-                    let pct = if estimated_total_rows > 0 && req.include_data {
-                        (((total_rows as f64 / estimated_total_rows as f64) * 95.0) as u8).min(99)
-                    } else {
-                        (((comp as f64 / total_tables as f64) * 95.0) as u8).min(99)
-                    };
+                if !is_non_retriable_error(&err) {
+                    let delta_rows = total_rows.saturating_sub(prior_rows);
+                    let made_progress = delta_rows > 0;
+                    let can_progress_retry =
+                        made_progress && total_recoveries < MAX_TOTAL_PROGRESS_RETRIES;
 
-                    if let Some(ref cb) = on_progress {
-                        cb(DbDumpProgressEvent {
-                            dump_id: req.dump_id.clone(),
-                            current_table: String::new(),
-                            completed_tables: comp,
-                            total_tables,
-                            dumped_rows: total_rows,
-                            estimated_total_rows,
-                            bytes_written,
-                            elapsed_ms,
-                            rows_per_sec: 0,
-                            percent: pct,
-                            status: "reconnecting".to_string(),
-                            retry_attempt: attempt,
+                    if can_progress_retry || attempt < max_retries {
+                        let backoff = if can_progress_retry {
+                            attempt = 0;
+                            total_recoveries += 1;
+                            1
+                        } else {
+                            attempt += 1;
+                            retry_backoff_secs(attempt)
+                        };
+                        crate::commands::log_msg(&format!(
+                            "[dbms_dump] menjadwalkan retry (dump_id={}, progress=+{}, attempt={}/{}, recoveries={}/{}, tunggu={}s)",
+                            req.dump_id,
+                            delta_rows,
+                            attempt,
                             max_retries,
-                            can_resume: true,
-                            output_path: normalized_output_path.clone(),
-                            message: format!(
-                                "Koneksi terputus di {} baris — menyambung ulang ({}/{}) dalam {} dtk...",
-                                total_rows, attempt, max_retries, backoff
-                            ),
-                        });
-                    }
+                            total_recoveries,
+                            MAX_TOTAL_PROGRESS_RETRIES,
+                            backoff
+                        ));
+                        let comp = completed_tables.load(Ordering::Relaxed);
+                        let pct = calc_dump_percent(
+                            total_rows,
+                            estimated_total_rows,
+                            comp,
+                            total_tables,
+                            req.include_data,
+                        );
 
-                    if !sleep_with_stop_check(backoff, &stop_signal).await {
-                        break;
+                        if let Some(ref cb) = on_progress {
+                            let msg = if can_progress_retry {
+                                format!(
+                                    "Koneksi terputus di {} baris — progres tersimpan, menyambung ulang cepat (recovery {}/{}) dalam {} dtk...",
+                                    total_rows, total_recoveries, MAX_TOTAL_PROGRESS_RETRIES, backoff
+                                )
+                            } else {
+                                format!(
+                                    "Koneksi terputus di {} baris — menyambung ulang ({}/{}) dalam {} dtk...",
+                                    total_rows, attempt, max_retries, backoff
+                                )
+                            };
+                            cb(DbDumpProgressEvent {
+                                dump_id: req.dump_id.clone(),
+                                current_table: String::new(),
+                                completed_tables: comp,
+                                total_tables,
+                                dumped_rows: total_rows,
+                                estimated_total_rows,
+                                bytes_written,
+                                elapsed_ms,
+                                rows_per_sec: 0,
+                                percent: pct,
+                                status: "reconnecting".to_string(),
+                                retry_attempt: if can_progress_retry { 1 } else { attempt },
+                                max_retries,
+                                can_resume: true,
+                                output_path: normalized_output_path.clone(),
+                                message: msg,
+                            });
+                        }
+
+                        if !sleep_with_stop_check(backoff, &stop_signal).await {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
-                } else {
+                }
+                {
                     emit_terminal_failure(
                         &on_progress,
                         &req.dump_id,
@@ -4551,11 +4965,13 @@ pub async fn run_streaming_dump(
         }
         Err("CANCELLED: Proses dump dibatalkan oleh pengguna.".to_string())
     } else {
-        let pct = if estimated_total_rows > 0 && req.include_data {
-            (((ckpt_info.saved_rows as f64 / estimated_total_rows as f64) * 95.0) as u8).min(99)
-        } else {
-            (((ckpt_info.completed_tables as f64 / total_tables as f64) * 95.0) as u8).min(99)
-        };
+        let pct = calc_dump_percent(
+            ckpt_info.saved_rows,
+            estimated_total_rows,
+            ckpt_info.completed_tables,
+            total_tables,
+            req.include_data,
+        );
 
         if let Some(ref cb) = on_progress {
             cb(DbDumpProgressEvent {
@@ -4582,6 +4998,204 @@ pub async fn run_streaming_dump(
         }
         Err("PAUSED: Proses dump dijeda, checkpoint tersimpan.".to_string())
     }
+}
+
+fn format_duration_id(ms: u64) -> String {
+    if ms < 59_995 {
+        return format!("{:.2}d", ms as f64 / 1000.0);
+    }
+    let total_sec = (ms + 5) / 1000;
+    let h = total_sec / 3600;
+    let m = (total_sec % 3600) / 60;
+    let s = total_sec % 60;
+    if h > 0 {
+        format!("{}j {}m {}d", h, m, s)
+    } else {
+        format!("{}m {}d", m, s)
+    }
+}
+
+fn calc_dump_percent(
+    rows: u64,
+    estimated_total_rows: u64,
+    completed_tables: usize,
+    total_tables: usize,
+    include_data: bool,
+) -> u8 {
+    let tbl_pct = if total_tables > 0 {
+        ((completed_tables as f64 / total_tables as f64) * 95.0) as u8
+    } else {
+        0
+    };
+    if estimated_total_rows > 0 && include_data {
+        let row_pct = ((rows as f64 / estimated_total_rows as f64) * 95.0) as u8;
+        row_pct.max(tbl_pct).min(99)
+    } else {
+        tbl_pct.min(99)
+    }
+}
+
+async fn refresh_missing_estimated_rows(
+    engine_pool: &EnginePool,
+    _dialect: SqlDialect,
+    table_hints: &mut [DbTableDumpHint],
+    stop_signal: &Arc<AtomicU8>,
+) -> Result<(), String> {
+    if !table_hints.iter().any(|t| t.estimated_rows.unwrap_or(0) <= 0) {
+        return Ok(());
+    }
+
+    match engine_pool {
+        EnginePool::MySql { pool, db_name } => {
+            let db_opt = db_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let res = await_with_stop(
+                stop_signal,
+                META_QUERY_TIMEOUT,
+                "membaca estimasi jumlah baris tabel",
+                async {
+                    let rows = if let Some(db) = db_opt {
+                        sqlx::query(
+                            "SELECT TABLE_NAME, TABLE_ROWS FROM information_schema.TABLES WHERE LOWER(TABLE_SCHEMA) = LOWER(?)",
+                        )
+                        .bind(db)
+                        .fetch_all(pool)
+                        .await
+                    } else {
+                        sqlx::query(
+                            "SELECT TABLE_NAME, TABLE_ROWS FROM information_schema.TABLES WHERE LOWER(TABLE_SCHEMA) = LOWER(DATABASE())",
+                        )
+                        .fetch_all(pool)
+                        .await
+                    };
+                    rows.map_err(|e| format!("Estimasi TABLE_ROWS gagal: {}", e))
+                },
+            )
+            .await;
+
+            match res {
+                Ok(rows) => {
+                    let mut est_map: HashMap<String, i64> = HashMap::new();
+                    for r in rows {
+                        let name: String = r
+                            .try_get::<String, _>(0)
+                            .or_else(|_| {
+                                r.try_get::<Vec<u8>, _>(0)
+                                    .map(|b| String::from_utf8_lossy(&b).to_string())
+                            })
+                            .unwrap_or_default();
+                        let count = r
+                            .try_get::<Option<u64>, _>(1)
+                            .ok()
+                            .flatten()
+                            .map(|v| v.min(i64::MAX as u64) as i64)
+                            .or_else(|| r.try_get::<Option<i64>, _>(1).ok().flatten())
+                            .or_else(|| {
+                                r.try_get::<Option<String>, _>(1)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    .map(|v| v.min(i64::MAX as u64) as i64)
+                            })
+                            .filter(|&v| v > 0);
+                        if !name.is_empty() {
+                            if let Some(c) = count {
+                                est_map.insert(name, c);
+                            }
+                        }
+                    }
+                    for hint in table_hints.iter_mut() {
+                        if hint.estimated_rows.unwrap_or(0) <= 0 {
+                            if let Some(&c) = est_map.get(&hint.name) {
+                                hint.estimated_rows = Some(c);
+                            }
+                        }
+                    }
+                }
+                Err(e) if e == "STOPPED" => return Err(e),
+                Err(e) => {
+                    crate::commands::log_msg(&format!(
+                        "[dbms_dump] gagal membaca estimasi TABLE_ROWS MySQL: {}",
+                        e
+                    ));
+                }
+            }
+        }
+        EnginePool::Postgres { pool } => {
+            let res = await_with_stop(
+                stop_signal,
+                META_QUERY_TIMEOUT,
+                "membaca estimasi jumlah baris tabel PostgreSQL",
+                async {
+                    sqlx::query_as::<_, (String, i64)>(
+                        "SELECT c.relname, c.reltuples::bigint
+                         FROM pg_class c
+                         JOIN pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = ANY(current_schemas(false))
+                           AND c.relkind IN ('r', 'p', 'm')
+                           AND c.reltuples > 0
+                         ORDER BY array_position(current_schemas(false), n.nspname) ASC",
+                    )
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|e| format!("Estimasi reltuples gagal: {}", e))
+                },
+            )
+            .await;
+
+            match res {
+                Ok(rows) => {
+                    let mut est_map: HashMap<String, i64> = HashMap::new();
+                    for (name, count) in rows {
+                        est_map.entry(name).or_insert(count);
+                    }
+                    for hint in table_hints.iter_mut() {
+                        if hint.estimated_rows.unwrap_or(0) <= 0 {
+                            if let Some(&c) = est_map.get(&hint.name) {
+                                hint.estimated_rows = Some(c);
+                            }
+                        }
+                    }
+                }
+                Err(e) if e == "STOPPED" => return Err(e),
+                Err(e) => {
+                    crate::commands::log_msg(&format!(
+                        "[dbms_dump] gagal membaca estimasi reltuples PG: {}",
+                        e
+                    ));
+                }
+            }
+        }
+        EnginePool::Sqlite { pool } => {
+            for hint in table_hints.iter_mut() {
+                if hint.estimated_rows.unwrap_or(0) > 0 {
+                    continue;
+                }
+                let sql = format!(
+                    "SELECT MAX(_rowid_) FROM {}",
+                    SqlDialect::Sqlite.quote_ident(&hint.name)
+                );
+                let res = await_with_stop(
+                    stop_signal,
+                    META_QUERY_TIMEOUT,
+                    "membaca estimasi baris SQLite",
+                    async {
+                        sqlx::query_scalar::<_, Option<i64>>(&sql)
+                            .fetch_one(pool)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                )
+                .await;
+                match res {
+                    Ok(Some(est)) if est > 0 => hint.estimated_rows = Some(est),
+                    Err(e) if e == "STOPPED" => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 async fn sleep_with_stop_check(seconds: u64, stop_signal: &Arc<AtomicU8>) -> bool {
@@ -4611,13 +5225,13 @@ fn emit_terminal_failure(
     if let Some(ref cb) = on_progress {
         let info = inspect_checkpoint_on_disk(output_path);
         let has_ckpt = ckpt_path.exists() && (info.saved_bytes > 0 || info.completed_tables > 0);
-        let pct = if estimated_total_rows > 0 && info.saved_rows > 0 {
-            (((info.saved_rows as f64 / estimated_total_rows as f64) * 95.0) as u8).min(99)
-        } else if total_tables > 0 {
-            (((info.completed_tables as f64 / total_tables as f64) * 95.0) as u8).min(99)
-        } else {
-            0
-        };
+        let pct = calc_dump_percent(
+            info.saved_rows,
+            estimated_total_rows,
+            info.completed_tables,
+            total_tables,
+            info.saved_rows > 0,
+        );
 
         cb(DbDumpProgressEvent {
             dump_id: dump_id.to_string(),
@@ -4782,6 +5396,7 @@ mod tests {
             compress_gzip: true,
             concurrency: Some(1),
             batch_rows: Some(200),
+            max_statement_bytes: None,
             resume: Some(true),
             auto_retry_count: Some(1),
         };
@@ -4887,6 +5502,7 @@ mod tests {
             compress_gzip: true,
             concurrency: Some(1),
             batch_rows: Some(500),
+            max_statement_bytes: None,
             resume: Some(true),
             auto_retry_count: Some(2),
         };
@@ -5182,6 +5798,7 @@ mod tests {
             compress_gzip: false,
             concurrency: Some(2),
             batch_rows: Some(300),
+            max_statement_bytes: None,
             resume: Some(true),
             auto_retry_count: Some(1),
         };
@@ -5234,6 +5851,174 @@ mod tests {
         assert_eq!(restored_bin_count, 1500);
 
         restore_pool.close().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn fast_formatters_match_expected_sql_and_chrono_output() {
+        let mut s = String::new();
+        write_mysql_escaped_str("hello\0world\nline\r'quote'\\slash\x1aend", &mut s);
+        assert_eq!(s, "'hello\\0world\\nline\\r\\'quote\\'\\\\slash\\Zend'");
+
+        s.clear();
+        write_mysql_escaped_str("bahasa Indonesia: café & 漢字", &mut s);
+        assert_eq!(s, "'bahasa Indonesia: café & 漢字'");
+
+        s.clear();
+        write_ansi_escaped_str("a'b\0c'd", true, &mut s);
+        assert_eq!(s, "'a''bc''d'");
+
+        s.clear();
+        write_ansi_escaped_str("a'b\0c'd", false, &mut s);
+        assert_eq!(s, "'a''b\0c''d'");
+
+        s.clear();
+        write_hex_mysql_sqlite(&[0x00, 0x0a, 0xff, 0x42], &mut s);
+        assert_eq!(s, "X'000AFF42'");
+
+        s.clear();
+        write_hex_postgres(&[0x00, 0x0a, 0xff, 0x42], &mut s);
+        assert_eq!(s, "'\\x000aff42'::bytea");
+
+        for ns in [0u32, 500_000_000, 123_000_000, 123_400_000, 123_456_000, 123_456_789] {
+            let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+            let t = chrono::NaiveTime::from_hms_nano_opt(9, 5, 7, ns).unwrap();
+            let dt = chrono::NaiveDateTime::new(d, t);
+            s.clear();
+            write_naive_datetime(dt, &mut s, false);
+            assert_eq!(s, format!("'{}'", dt.format("%Y-%m-%d %H:%M:%S%.f")));
+        }
+    }
+
+    #[test]
+    fn dynamic_int_ranges_split_large_tables_into_disjoint_work_stealing_chunks() {
+        let ranges = create_int_pk_range_checkpoints(1, 27_000_000, 4);
+        assert_eq!(ranges.len(), 32);
+        assert!(ranges[0].lower_inclusive.is_none());
+        assert!(ranges.last().unwrap().upper_exclusive.is_none());
+        for w in ranges.windows(2) {
+            assert_eq!(w[0].upper_exclusive, w[1].lower_inclusive);
+        }
+    }
+
+    #[test]
+    fn multi_member_gzip_round_trips_losslessly() {
+        let mut combined = Vec::new();
+        let parts = [
+            "CREATE TABLE t (id INT);\n",
+            "INSERT INTO t VALUES (1), (2), (3);\n",
+            "COMMIT;\n",
+        ];
+        for p in parts {
+            combined.extend_from_slice(&maybe_compress_bytes(p.as_bytes().to_vec(), true).unwrap());
+        }
+        let mut decoder = MultiGzDecoder::new(&combined[..]);
+        let mut decoded = String::new();
+        decoder.read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, parts.concat());
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded_and_faster() {
+        assert_eq!(retry_backoff_secs(1), 1);
+        assert_eq!(retry_backoff_secs(2), 2);
+        assert_eq!(retry_backoff_secs(3), 3);
+        assert_eq!(retry_backoff_secs(4), 5);
+        assert_eq!(retry_backoff_secs(5), 8);
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_in_flight_chunk_task() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        struct SetTrueOnDrop(Arc<AtomicBool>);
+        impl Drop for SetTrueOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        {
+            let mut guard = AbortOnDrop::new();
+            guard.replace(tokio::spawn(async move {
+                let _marker = SetTrueOnDrop(flag);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            }));
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..20 {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(cancelled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn format_duration_id_formats_hours_minutes_and_seconds() {
+        assert_eq!(format_duration_id(4_250), "4.25d");
+        assert_eq!(format_duration_id(59_999), "1m 0d");
+        assert_eq!(format_duration_id(60_000), "1m 0d");
+        assert_eq!(format_duration_id(125_000), "2m 5d");
+        assert_eq!(format_duration_id(3_665_000), "1j 1m 5d");
+    }
+
+    #[test]
+    fn calc_dump_percent_tracks_rows_and_clamps_safely() {
+        assert_eq!(calc_dump_percent(3_000_000, 27_000_000, 0, 1, true), 10);
+        assert_eq!(calc_dump_percent(27_000_000, 27_000_000, 0, 1, true), 95);
+        assert_eq!(calc_dump_percent(35_000_000, 27_000_000, 0, 1, true), 99);
+        assert_eq!(calc_dump_percent(3_000_000, 0, 0, 1, true), 0);
+        assert_eq!(calc_dump_percent(0, 0, 1, 2, true), 47);
+    }
+
+    #[tokio::test]
+    async fn refresh_missing_estimated_rows_populates_sqlite_hints() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("boba_est_rows_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_file = temp_dir.join("est.sqlite");
+
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_file)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        sqlx::query("CREATE TABLE big_tbl (id INTEGER PRIMARY KEY, val TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        for i in 1..=250i64 {
+            sqlx::query("INSERT INTO big_tbl (id, val) VALUES (?, 'x')")
+                .bind(i)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let engine_pool = EnginePool::Sqlite { pool: pool.clone() };
+        let mut hints = vec![DbTableDumpHint {
+            name: "big_tbl".to_string(),
+            estimated_rows: None,
+        }];
+        refresh_missing_estimated_rows(
+            &engine_pool,
+            SqlDialect::Sqlite,
+            &mut hints,
+            &Arc::new(AtomicU8::new(STOP_NONE)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(hints[0].estimated_rows, Some(250));
+        pool.close().await;
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

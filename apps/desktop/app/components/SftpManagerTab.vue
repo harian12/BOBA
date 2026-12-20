@@ -1436,12 +1436,12 @@
 
           <button
             v-show="!isQueueCollapsed"
-            @click="tauriBridge.openLogFile()"
+            @click="logViewerStore.open({ initialFilter: 'all', title: 'Log Aplikasi & Transfer BOBA' })"
             class="text-[10px] text-sky-400 hover:text-sky-200 bg-[#162033] border border-sky-900/50 px-2 py-0.5 rounded transition flex items-center space-x-1"
-            title="Buka file log transfer BOBA (%APPDATA%\boba\boba.log)"
+            title="Lihat log aktivitas & error BOBA langsung di aplikasi"
           >
             <span>📄</span>
-            <span>File Log</span>
+            <span>Lihat Log</span>
           </button>
 
           <!-- Tombol Batalkan Semua saat di tab Proses/Antrean dan ada transfer berjalan -->
@@ -2190,6 +2190,7 @@ import { useTransferQueueStore } from '../stores/transferQueueStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
 import { useVaultStore } from '../stores/vaultStore.js';
 import { useDialogStore } from '../stores/dialogStore.js';
+import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useAiAgentStore } from '../stores/aiAgentStore.js';
 
 const props = defineProps<{ tab: ActiveTab }>();
@@ -2198,6 +2199,7 @@ const queueStore = useTransferQueueStore();
 const sessionStore = useSessionStore();
 const vaultStore = useVaultStore();
 const dialogStore = useDialogStore();
+const logViewerStore = useLogViewerStore();
 const aiStore = useAiAgentStore();
 
 // Local Files State & History

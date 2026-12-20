@@ -221,6 +221,37 @@
               <option :value="4">4x (Cepat)</option>
               <option :value="6">6x (Turbo)</option>
               <option :value="8">8x (Maks)</option>
+              <option :value="12">12x (Ekstrem)</option>
+            </select>
+          </div>
+          <div class="flex items-center justify-between bg-boba-950/60 px-2.5 py-1.5 rounded-lg border border-boba-800/80">
+            <span class="text-slate-300 flex items-center space-x-1.5" title="Jumlah baris per satu perintah INSERT INTO ... VALUES">
+              <Icon icon="lucide:list-plus" class="w-3.5 h-3.5 text-emerald-400" />
+              <span>Batch Rows:</span>
+            </span>
+            <select
+              v-model.number="batchRows"
+              class="bg-boba-900 border border-boba-700 rounded px-2 py-0.5 text-[11px] font-mono text-emerald-300 focus:outline-none focus:border-sky-500"
+            >
+              <option :value="1000">1.000</option>
+              <option :value="2000">2.000 (Default)</option>
+              <option :value="5000">5.000 (Cepat)</option>
+              <option :value="10000">10.000 (Turbo)</option>
+            </select>
+          </div>
+          <div class="flex items-center justify-between bg-boba-950/60 px-2.5 py-1.5 rounded-lg border border-boba-800/80">
+            <span class="text-slate-300 flex items-center space-x-1.5" title="Batas ukuran per perintah INSERT (pastikan di bawah max_allowed_packet server tujuan)">
+              <Icon icon="lucide:file-code" class="w-3.5 h-3.5 text-amber-400" />
+              <span>Max INSERT:</span>
+            </span>
+            <select
+              v-model.number="maxStatementMb"
+              class="bg-boba-900 border border-boba-700 rounded px-2 py-0.5 text-[11px] font-mono text-amber-300 focus:outline-none focus:border-sky-500"
+            >
+              <option :value="1">1 MB (Aman)</option>
+              <option :value="2">2 MB (Default)</option>
+              <option :value="4">4 MB (Cepat)</option>
+              <option :value="8">8 MB (Turbo)</option>
             </select>
           </div>
         </div>
@@ -324,6 +355,16 @@
             Tutup
           </button>
 
+          <button
+            type="button"
+            @click="logViewerStore.open({ initialFilter: 'dump', title: 'Log Aktivitas & Error Dump' })"
+            class="px-2.5 py-1.5 bg-boba-950 hover:bg-boba-800 border border-boba-800 text-slate-300 hover:text-sky-300 rounded-lg text-xs transition flex items-center space-x-1"
+            title="Lihat log error & diagnostik dump di dalam BOBA"
+          >
+            <Icon icon="lucide:scroll-text" class="w-3.5 h-3.5 text-sky-400" />
+            <span>Log</span>
+          </button>
+
           <label class="flex items-center space-x-1.5 text-[11px] text-slate-400 cursor-pointer hover:text-slate-200">
             <input
               v-model="revealWhenDone"
@@ -372,6 +413,7 @@ import { ref, computed, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
+import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { quoteIdent, sqlLiteral } from '../utils/dbmsSql.js';
 import type { DbConnectionConfig, DbTableMeta } from '../types/index.js';
@@ -390,6 +432,7 @@ const emit = defineEmits<{
 
 const dialogStore = useDialogStore();
 const dumpQueueStore = useDbDumpQueueStore();
+const logViewerStore = useLogViewerStore();
 
 const fileSplitMode = ref<'single' | 'per_table'>('per_table');
 const dumpScope = ref<'both' | 'structure' | 'data'>('both');
@@ -397,6 +440,8 @@ const dropTableIfExists = ref(true);
 const disableFkChecks = ref(true);
 const compressGzip = ref(false);
 const concurrency = ref<number>(4);
+const batchRows = ref<number>(2000);
+const maxStatementMb = ref<number>(2);
 const revealWhenDone = ref(false);
 const sortByLargest = ref(true);
 
@@ -580,7 +625,8 @@ async function executeExportDump() {
       disableFkChecks: disableFkChecks.value,
       compressGzip: compressGzip.value,
       concurrency: isSqlite.value ? 1 : concurrency.value,
-      batchRows: 2000,
+      batchRows: batchRows.value,
+      maxStatementBytes: maxStatementMb.value * 1024 * 1024,
       resume: true,
       autoRetryCount: 5,
     },

@@ -1270,6 +1270,16 @@ pub fn open_log_file() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFileContent {
+    pub path: String,
+    pub content: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub exists: bool,
+}
+
 #[tauri::command]
 pub async fn read_recent_logs() -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
@@ -1284,6 +1294,65 @@ pub async fn read_recent_logs() -> Result<String, String> {
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).map_err(|e| format!("Gagal membaca log: {}", e))?;
         Ok(String::from_utf8_lossy(&buf).to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_log_file_tail(
+    path: Option<String>,
+    max_bytes: Option<u64>,
+) -> Result<LogFileContent, String> {
+    let default_path = get_app_log_path()?;
+    let target_path = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            let lower = custom.to_ascii_lowercase();
+            if !lower.ends_with(".log") && !lower.ends_with(".log.1") {
+                return Err("Hanya file log (.log / .log.1) yang dapat dibuka di viewer ini.".to_string());
+            }
+            custom.to_string()
+        }
+        None => default_path,
+    };
+    let tail_limit = max_bytes.unwrap_or(300 * 1024).clamp(4 * 1024, 2 * 1024 * 1024);
+
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let p = std::path::Path::new(&target_path);
+        if !p.exists() {
+            return Ok(LogFileContent {
+                path: target_path,
+                content: String::new(),
+                total_bytes: 0,
+                truncated: false,
+                exists: false,
+            });
+        }
+        let mut f = std::fs::File::open(p).map_err(|e| format!("Gagal membuka file log: {}", e))?;
+        let total_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let truncated = total_bytes > tail_limit;
+        if truncated {
+            let _ = f.seek(SeekFrom::Start(total_bytes - tail_limit));
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)
+            .map_err(|e| format!("Gagal membaca file log: {}", e))?;
+        let slice = if truncated {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(idx) if idx + 1 < buf.len() => &buf[idx + 1..],
+                _ => &buf[..],
+            }
+        } else {
+            &buf[..]
+        };
+        Ok(LogFileContent {
+            path: target_path,
+            content: String::from_utf8_lossy(slice).to_string(),
+            total_bytes,
+            truncated,
+            exists: true,
+        })
     })
     .await
     .map_err(|e| e.to_string())?

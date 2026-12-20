@@ -113,6 +113,14 @@
                 <span>{{ dumpQueueStore.hasRunningJobs ? `Bg (${dumpQueueStore.overallPercent}%)` : 'Riwayat' }}</span>
               </button>
               <button
+                @click="logViewerStore.open({ initialFilter: 'error', title: 'Log Error & Dump BOBA' })"
+                class="text-[10px] text-slate-400 hover:text-rose-300 flex items-center space-x-1 font-sans font-medium hover:underline transition"
+                title="Lihat Log Error & Diagnostik Dump/Import di dalam BOBA"
+              >
+                <Icon icon="lucide:scroll-text" class="w-3 h-3" />
+                <span>Log</span>
+              </button>
+              <button
                 v-if="engine !== 'redis' && engine !== 'mongodb'"
                 @click="openDatabaseDumpModal()"
                 class="text-[10px] text-sky-400 hover:text-sky-300 flex items-center space-x-1 font-sans font-medium hover:underline transition"
@@ -2665,6 +2673,7 @@ import { tauriBridge } from '../services/tauriBridge.js';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { useDbmsStore } from '../stores/dbmsStore.js';
 import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
+import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
 import { quoteIdent, sqlLiteral, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery } from '../utils/dbmsSql.js';
 import DataImporterModal from './DataImporterModal.vue';
@@ -3137,6 +3146,7 @@ const isImporterOpen = ref(false);
 const isDumpModalOpen = ref(false);
 const dumpInitialTable = ref<string | undefined>(undefined);
 const dumpQueueStore = useDbDumpQueueStore();
+const logViewerStore = useLogViewerStore();
 
 async function openDatabaseDumpModal(tblName?: string) {
   if (props.tab.dbConnection) {
