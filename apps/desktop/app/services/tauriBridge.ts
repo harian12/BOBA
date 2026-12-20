@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
+import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbImportRequest, DbImportProgressEvent, CsvImportPreview, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
 
 export const tauriBridge = {
   async getAppDataDir(): Promise<string> {
@@ -125,6 +125,24 @@ export const tauriBridge = {
 
   async dbmsCancelDump(dumpId: string): Promise<boolean> {
     return await invoke('dbms_cancel_dump', { dumpId });
+  },
+
+  async dbmsImportStart(config: DbConnectionConfig, request: DbImportRequest): Promise<void> {
+    return await invoke('dbms_import_start', { config, request });
+  },
+
+  async dbmsImportPreviewCsv(filePath: string, delimiter?: string): Promise<CsvImportPreview> {
+    return await invoke('dbms_import_preview_csv', { filePath, delimiter: delimiter || null });
+  },
+
+  async dbmsImportStop(importId: string, cancel: boolean): Promise<boolean> {
+    return await invoke('dbms_import_stop', { importId, cancel });
+  },
+
+  onDbmsImportProgress(callback: (payload: DbImportProgressEvent) => void): Promise<UnlistenFn> {
+    return listen('dbms-import-progress', (event) => {
+      callback(event.payload as DbImportProgressEvent);
+    });
   },
 
   async dbmsListDumpJobs(): Promise<DbDumpJobInfo[]> {

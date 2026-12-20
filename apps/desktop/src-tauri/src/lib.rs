@@ -2,6 +2,7 @@ pub mod commands;
 pub mod crypto;
 pub mod dbms;
 pub mod dbms_dump;
+pub mod dbms_import;
 pub mod ppk;
 pub mod ssh_session;
 pub mod sync;
@@ -136,6 +137,9 @@ pub fn run() {
             commands::dbms_dispatch_dump,
             commands::dbms_resume_dump,
             commands::dbms_start_dump,
+            commands::dbms_import_start,
+            commands::dbms_import_stop,
+            commands::dbms_import_preview_csv,
             commands::dbms_pause_dump,
             commands::dbms_cancel_dump,
             commands::dbms_list_dump_jobs,

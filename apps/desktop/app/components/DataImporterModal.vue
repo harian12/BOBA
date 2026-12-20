@@ -1,6 +1,6 @@
 <template>
   <div v-if="isOpen" class="fixed inset-0 bg-boba-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 select-none animate-in fade-in duration-150">
-    <div class="bg-boba-900 border border-boba-700 rounded-xl max-w-xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto font-sans">
+    <div class="bg-boba-900 border border-boba-700 rounded-xl max-w-2xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto font-sans">
       <!-- Header -->
       <div class="flex items-center justify-between border-b border-boba-800 pb-3">
         <div class="flex items-center space-x-2.5">
@@ -8,12 +8,12 @@
             <Icon icon="lucide:file-up" class="w-4 h-4" />
           </div>
           <div>
-            <h3 class="text-base font-bold text-slate-100">Data & Script Importer Wizard</h3>
-            <p class="text-[11px] text-slate-400">Import file SQL Script (.sql) atau File Data CSV (.csv)</p>
+            <h3 class="text-base font-bold text-slate-100">Data &amp; Script Importer Wizard</h3>
+            <p class="text-[11px] text-slate-400">Import streaming untuk file SQL (.sql / .sql.gz) atau CSV (.csv / .csv.gz)</p>
           </div>
         </div>
         <button
-          @click="$emit('close')"
+          @click="requestClose"
           class="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-100 hover:bg-boba-800 transition text-sm"
         >
           ✕
@@ -24,9 +24,10 @@
       <div class="grid grid-cols-2 gap-2 p-1 bg-boba-950 border border-boba-800 rounded-lg">
         <button
           type="button"
-          @click="importMode = 'sql'"
+          :disabled="importBusy"
+          @click="switchMode('sql')"
           :class="[
-            'py-2 rounded-md text-xs font-semibold transition flex items-center justify-center space-x-2',
+            'py-2 rounded-md text-xs font-semibold transition flex items-center justify-center space-x-2 disabled:opacity-50',
             importMode === 'sql'
               ? 'bg-sky-600 text-white shadow-md'
               : 'text-slate-400 hover:text-slate-200 hover:bg-boba-900'
@@ -37,9 +38,10 @@
         </button>
         <button
           type="button"
-          @click="importMode = 'csv'"
+          :disabled="importBusy"
+          @click="switchMode('csv')"
           :class="[
-            'py-2 rounded-md text-xs font-semibold transition flex items-center justify-center space-x-2',
+            'py-2 rounded-md text-xs font-semibold transition flex items-center justify-center space-x-2 disabled:opacity-50',
             importMode === 'csv'
               ? 'bg-sky-600 text-white shadow-md'
               : 'text-slate-400 hover:text-slate-200 hover:bg-boba-900'
@@ -50,96 +52,203 @@
         </button>
       </div>
 
-      <!-- MODE 1: SQL Script Importer -->
+      <!-- MODE 1: SQL Script Importer (streaming, dijalankan di backend) -->
       <div v-if="importMode === 'sql'" class="space-y-3">
         <div class="space-y-1">
-          <label class="block text-xs font-semibold text-slate-300">Pilih File Script SQL:</label>
+          <label class="block text-xs font-semibold text-slate-300">Pilih File Script SQL (.sql atau .sql.gz):</label>
           <div class="flex space-x-2">
             <input
-              v-model="sqlFilePath"
+              :value="sqlFilePath"
               type="text"
-              placeholder="Pilih file .sql..."
+              placeholder="Pilih file .sql / .sql.gz..."
               readonly
               @click="browseSqlFile"
               class="flex-1 bg-boba-950 border border-boba-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 font-mono cursor-pointer"
             />
-            <input
-              ref="sqlFileInputRef"
-              type="file"
-              accept=".sql,text/plain"
-              class="hidden"
-              @change="handleSqlFileSelected"
-            />
             <button
               type="button"
+              :disabled="importBusy"
               @click="browseSqlFile"
-              class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 text-slate-200 rounded-lg text-xs font-medium transition flex items-center space-x-1.5"
+              class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 disabled:opacity-50 text-slate-200 rounded-lg text-xs font-medium transition flex items-center space-x-1.5"
             >
               <Icon icon="lucide:folder-open" class="w-3.5 h-3.5 text-sky-400" />
               <span>Browse</span>
             </button>
           </div>
-        </div>
-
-        <div v-if="sqlScriptPreview" class="space-y-1">
-          <label class="block text-[11px] text-slate-400 uppercase font-semibold">Preview Script SQL:</label>
-          <pre class="bg-black/60 border border-boba-800 rounded-lg p-3 text-xs font-mono text-emerald-300 max-h-48 overflow-auto whitespace-pre-wrap leading-relaxed">{{ sqlScriptPreview }}</pre>
+          <p v-if="activeFileSize" class="text-[11px] text-slate-500">
+            Ukuran file: {{ formatBytes(activeFileSize) }} - dibaca bertahap, tidak dimuat penuh ke memori.
+          </p>
         </div>
       </div>
 
-      <!-- MODE 2: CSV Data Importer -->
+      <!-- MODE 2: CSV Data Importer (streaming, dijalankan di backend) -->
       <div v-else-if="importMode === 'csv'" class="space-y-3">
         <div class="space-y-1">
-          <label class="block text-xs font-semibold text-slate-300">Pilih File CSV:</label>
+          <label class="block text-xs font-semibold text-slate-300">Pilih File CSV (.csv atau .csv.gz):</label>
           <div class="flex space-x-2">
             <input
-              v-model="csvFilePath"
+              :value="csvFilePath"
               type="text"
-              placeholder="Pilih file .csv..."
+              placeholder="Pilih file .csv / .csv.gz..."
               readonly
               @click="browseCsvFile"
               class="flex-1 bg-boba-950 border border-boba-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 font-mono cursor-pointer"
             />
-            <input
-              ref="csvFileInputRef"
-              type="file"
-              accept=".csv,text/csv,text/plain"
-              class="hidden"
-              @change="handleCsvFileSelected"
-            />
             <button
               type="button"
+              :disabled="importBusy"
               @click="browseCsvFile"
-              class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 text-slate-200 rounded-lg text-xs font-medium transition flex items-center space-x-1.5"
+              class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 disabled:opacity-50 text-slate-200 rounded-lg text-xs font-medium transition flex items-center space-x-1.5"
             >
               <Icon icon="lucide:folder-open" class="w-3.5 h-3.5 text-sky-400" />
               <span>Browse</span>
             </button>
           </div>
+          <p v-if="csvPreview" class="text-[11px] text-slate-500">
+            Ukuran file: {{ formatBytes(csvPreview.fileSize) }}{{ csvPreview.isGzip ? ' (gzip)' : '' }} - dibaca bertahap (streaming), aman untuk file besar.
+          </p>
         </div>
 
-        <div v-if="csvHeaders.length > 0" class="space-y-2 bg-boba-950/70 p-3 rounded-xl border border-boba-800">
-          <div class="flex items-center justify-between text-xs">
-            <span class="font-semibold text-slate-300">Tabel Tujuan:</span>
+        <div class="grid grid-cols-2 gap-3 bg-boba-950/70 p-3 rounded-xl border border-boba-800">
+          <label class="space-y-1 text-[11px] text-slate-400">
+            <span class="block font-semibold text-slate-300">Tabel Tujuan</span>
             <select
               v-model="targetTableName"
-              class="bg-boba-900 border border-boba-700 rounded px-2.5 py-1 text-xs text-sky-300 font-mono focus:outline-none"
+              :disabled="importBusy"
+              class="w-full bg-boba-900 border border-boba-700 rounded px-2.5 py-1.5 text-xs text-sky-300 font-mono focus:outline-none"
             >
               <option value="">-- Pilih Tabel Tujuan --</option>
               <option v-for="tbl in tables" :key="tbl.name" :value="tbl.name">
                 {{ tbl.name }}
               </option>
             </select>
-          </div>
+          </label>
 
+          <label class="space-y-1 text-[11px] text-slate-400">
+            <span class="block font-semibold text-slate-300">Pemisah Kolom (Delimiter)</span>
+            <select
+              v-model="csvDelimiter"
+              :disabled="importBusy"
+              @change="refreshCsvPreview"
+              class="w-full bg-boba-900 border border-boba-700 rounded px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none"
+            >
+              <option value=",">Koma (,)</option>
+              <option value=";">Titik koma (;)</option>
+              <option value="&#9;">Tab (\t)</option>
+              <option value="|">Pipe (|)</option>
+            </select>
+          </label>
+
+          <label class="flex items-start space-x-2 text-[11px] text-slate-400">
+            <input v-model="csvHasHeader" :disabled="importBusy" type="checkbox" class="mt-0.5" />
+            <span>Baris pertama adalah nama kolom (header)</span>
+          </label>
+
+          <label class="flex items-start space-x-2 text-[11px] text-slate-400">
+            <input v-model="csvEmptyAsNull" :disabled="importBusy" type="checkbox" class="mt-0.5" />
+            <span>Field kosong / NULL tanpa kutip disimpan sebagai SQL NULL</span>
+          </label>
+        </div>
+
+        <div v-if="csvPreview && csvPreview.headers.length > 0" class="space-y-1.5">
           <div class="text-[11px] text-slate-400">
-            Ditemukan <strong class="text-emerald-400">{{ csvHeaders.length }} kolom</strong> dan <strong class="text-sky-400">{{ csvParsedRows.length }} baris data</strong>.
+            Terdeteksi <strong class="text-emerald-400">{{ csvPreview.headers.length }} kolom</strong>
+            <span v-if="csvPreview.sampleRows.length > 0"> (menampilkan {{ csvPreview.sampleRows.length }} contoh baris pertama):</span>
+          </div>
+          <div class="overflow-x-auto bg-black/50 border border-boba-800 rounded-lg max-h-40">
+            <table class="w-full text-[11px] font-mono text-left border-collapse">
+              <thead class="bg-boba-950 text-sky-300 sticky top-0">
+                <tr>
+                  <th
+                    v-for="(col, cIdx) in csvPreview.headers"
+                    :key="cIdx"
+                    class="px-2 py-1 border-b border-boba-800 whitespace-nowrap"
+                  >
+                    {{ csvHasHeader ? col : `kolom_${cIdx + 1}` }}
+                  </th>
+                </tr>
+              </thead>
+              <tbody class="text-slate-300 divide-y divide-boba-900">
+                <tr v-if="!csvHasHeader">
+                  <td
+                    v-for="(val, cIdx) in csvPreview.headers"
+                    :key="cIdx"
+                    class="px-2 py-1 whitespace-nowrap max-w-[180px] truncate"
+                  >
+                    {{ val }}
+                  </td>
+                </tr>
+                <tr v-for="(row, rIdx) in csvPreview.sampleRows.slice(0, csvHasHeader ? 5 : 4)" :key="rIdx">
+                  <td
+                    v-for="(val, cIdx) in row"
+                    :key="cIdx"
+                    class="px-2 py-1 whitespace-nowrap max-w-[180px] truncate"
+                  >
+                    {{ val }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>
 
-      <!-- Progress / Status Result -->
-      <div v-if="importStatus" class="p-3 rounded-lg text-xs font-mono" :class="importStatus.success ? 'bg-emerald-950/60 border border-emerald-800 text-emerald-300' : 'bg-rose-950/60 border border-rose-800 text-rose-300'">
+      <!-- Shared Options -->
+      <div class="grid grid-cols-2 gap-3">
+        <label class="space-y-1 text-[11px] text-slate-400">
+          <span class="block font-semibold text-slate-300">
+            Jika ada {{ importMode === 'csv' ? 'baris' : 'statement' }} error
+          </span>
+          <select
+            v-model="onErrorMode"
+            :disabled="importBusy"
+            class="w-full bg-boba-950 border border-boba-700 rounded px-2 py-1.5 text-xs text-slate-100 focus:outline-none"
+          >
+            <option value="stop">Berhenti (bisa dilanjutkan)</option>
+            <option value="skip">Lewati dan catat ke log</option>
+          </select>
+        </label>
+        <label class="flex items-start space-x-2 text-[11px] text-slate-400 pt-5">
+          <input v-model="disableFk" :disabled="importBusy" type="checkbox" class="mt-0.5" />
+          <span>Matikan cek foreign key/unique selama import (lebih cepat)</span>
+        </label>
+      </div>
+
+      <!-- Shared Live Progress Panel -->
+      <div v-if="importProgress" class="space-y-2 bg-boba-950/70 p-3 rounded-xl border border-boba-800">
+        <div class="flex items-center justify-between text-[11px]">
+          <span class="font-semibold" :class="statusClass">{{ statusLabel }}</span>
+          <span class="text-slate-400 font-mono">{{ importProgress.percent }}%</span>
+        </div>
+        <div class="h-2 bg-boba-900 rounded-full overflow-hidden">
+          <div class="h-full bg-sky-500 transition-all duration-200" :style="{ width: `${importProgress.percent}%` }"></div>
+        </div>
+        <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] font-mono text-slate-300">
+          <span>Baris terpengaruh: <strong class="text-emerald-300">{{ importProgress.rowsAffected.toLocaleString('id-ID') }}</strong></span>
+          <span>Kecepatan: <strong class="text-sky-300">{{ importProgress.rowsPerSec.toLocaleString('id-ID') }}</strong> baris/dtk</span>
+          <span>
+            {{ importMode === 'csv' ? 'Batch' : 'Statement' }}:
+            {{ importProgress.statementsDone.toLocaleString('id-ID') }}
+            <template v-if="importProgress.statementsFailed > 0">
+              (<span class="text-amber-400">{{ importProgress.statementsFailed }} {{ importMode === 'csv' ? 'baris' : '' }} dilewati</span>)
+            </template>
+          </span>
+          <span>Data: {{ formatBytes(importProgress.bytesRead) }} / {{ formatBytes(importProgress.totalBytes) }}</span>
+          <span>Berjalan: {{ formatDuration(importProgress.elapsedMs) }}</span>
+          <span>Sisa (perkiraan): {{ importEta }}</span>
+        </div>
+        <p v-if="importProgress.message" class="text-[11px] text-slate-400 break-words">{{ importProgress.message }}</p>
+        <p v-if="importProgress.statementsFailed > 0 && importProgress.errorLogPath" class="text-[11px] text-amber-300/80 break-all">
+          Log error yang dilewati: {{ importProgress.errorLogPath }}
+        </p>
+      </div>
+
+      <!-- Status Result (when no live progress panel shown) -->
+      <div
+        v-if="importStatus && !importProgress"
+        class="p-3 rounded-lg text-xs font-mono"
+        :class="importStatus.success ? 'bg-emerald-950/60 border border-emerald-800 text-emerald-300' : 'bg-rose-950/60 border border-rose-800 text-rose-300'"
+      >
         <div class="flex items-center space-x-2">
           <span>{{ importStatus.success ? '✅' : '⚠️' }}</span>
           <span>{{ importStatus.message }}</span>
@@ -148,34 +257,65 @@
 
       <!-- Actions Footer -->
       <div class="border-t border-boba-800 pt-3 flex items-center justify-end space-x-2">
-        <button
-          type="button"
-          @click="$emit('close')"
-          class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 text-slate-300 rounded-lg text-xs transition"
-        >
-          Batal
-        </button>
-        <button
-          type="button"
-          @click="handleExecuteImport"
-          :disabled="importing || (importMode === 'sql' && !sqlScriptContent) || (importMode === 'csv' && (!targetTableName || csvParsedRows.length === 0))"
-          class="px-4 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold shadow-md transition flex items-center space-x-1.5"
-        >
-          <span v-if="importing" class="w-3 h-3 border border-white border-t-transparent rounded-full animate-spin"></span>
-          <span>{{ importing ? 'Mengimpor...' : 'Mulai Import' }}</span>
-        </button>
+        <template v-if="importBusy">
+          <button
+            type="button"
+            @click="pauseImport"
+            :disabled="importStopping"
+            class="px-3 py-1.5 bg-amber-600/80 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition"
+          >
+            Jeda
+          </button>
+          <button
+            type="button"
+            @click="cancelImport"
+            :disabled="importStopping"
+            class="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition"
+          >
+            Batalkan Import
+          </button>
+        </template>
+        <template v-else>
+          <button
+            type="button"
+            @click="requestClose"
+            class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 text-slate-300 rounded-lg text-xs transition"
+          >
+            Tutup
+          </button>
+          <button
+            v-if="canResume"
+            type="button"
+            @click="startImport(true)"
+            class="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold shadow-md transition"
+          >
+            Lanjutkan
+          </button>
+          <button
+            type="button"
+            @click="startImport(false)"
+            :disabled="!canStart"
+            class="px-4 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold shadow-md transition flex items-center space-x-1.5"
+          >
+            <span>{{ canResume ? 'Ulangi dari Awal' : 'Mulai Import' }}</span>
+          </button>
+        </template>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { ref, watch, computed, onMounted, onBeforeUnmount } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { tauriBridge } from '../services/tauriBridge.js';
-import { quoteIdent } from '../utils/dbmsSql.js';
-import type { DbConnectionConfig, DbTableMeta } from '../types/index.js';
+import type {
+  DbConnectionConfig,
+  DbTableMeta,
+  DbImportProgressEvent,
+  CsvImportPreview,
+} from '../types/index.js';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -191,217 +331,290 @@ const dialogStore = useDialogStore();
 
 const importMode = ref<'sql' | 'csv'>('sql');
 const sqlFilePath = ref('');
-const sqlScriptContent = ref('');
-const sqlScriptPreview = ref('');
-const sqlFileInputRef = ref<HTMLInputElement | null>(null);
 
 const csvFilePath = ref('');
-const csvHeaders = ref<string[]>([]);
-const csvParsedRows = ref<string[][]>([]);
+const csvPreview = ref<CsvImportPreview | null>(null);
+const csvDelimiter = ref(',');
+const csvHasHeader = ref(true);
+const csvEmptyAsNull = ref(true);
 const targetTableName = ref('');
-const csvFileInputRef = ref<HTMLInputElement | null>(null);
 
-const importing = ref(false);
+const onErrorMode = ref<'stop' | 'skip'>('stop');
+const disableFk = ref(true);
+
+const importProgress = ref<DbImportProgressEvent | null>(null);
+const activeImportId = ref('');
+const importStarting = ref(false);
+const importStopping = ref(false);
+const resumeOffset = ref(0);
+const canResume = ref(false);
+const progressBase = ref({ rows: 0, stmts: 0, failed: 0, elapsed: 0 });
 const importStatus = ref<{ success: boolean; message: string } | null>(null);
+let unlistenImport: (() => void) | null = null;
+
+const importBusy = computed(() => {
+  if (importStarting.value) return true;
+  const s = importProgress.value?.status;
+  return s === 'running' || s === 'reconnecting';
+});
+
+const canStart = computed(() => {
+  if (!props.dbConfig || importBusy.value) return false;
+  if (importMode.value === 'sql') return Boolean(sqlFilePath.value);
+  return Boolean(csvFilePath.value && targetTableName.value);
+});
+
+const activeFileSize = computed(() => importProgress.value?.totalBytes ?? 0);
+
+const statusLabel = computed(() => {
+  switch (importProgress.value?.status) {
+    case 'running': return 'Sedang mengimpor...';
+    case 'reconnecting': return 'Menyambung ulang...';
+    case 'paused': return 'Dijeda';
+    case 'cancelled': return 'Dibatalkan';
+    case 'completed': return 'Selesai';
+    case 'error': return 'Berhenti karena error';
+    default: return '';
+  }
+});
+
+const statusClass = computed(() => {
+  switch (importProgress.value?.status) {
+    case 'completed': return 'text-emerald-400';
+    case 'error': return 'text-rose-400';
+    case 'paused': case 'reconnecting': return 'text-amber-400';
+    case 'cancelled': return 'text-slate-400';
+    default: return 'text-sky-400';
+  }
+});
+
+const importEta = computed(() => {
+  const p = importProgress.value;
+  if (!p || progressBase.value.elapsed > 0 || p.percent <= 0 || p.percent >= 100 || p.status !== 'running') {
+    return '-';
+  }
+  return formatDuration((p.elapsedMs * (100 - p.percent)) / p.percent);
+});
 
 watch(
   () => props.isOpen,
   (open) => {
     if (open) {
       importStatus.value = null;
-      targetTableName.value = props.defaultTable || (props.tables[0]?.name ?? '');
+      if (!targetTableName.value) {
+        targetTableName.value = props.defaultTable || (props.tables[0]?.name ?? '');
+      }
     }
   }
 );
 
-function browseSqlFile() {
-  sqlFileInputRef.value?.click();
-}
-
-async function handleSqlFileSelected(event: Event) {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
-
-  sqlFilePath.value = file.name;
-  try {
-    const content = await file.text();
-    sqlScriptContent.value = content;
-    sqlScriptPreview.value = content.slice(0, 1500) + (content.length > 1500 ? '\n... (konten dipotong untuk preview)' : '');
-  } catch (err: any) {
-    dialogStore.showToast(`Gagal membaca file: ${err?.message || err}`, 'error', 3000);
-  } finally {
-    input.value = '';
-  }
-}
-
-function browseCsvFile() {
-  csvFileInputRef.value?.click();
-}
-
-async function handleCsvFileSelected(event: Event) {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
-
-  csvFilePath.value = file.name;
-  try {
-    const content = await file.text();
-    parseCsv(content);
-  } catch (err: any) {
-    dialogStore.showToast(`Gagal membaca file CSV: ${err?.message || err}`, 'error', 3000);
-  } finally {
-    input.value = '';
-  }
-}
-
-function parseCsv(text: string) {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
-  let quotedField = false;
-  let index = 0;
-
-  const pushField = () => {
-    row.push(quotedField ? field : field.trim());
-    field = '';
-    quotedField = false;
-  };
-
-  const pushRow = () => {
-    pushField();
-    if (row.some(value => value !== '') || row.length > 1) rows.push(row);
-    row = [];
-  };
-
-  while (index < text.length) {
-    const char = text[index];
-
-    if (inQuotes) {
-      if (char === '"') {
-        if (text[index + 1] === '"') {
-          field += '"';
-          index += 2;
-          continue;
-        }
-        inQuotes = false;
-        index += 1;
-        continue;
-      }
-      field += char;
-      index += 1;
-      continue;
-    }
-
-    if (char === '"' && field.trim() === '') {
-      field = '';
-      quotedField = true;
-      inQuotes = true;
-      index += 1;
-      continue;
-    }
-
-    if (char === ',') {
-      pushField();
-      index += 1;
-      continue;
-    }
-
-    if (char === '\n' || char === '\r') {
-      pushRow();
-      if (char === '\r' && text[index + 1] === '\n') index += 1;
-      index += 1;
-      continue;
-    }
-
-    field += char;
-    index += 1;
-  }
-
-  if (inQuotes) {
-    csvHeaders.value = [];
-    csvParsedRows.value = [];
-    importStatus.value = { success: false, message: 'CSV tidak valid: ada field yang belum ditutup.' };
-    return;
-  }
-
-  if (text.length > 0 && (row.length > 0 || field.length > 0)) pushRow();
-  if (rows.length === 0) {
-    csvHeaders.value = [];
-    csvParsedRows.value = [];
-    importStatus.value = { success: false, message: 'CSV tidak berisi header atau data.' };
-    return;
-  }
-
-  const header = rows.shift()!;
-  if (header.length === 0 || header.some(value => value === '')) {
-    csvHeaders.value = [];
-    csvParsedRows.value = [];
-    importStatus.value = { success: false, message: 'CSV tidak valid: header kolom tidak boleh kosong.' };
-    return;
-  }
-
-  const invalidRow = rows.findIndex(dataRow => dataRow.length !== header.length);
-  if (invalidRow !== -1) {
-    csvHeaders.value = [];
-    csvParsedRows.value = [];
-    importStatus.value = { success: false, message: `CSV tidak valid: lebar baris ${invalidRow + 2} harus sama dengan header.` };
-    return;
-  }
-
-  csvHeaders.value = header;
-  csvParsedRows.value = rows;
-}
-
-async function handleExecuteImport() {
-  if (!props.dbConfig) return;
-  importing.value = true;
+function resetProgress() {
+  importProgress.value = null;
+  canResume.value = false;
+  resumeOffset.value = 0;
+  progressBase.value = { rows: 0, stmts: 0, failed: 0, elapsed: 0 };
   importStatus.value = null;
+}
 
+function switchMode(mode: 'sql' | 'csv') {
+  if (importBusy.value || importMode.value === mode) return;
+  importMode.value = mode;
+  resetProgress();
+}
+
+function formatBytes(n: number): string {
+  if (!n || n < 1024) return `${n || 0} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}j ${m}m ${sec}d`;
+  if (m > 0) return `${m}m ${sec}d`;
+  return `${sec}d`;
+}
+
+async function browseSqlFile() {
+  if (importBusy.value) return;
   try {
-    if (importMode.value === 'sql') {
-      await tauriBridge.dbmsExecuteQuery(props.dbConfig, props.activeDb, sqlScriptContent.value);
-      importStatus.value = { success: true, message: 'Script SQL berhasil dieksekusi seluruhnya ke database!' };
-      dialogStore.showToast('Import SQL berhasil!', 'success', 2500);
-      emit('imported');
-    } else if (importMode.value === 'csv') {
-      if (!targetTableName.value) throw new Error('Tabel tujuan belum dipilih');
-
-      // Generate Batch INSERT statements
-      const engine = props.dbConfig?.engine;
-      const targetIdent = quoteIdent(engine, targetTableName.value);
-      const cols = csvHeaders.value.map(c => quoteIdent(engine, c)).join(', ');
-      let insertCount = 0;
-
-      // Group into chunks of 100
-      const colCount = csvHeaders.value.length;
-      for (let i = 0; i < csvParsedRows.value.length; i += 100) {
-        const chunk = csvParsedRows.value.slice(i, i + 100);
-        const valueTuples = chunk.map(r => {
-          const normalizedRow = Array.from({ length: colCount }, (_, idx) => r[idx] ?? '');
-          const vals = normalizedRow.map(v => {
-            const trimmed = v.trim();
-            if (trimmed === '' || trimmed.toUpperCase() === 'NULL') return 'NULL';
-            if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) return trimmed;
-            return `'${v.replace(/'/g, "''")}'`;
-          });
-          return `(${vals.join(', ')})`;
-        });
-
-        const sql = `INSERT INTO ${targetIdent} (${cols}) VALUES ${valueTuples.join(', ')};`;
-        await tauriBridge.dbmsExecuteQuery(props.dbConfig, props.activeDb, sql);
-        insertCount += chunk.length;
-      }
-
-      importStatus.value = { success: true, message: `Berhasil mengimpor ${insertCount} baris data ke tabel ${targetTableName.value}!` };
-      dialogStore.showToast(`Import ${insertCount} baris selesai!`, 'success', 2500);
-      emit('imported');
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'SQL Script', extensions: ['sql', 'gz'] }],
+    });
+    if (typeof selected === 'string' && selected) {
+      sqlFilePath.value = selected;
+      resetProgress();
     }
   } catch (err: any) {
-    importStatus.value = { success: false, message: String(err?.message || err) };
-  } finally {
-    importing.value = false;
+    dialogStore.showToast(`Gagal membuka dialog file: ${err?.message || err}`, 'error', 3000);
   }
 }
+
+async function browseCsvFile() {
+  if (importBusy.value) return;
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'CSV Data', extensions: ['csv', 'txt', 'gz'] }],
+    });
+    if (typeof selected === 'string' && selected) {
+      csvFilePath.value = selected;
+      resetProgress();
+      await loadCsvPreview(selected);
+    }
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal membuka dialog file: ${err?.message || err}`, 'error', 3000);
+  }
+}
+
+async function loadCsvPreview(path: string, delimiter?: string) {
+  try {
+    const preview = await tauriBridge.dbmsImportPreviewCsv(path, delimiter);
+    csvPreview.value = preview;
+    csvDelimiter.value = preview.delimiter;
+  } catch (err: any) {
+    csvPreview.value = null;
+    importStatus.value = { success: false, message: String(err?.message || err) };
+  }
+}
+
+async function refreshCsvPreview() {
+  if (!csvFilePath.value || importBusy.value) return;
+  await loadCsvPreview(csvFilePath.value, csvDelimiter.value);
+}
+
+function handleImportEvent(evt: DbImportProgressEvent) {
+  if (evt.importId !== activeImportId.value) return;
+  importStarting.value = false;
+  importProgress.value = {
+    ...evt,
+    rowsAffected: evt.rowsAffected + progressBase.value.rows,
+    statementsDone: evt.statementsDone + progressBase.value.stmts,
+    statementsFailed: evt.statementsFailed + progressBase.value.failed,
+    elapsedMs: evt.elapsedMs + progressBase.value.elapsed,
+  };
+  if (evt.status === 'running' || evt.status === 'reconnecting') return;
+  importStopping.value = false;
+  resumeOffset.value = evt.resumeOffset;
+  canResume.value = evt.canResume && (evt.status === 'paused' || evt.status === 'error');
+  if (evt.status === 'completed') {
+    importStatus.value = { success: true, message: evt.message };
+    dialogStore.showToast(
+      importMode.value === 'csv' ? 'Import CSV selesai!' : 'Import SQL selesai!',
+      'success',
+      2500
+    );
+    emit('imported');
+  } else if (evt.status === 'error') {
+    importStatus.value = { success: false, message: evt.message };
+  }
+}
+
+async function startImport(resume: boolean) {
+  if (!props.dbConfig || importBusy.value) return;
+  const isCsv = importMode.value === 'csv';
+  const filePath = isCsv ? csvFilePath.value : sqlFilePath.value;
+  if (!filePath) return;
+  if (isCsv && !targetTableName.value) {
+    dialogStore.showToast('Pilih tabel tujuan terlebih dahulu.', 'warning', 2500);
+    return;
+  }
+
+  if (!resume) {
+    const label = isCsv
+      ? `File CSV "${filePath}" akan diimpor ke tabel "${targetTableName.value}"`
+      : `Script "${filePath}" akan dijalankan ke database`;
+    const dbPart = props.activeDb ? ` "${props.activeDb}"` : '';
+    const ok = await dialogStore.confirm({
+      title: isCsv ? 'Mulai import CSV?' : 'Mulai import SQL?',
+      description: `${label}${isCsv ? ` di database${dbPart}` : dbPart}. Pastikan file dan target sudah benar; data yang sudah di-commit tidak bisa dibatalkan.`,
+      confirmText: 'Ya, mulai import',
+      cancelText: 'Batal',
+      isDestructive: false,
+    });
+    if (!ok) return;
+    resumeOffset.value = 0;
+    progressBase.value = { rows: 0, stmts: 0, failed: 0, elapsed: 0 };
+  } else if (importProgress.value) {
+    progressBase.value = {
+      rows: importProgress.value.rowsAffected,
+      stmts: importProgress.value.statementsDone,
+      failed: importProgress.value.statementsFailed,
+      elapsed: importProgress.value.elapsedMs,
+    };
+  }
+
+  importStatus.value = null;
+  canResume.value = false;
+  importStopping.value = false;
+  importStarting.value = true;
+  activeImportId.value = `imp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  try {
+    await tauriBridge.dbmsImportStart(props.dbConfig, {
+      importId: activeImportId.value,
+      selectedDb: props.activeDb || undefined,
+      filePath,
+      startOffset: resume ? resumeOffset.value : 0,
+      disableFkChecks: disableFk.value,
+      onError: onErrorMode.value,
+      mode: importMode.value,
+      targetTable: isCsv ? targetTableName.value : undefined,
+      csvDelimiter: isCsv ? csvDelimiter.value : undefined,
+      csvHasHeader: isCsv ? csvHasHeader.value : undefined,
+      csvBatchRows: isCsv ? 2000 : undefined,
+      csvEmptyAsNull: isCsv ? csvEmptyAsNull.value : undefined,
+    });
+  } catch (err: any) {
+    importStarting.value = false;
+    importStatus.value = { success: false, message: String(err?.message || err) };
+  }
+}
+
+async function pauseImport() {
+  importStopping.value = true;
+  await tauriBridge.dbmsImportStop(activeImportId.value, false);
+}
+
+async function cancelImport() {
+  const ok = await dialogStore.confirm({
+    title: 'Batalkan import?',
+    description:
+      'Import akan dihentikan. Data yang sudah di-commit ke database tetap ada dan tidak otomatis dihapus. ' +
+      'Gunakan Jeda jika ingin melanjutkan nanti.',
+    confirmText: 'Ya, batalkan',
+    cancelText: 'Lanjutkan import',
+    isDestructive: true,
+  });
+  if (!ok) return;
+  importStopping.value = true;
+  await tauriBridge.dbmsImportStop(activeImportId.value, true);
+}
+
+function requestClose() {
+  if (importBusy.value) {
+    dialogStore.showToast('Jeda atau batalkan import terlebih dahulu sebelum menutup.', 'info', 2500);
+    return;
+  }
+  emit('close');
+}
+
+onMounted(async () => {
+  unlistenImport = await tauriBridge.onDbmsImportProgress(handleImportEvent);
+});
+
+onBeforeUnmount(() => {
+  unlistenImport?.();
+});
 </script>

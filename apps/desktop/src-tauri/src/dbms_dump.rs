@@ -26,6 +26,9 @@ const MIN_UUID_ROWS_FOR_PARALLEL: usize = 10_000;
 const DEFAULT_MAX_AUTO_RETRIES: u32 = 5;
 const KEYSET_PAGE_ROWS: usize = 25_000;
 const STREAM_ROW_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const META_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITER_JOIN_ABORT_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -1570,16 +1573,36 @@ async fn plan_mysql_pk_and_ranges(
     db_name: Option<&str>,
     table_name: &str,
     workers: usize,
-) -> (Option<String>, Vec<RangeCheckpoint>) {
+    stop_signal: &Arc<AtomicU8>,
+) -> Result<(Option<String>, Vec<RangeCheckpoint>), String> {
     let q_from = qualify_mysql_table(db_name, table_name);
     let show_keys_sql = format!("SHOW KEYS FROM {} WHERE Key_name = 'PRIMARY'", q_from);
-    let pk_rows = match sqlx::query(show_keys_sql.as_str()).fetch_all(pool).await {
+    let pk_rows = await_with_stop(
+        stop_signal,
+        META_QUERY_TIMEOUT,
+        "membaca primary key tabel",
+        async {
+            sqlx::query(show_keys_sql.as_str())
+                .fetch_all(pool)
+                .await
+                .map_err(|e| format!("SHOW KEYS gagal: {}", e))
+        },
+    )
+    .await;
+    let pk_rows = match pk_rows {
         Ok(r) => r,
-        Err(_) => return (None, single_default_range()),
+        Err(e) if e == "STOPPED" => return Err(e),
+        Err(e) => {
+            crate::commands::log_msg(&format!(
+                "[dbms_dump] SHOW KEYS gagal pada '{}': {} (fallback tanpa keyset)",
+                table_name, e
+            ));
+            return Ok((None, single_default_range()));
+        }
     };
 
     if pk_rows.len() != 1 {
-        return (None, single_default_range());
+        return Ok((None, single_default_range()));
     }
 
     // Reject prefix primary keys (e.g., PRIMARY KEY (blob_col(16))) so keyset `>` never skips same-prefix rows
@@ -1588,26 +1611,46 @@ async fn plan_mysql_pk_and_ranges(
         .map(|v| !v.is_null())
         .unwrap_or(false);
     if has_sub_part {
-        return (None, single_default_range());
+        return Ok((None, single_default_range()));
     }
 
-    let pk_col: String = match pk_rows[0].try_get("Column_name") {
-        Ok(c) => c,
-        Err(_) => return (None, single_default_range()),
+    let pk_col: String = match pk_rows[0].try_get::<String, _>("Column_name").or_else(|_| {
+        pk_rows[0]
+            .try_get::<Vec<u8>, _>("Column_name")
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+    }) {
+        Ok(c) if !c.is_empty() => c,
+        _ => return Ok((None, single_default_range())),
     };
 
     let show_cols_sql = format!("SHOW COLUMNS FROM {} WHERE Field = ?", q_from);
-    let col_rows = match sqlx::query(show_cols_sql.as_str())
-        .bind(pk_col.as_str())
-        .fetch_all(pool)
-        .await
-    {
+    let col_rows = await_with_stop(
+        stop_signal,
+        META_QUERY_TIMEOUT,
+        "membaca tipe kolom primary key",
+        async {
+            sqlx::query(show_cols_sql.as_str())
+                .bind(pk_col.as_str())
+                .fetch_all(pool)
+                .await
+                .map_err(|e| format!("SHOW COLUMNS gagal: {}", e))
+        },
+    )
+    .await;
+    let col_rows = match col_rows {
         Ok(r) => r,
-        Err(_) => return (None, single_default_range()),
+        Err(e) if e == "STOPPED" => return Err(e),
+        Err(e) => {
+            crate::commands::log_msg(&format!(
+                "[dbms_dump] SHOW COLUMNS gagal pada '{}': {} (fallback tanpa keyset)",
+                table_name, e
+            ));
+            return Ok((None, single_default_range()));
+        }
     };
 
     if col_rows.is_empty() {
-        return (None, single_default_range());
+        return Ok((None, single_default_range()));
     }
 
     let col_type: String = col_rows[0]
@@ -1628,7 +1671,7 @@ async fn plan_mysql_pk_and_ranges(
         || col_type.contains("polygon")
         || col_type.contains("linestring")
     {
-        return (None, single_default_range());
+        return Ok((None, single_default_range()));
     }
 
     let is_int = col_type.starts_with("int")
@@ -1644,17 +1687,56 @@ async fn plan_mysql_pk_and_ranges(
                 "SELECT CAST(MIN({0}) AS CHAR), CAST(MAX({0}) AS CHAR) FROM {1}",
                 q_pk, q_from
             );
-            if let Ok(row) = sqlx::query(minmax_sql.as_str()).fetch_one(pool).await {
-                let min_str: Option<String> = row.try_get(0).ok().flatten();
-                let max_str: Option<String> = row.try_get(1).ok().flatten();
-                if let (Some(min_id), Some(max_id)) = (
-                    min_str.and_then(|s| s.parse::<i128>().ok()),
-                    max_str.and_then(|s| s.parse::<i128>().ok()),
-                ) {
-                    return (
-                        Some(pk_col),
-                        create_int_pk_range_checkpoints(min_id, max_id, workers),
-                    );
+            let res = await_with_stop(
+                stop_signal,
+                META_QUERY_TIMEOUT,
+                "membaca rentang MIN/MAX primary key",
+                async {
+                    sqlx::query(minmax_sql.as_str())
+                        .fetch_one(pool)
+                        .await
+                        .map_err(|e| format!("MIN/MAX gagal: {}", e))
+                },
+            )
+            .await;
+            match res {
+                Ok(row) => {
+                    let min_str: Option<String> = row
+                        .try_get::<Option<String>, _>(0)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            row.try_get::<Option<Vec<u8>>, _>(0)
+                                .ok()
+                                .flatten()
+                                .map(|b| String::from_utf8_lossy(&b).to_string())
+                        });
+                    let max_str: Option<String> = row
+                        .try_get::<Option<String>, _>(1)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            row.try_get::<Option<Vec<u8>>, _>(1)
+                                .ok()
+                                .flatten()
+                                .map(|b| String::from_utf8_lossy(&b).to_string())
+                        });
+                    if let (Some(min_id), Some(max_id)) = (
+                        min_str.and_then(|s| s.parse::<i128>().ok()),
+                        max_str.and_then(|s| s.parse::<i128>().ok()),
+                    ) {
+                        return Ok((
+                            Some(pk_col),
+                            create_int_pk_range_checkpoints(min_id, max_id, workers),
+                        ));
+                    }
+                }
+                Err(e) if e == "STOPPED" => return Err(e),
+                Err(e) => {
+                    crate::commands::log_msg(&format!(
+                        "[dbms_dump] MIN/MAX PK gagal pada '{}': {} (pakai 1 range)",
+                        table_name, e
+                    ));
                 }
             }
         } else if col_type == "binary(16)" || col_type == "varbinary(16)" {
@@ -1662,9 +1744,41 @@ async fn plan_mysql_pk_and_ranges(
                 "SELECT 1 FROM {} LIMIT 1 OFFSET {}",
                 q_from, MIN_UUID_ROWS_FOR_PARALLEL
             );
-            if matches!(sqlx::query(&probe_sql).fetch_optional(pool).await, Ok(Some(_))) {
+            let probe = await_with_stop(
+                stop_signal,
+                META_QUERY_TIMEOUT,
+                "mengecek jumlah baris untuk split paralel",
+                async {
+                    sqlx::query(&probe_sql)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| format!("probe gagal: {}", e))
+                },
+            )
+            .await;
+            if let Err(e) = probe {
+                if e == "STOPPED" {
+                    return Err(e);
+                }
+            } else if matches!(probe, Ok(Some(_))) {
                 let minmax_sql = format!("SELECT MIN({0}), MAX({0}) FROM {1}", q_pk, q_from);
-                if let Ok(row) = sqlx::query(&minmax_sql).fetch_one(pool).await {
+                let mm = await_with_stop(
+                    stop_signal,
+                    META_QUERY_TIMEOUT,
+                    "membaca MIN/MAX binary PK",
+                    async {
+                        sqlx::query(&minmax_sql)
+                            .fetch_one(pool)
+                            .await
+                            .map_err(|e| format!("MIN/MAX binary gagal: {}", e))
+                    },
+                )
+                .await;
+                if let Err(e) = mm {
+                    if e == "STOPPED" {
+                        return Err(e);
+                    }
+                } else if let Ok(row) = mm {
                     let min_b: Option<Vec<u8>> = row.try_get(0).ok().flatten();
                     let max_b: Option<Vec<u8>> = row.try_get(1).ok().flatten();
                     if let (Some(min_bytes), Some(max_bytes)) = (min_b, max_b) {
@@ -1674,7 +1788,7 @@ async fn plan_mysql_pk_and_ranges(
                             workers,
                             SqlDialect::MySql,
                         ) {
-                            return (Some(pk_col), ranges);
+                            return Ok((Some(pk_col), ranges));
                         }
                     }
                 }
@@ -1684,12 +1798,44 @@ async fn plan_mysql_pk_and_ranges(
                 "SELECT 1 FROM {} LIMIT 1 OFFSET {}",
                 q_from, MIN_UUID_ROWS_FOR_PARALLEL
             );
-            if matches!(sqlx::query(&probe_sql).fetch_optional(pool).await, Ok(Some(_))) {
+            let probe = await_with_stop(
+                stop_signal,
+                META_QUERY_TIMEOUT,
+                "mengecek jumlah baris untuk split paralel",
+                async {
+                    sqlx::query(&probe_sql)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| format!("probe gagal: {}", e))
+                },
+            )
+            .await;
+            if let Err(e) = probe {
+                if e == "STOPPED" {
+                    return Err(e);
+                }
+            } else if matches!(probe, Ok(Some(_))) {
                 let minmax_sql = format!(
                     "SELECT CAST(MIN({0}) AS CHAR), CAST(MAX({0}) AS CHAR) FROM {1}",
                     q_pk, q_from
                 );
-                if let Ok(row) = sqlx::query(&minmax_sql).fetch_one(pool).await {
+                let mm = await_with_stop(
+                    stop_signal,
+                    META_QUERY_TIMEOUT,
+                    "membaca MIN/MAX string PK",
+                    async {
+                        sqlx::query(&minmax_sql)
+                            .fetch_one(pool)
+                            .await
+                            .map_err(|e| format!("MIN/MAX string gagal: {}", e))
+                    },
+                )
+                .await;
+                if let Err(e) = mm {
+                    if e == "STOPPED" {
+                        return Err(e);
+                    }
+                } else if let Ok(row) = mm {
                     let min_s: Option<String> = row.try_get(0).ok().flatten();
                     let max_s: Option<String> = row.try_get(1).ok().flatten();
                     if let (Some(min_str), Some(max_str)) = (min_s, max_s) {
@@ -1700,7 +1846,7 @@ async fn plan_mysql_pk_and_ranges(
                             workers,
                             allow_compact_upper,
                         ) {
-                            return (Some(pk_col), ranges);
+                            return Ok((Some(pk_col), ranges));
                         }
                     }
                 }
@@ -1708,7 +1854,7 @@ async fn plan_mysql_pk_and_ranges(
         }
     }
 
-    (Some(pk_col), single_default_range())
+    Ok((Some(pk_col), single_default_range()))
 }
 
 async fn fetch_mysql_ddl(
@@ -1716,6 +1862,7 @@ async fn fetch_mysql_ddl(
     db_name: Option<&str>,
     table_name: &str,
     drop_if_exists: bool,
+    stop_signal: &Arc<AtomicU8>,
 ) -> Result<(String, bool), String> {
     let q_tbl = SqlDialect::MySql.quote_ident(table_name);
     let q_from = qualify_mysql_table(db_name, table_name);
@@ -1725,10 +1872,18 @@ async fn fetch_mysql_ddl(
     let _ = writeln!(ddl, "-- -------------------------------------------------------------\n");
 
     let show_create_sql = format!("SHOW CREATE TABLE {}", q_from);
-    let row = sqlx::query(show_create_sql.as_str())
-        .fetch_one(pool)
-        .await
-        .map_err(|e| format!("Gagal membaca struktur tabel '{}': {}", table_name, e))?;
+    let row = await_with_stop(
+        stop_signal,
+        META_QUERY_TIMEOUT,
+        "membaca struktur tabel",
+        async {
+            sqlx::query(show_create_sql.as_str())
+                .fetch_one(pool)
+                .await
+                .map_err(|e| format!("Gagal membaca struktur tabel '{}': {}", table_name, e))
+        },
+    )
+    .await?;
 
     let is_view = row
         .columns()
@@ -1891,6 +2046,12 @@ async fn stream_mysql_range(
                             {
                                 retry_without_force = true;
                                 break;
+                            }
+                            if err != "STOPPED" {
+                                crate::commands::log_msg(&format!(
+                                    "[dbms_dump] stream_mysql_range error table='{}' range={} rows={} last_pk={:?}: {}",
+                                    table_name, range.range_idx, range_rows, last_pk_in_chunk, err
+                                ));
                             }
                             let remainder = range_rows & 0x1FF;
                             if remainder > 0 {
@@ -2519,6 +2680,12 @@ async fn stream_pg_range(
                         Ok(Some(r)) => r,
                         Ok(None) => break,
                         Err(err) => {
+                            if err != "STOPPED" {
+                                crate::commands::log_msg(&format!(
+                                    "[dbms_dump] stream_pg_range error table='{}' range={} rows={} last_pk={:?}: {}",
+                                    table_name, range.range_idx, range_rows, last_pk_in_chunk, err
+                                ));
+                            }
                             let remainder = range_rows & 0x1FF;
                             if remainder > 0 {
                                 rows_counter.fetch_add(remainder, Ordering::Relaxed);
@@ -3212,8 +3379,14 @@ async fn dump_or_resume_one_table(
             EnginePool::MySql { pool, db_name } => {
                 if include_structure {
                     let (ddl, view_flag) =
-                        fetch_mysql_ddl(pool, db_name.as_deref(), table_name, drop_table_if_exists)
-                            .await?;
+                        fetch_mysql_ddl(
+                            pool,
+                            db_name.as_deref(),
+                            table_name,
+                            drop_table_if_exists,
+                            stop_signal,
+                        )
+                        .await?;
                     is_view = view_flag;
                     header_and_ddl.push_str(&ddl);
                 } else {
@@ -3253,13 +3426,15 @@ async fn dump_or_resume_one_table(
             }
         }
 
-        writer_tx
-            .send(WriterCmd::TableDdl {
+        send_writer_cmd_with_stop(
+            writer_tx,
+            stop_signal,
+            WriterCmd::TableDdl {
                 table_name: table_name.to_string(),
                 bytes: header_and_ddl.into_bytes(),
-            })
-            .await
-            .map_err(|_| "Writer disk tertutup".to_string())?;
+            },
+        )
+        .await?;
     }
 
     if include_data && !(include_structure && is_view) {
@@ -3273,16 +3448,26 @@ async fn dump_or_resume_one_table(
                             db_name.as_deref(),
                             table_name,
                             range_workers,
+                            stop_signal,
                         )
-                        .await;
-                        writer_tx
-                            .send(WriterCmd::InitRanges {
+                        .await?;
+                        crate::commands::log_msg(&format!(
+                            "[dbms_dump] MySQL plan '{}': pk={:?}, ranges={}, workers={}",
+                            table_name,
+                            pk,
+                            rngs.len(),
+                            range_workers
+                        ));
+                        send_writer_cmd_with_stop(
+                            writer_tx,
+                            stop_signal,
+                            WriterCmd::InitRanges {
                                 table_name: table_name.to_string(),
                                 pk_column: pk.clone(),
                                 ranges: rngs.clone(),
-                            })
-                            .await
-                            .map_err(|_| "Writer disk tertutup".to_string())?;
+                            },
+                        )
+                        .await?;
                         (pk, rngs)
                     }
                 };
@@ -3306,7 +3491,7 @@ async fn dump_or_resume_one_table(
                         .await?;
                     }
                 } else {
-                    let mut handles = Vec::with_capacity(pending_ranges.len());
+                    let mut join_set = tokio::task::JoinSet::new();
                     for r in pending_ranges {
                         let p = pool.clone();
                         let db = db_name.clone();
@@ -3315,12 +3500,41 @@ async fn dump_or_resume_one_table(
                         let tx = writer_tx.clone();
                         let ss = stop_signal.clone();
                         let rc = rows_counter.clone();
-                        handles.push(tokio::spawn(async move {
+                        join_set.spawn(async move {
                             stream_mysql_range(p, db, tbl, pk, r, tx, ss, rc, batch_rows).await
-                        }));
+                        });
                     }
-                    for h in handles {
-                        h.await.map_err(|e| format!("Worker task gagal: {}", e))??;
+                    let mut first_err: Option<String> = None;
+                    while let Some(res) = join_set.join_next().await {
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e.clone());
+                                }
+                                if e != "STOPPED" && stop_signal.load(Ordering::Relaxed) == STOP_NONE {
+                                    crate::commands::log_msg(&format!(
+                                        "[dbms_dump] Membatalkan worker paralel lain pada '{}' karena error: {}",
+                                        table_name, e
+                                    ));
+                                    join_set.abort_all();
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                if e.is_cancelled() {
+                                    continue;
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(format!("Worker task gagal: {}", e));
+                                }
+                                join_set.abort_all();
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(e);
                     }
                 }
             }
@@ -3330,14 +3544,16 @@ async fn dump_or_resume_one_table(
                     Some(c) => c.ranges,
                     None => {
                         let rngs = plan_pg_ranges(pool, table_name, &plan, range_workers).await;
-                        writer_tx
-                            .send(WriterCmd::InitRanges {
+                        send_writer_cmd_with_stop(
+                            writer_tx,
+                            stop_signal,
+                            WriterCmd::InitRanges {
                                 table_name: table_name.to_string(),
                                 pk_column: plan.pk_sortable_col.clone(),
                                 ranges: rngs.clone(),
-                            })
-                            .await
-                            .map_err(|_| "Writer disk tertutup".to_string())?;
+                            },
+                        )
+                        .await?;
                         rngs
                     }
                 };
@@ -3360,7 +3576,7 @@ async fn dump_or_resume_one_table(
                         .await?;
                     }
                 } else {
-                    let mut handles = Vec::with_capacity(pending_ranges.len());
+                    let mut join_set = tokio::task::JoinSet::new();
                     for r in pending_ranges {
                         let p = pool.clone();
                         let tbl = table_name.to_string();
@@ -3368,12 +3584,41 @@ async fn dump_or_resume_one_table(
                         let tx = writer_tx.clone();
                         let ss = stop_signal.clone();
                         let rc = rows_counter.clone();
-                        handles.push(tokio::spawn(async move {
+                        join_set.spawn(async move {
                             stream_pg_range(p, tbl, pl, r, tx, ss, rc, batch_rows).await
-                        }));
+                        });
                     }
-                    for h in handles {
-                        h.await.map_err(|e| format!("Worker task gagal: {}", e))??;
+                    let mut first_err: Option<String> = None;
+                    while let Some(res) = join_set.join_next().await {
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e.clone());
+                                }
+                                if e != "STOPPED" && stop_signal.load(Ordering::Relaxed) == STOP_NONE {
+                                    crate::commands::log_msg(&format!(
+                                        "[dbms_dump] Membatalkan worker PG lain pada '{}' karena error: {}",
+                                        table_name, e
+                                    ));
+                                    join_set.abort_all();
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                if e.is_cancelled() {
+                                    continue;
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(format!("Worker task gagal: {}", e));
+                                }
+                                join_set.abort_all();
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(e);
                     }
                 }
             }
@@ -3383,14 +3628,16 @@ async fn dump_or_resume_one_table(
                     None => {
                         let pk = detect_sqlite_single_pk(pool, table_name).await;
                         let rngs = single_default_range();
-                        writer_tx
-                            .send(WriterCmd::InitRanges {
+                        send_writer_cmd_with_stop(
+                            writer_tx,
+                            stop_signal,
+                            WriterCmd::InitRanges {
                                 table_name: table_name.to_string(),
                                 pk_column: pk.clone(),
                                 ranges: rngs.clone(),
-                            })
-                            .await
-                            .map_err(|_| "Writer disk tertutup".to_string())?;
+                            },
+                        )
+                        .await?;
                         (pk, rngs)
                     }
                 };
@@ -3426,13 +3673,15 @@ async fn dump_or_resume_one_table(
         footer.push_str(&build_postamble(dialect, disable_fk_checks));
     }
 
-    writer_tx
-        .send(WriterCmd::TableCompleted {
+    send_writer_cmd_with_stop(
+        writer_tx,
+        stop_signal,
+        WriterCmd::TableCompleted {
             table_name: table_name.to_string(),
             footer_bytes: footer.into_bytes(),
-        })
-        .await
-        .map_err(|_| "Writer disk tertutup".to_string())?;
+        },
+    )
+    .await?;
 
     Ok(())
 }
@@ -3446,6 +3695,7 @@ fn is_non_retriable_error(err: &str) -> bool {
         || lower.contains("disk full")
         || lower.contains("permission denied")
         || lower.contains("access is denied")
+        || lower.contains("writer disk tertutup")
 }
 
 pub async fn run_streaming_dump(
@@ -3508,6 +3758,11 @@ pub async fn run_streaming_dump(
 
     let start_instant = Instant::now();
     let mut attempt: u32 = 0;
+
+    crate::commands::log_msg(&format!(
+        "[dbms_dump] start dump_id={} split_mode={} tables={} concurrency={} batch_rows={} gzip={} resume={}",
+        req.dump_id, req.split_mode, total_tables, concurrency, batch_rows, req.compress_gzip, resumed_from_checkpoint
+    ));
 
     loop {
         if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
@@ -3713,6 +3968,9 @@ pub async fn run_streaming_dump(
 
             Some(tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(150));
+                let mut rate_at = Instant::now();
+                let mut rate_rows = prior_rows;
+                let mut rate_ema = 0.0_f64;
                 loop {
                     interval.tick().await;
                     if done_c.load(Ordering::Relaxed) {
@@ -3722,9 +3980,21 @@ pub async fn run_streaming_dump(
                     let bytes = bytes_c.load(Ordering::Relaxed);
                     let comp = comp_c.load(Ordering::Relaxed);
                     let elapsed_ms = start_instant.elapsed().as_millis() as u64;
-                    let session_rows = rows.saturating_sub(prior_rows);
-                    let rps = if elapsed_ms > 0 {
-                        (session_rows.saturating_mul(1000)) / elapsed_ms
+                    let dt = rate_at.elapsed().as_secs_f64();
+                    if dt >= 1.0 {
+                        let inst = rows.saturating_sub(rate_rows) as f64 / dt;
+                        rate_ema = if rate_ema == 0.0 {
+                            inst
+                        } else {
+                            rate_ema * 0.5 + inst * 0.5
+                        };
+                        rate_at = Instant::now();
+                        rate_rows = rows;
+                    }
+                    let rps = if rate_ema > 0.0 {
+                        rate_ema as u64
+                    } else if elapsed_ms > 0 {
+                        (rows.saturating_sub(prior_rows).saturating_mul(1000)) / elapsed_ms
                     } else {
                         0
                     };
@@ -3801,7 +4071,7 @@ pub async fn run_streaming_dump(
             };
 
             let sem = Arc::new(Semaphore::new(effective_table_workers));
-            let mut worker_handles = Vec::with_capacity(total_tables);
+            let mut worker_set = tokio::task::JoinSet::new();
             let safe_db = sanitize_filename_part(&db_label);
             let ext = if req.compress_gzip { "sql.gz" } else { "sql" };
 
@@ -3859,7 +4129,7 @@ pub async fn run_streaming_dump(
                 let dis_fk = req.disable_fk_checks;
                 let gzip = req.compress_gzip;
 
-                worker_handles.push(tokio::spawn(async move {
+                worker_set.spawn(async move {
                     let _permit = permit;
                     if ss.load(Ordering::Relaxed) != STOP_NONE {
                         return Err("STOPPED".to_string());
@@ -3907,31 +4177,57 @@ pub async fn run_streaming_dump(
                     .await;
 
                     drop(writer_tx);
-                    let join_res = writer_join
-                        .await
-                        .map_err(|e| format!("Writer join error: {}", e))?;
+                    let join_res = match tokio::time::timeout(
+                        WRITER_JOIN_ABORT_TIMEOUT,
+                        writer_join,
+                    )
+                    .await
+                    {
+                        Ok(res) => res.map_err(|e| format!("Writer join error: {}", e))?,
+                        Err(_) => {
+                            crate::commands::log_msg(&format!(
+                                "[dbms_dump] Timeout menunggu writer disk '{}' ({} dtk)",
+                                tbl_name,
+                                WRITER_JOIN_ABORT_TIMEOUT.as_secs()
+                            ));
+                            Err("Timeout menyimpan buffer terakhir ke disk".to_string())
+                        }
+                    };
 
                     tbl_res?;
                     join_res?;
 
                     cc.fetch_add(1, Ordering::Relaxed);
                     Ok(())
-                }));
+                });
             }
 
             let mut first_err: Option<String> = None;
-            for h in worker_handles {
-                match h.await {
+            while let Some(res) = worker_set.join_next().await {
+                match res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         if first_err.is_none() {
-                            first_err = Some(e);
+                            first_err = Some(e.clone());
+                        }
+                        if e != "STOPPED" && stop_signal.load(Ordering::Relaxed) == STOP_NONE {
+                            crate::commands::log_msg(&format!(
+                                "[dbms_dump] Membatalkan worker tabel lain karena error: {}",
+                                e
+                            ));
+                            worker_set.abort_all();
+                            break;
                         }
                     }
                     Err(e) => {
+                        if e.is_cancelled() {
+                            continue;
+                        }
                         if first_err.is_none() {
                             first_err = Some(format!("Task panic: {}", e));
                         }
+                        worker_set.abort_all();
+                        break;
                     }
                 }
             }
@@ -3990,12 +4286,14 @@ pub async fn run_streaming_dump(
                         &format!("{} tabel", total_tables),
                         req.disable_fk_checks,
                     );
-                    writer_tx
-                        .send(WriterCmd::GlobalPreamble {
+                    send_writer_cmd_with_stop(
+                        &writer_tx,
+                        &stop_signal,
+                        WriterCmd::GlobalPreamble {
                             bytes: preamble.into_bytes(),
-                        })
-                        .await
-                        .map_err(|_| "Writer disk tertutup".to_string())?;
+                        },
+                    )
+                    .await?;
                 }
 
                 for tbl_hint in &req.tables {
@@ -4041,21 +4339,31 @@ pub async fn run_streaming_dump(
                 }
 
                 let postamble = build_postamble(dialect, req.disable_fk_checks);
-                writer_tx
-                    .send(WriterCmd::RawBytes {
+                send_writer_cmd_with_stop(
+                    &writer_tx,
+                    &stop_signal,
+                    WriterCmd::RawBytes {
                         bytes: postamble.into_bytes(),
-                    })
-                    .await
-                    .map_err(|_| "Writer disk tertutup".to_string())?;
+                    },
+                )
+                .await?;
 
                 Ok::<(), String>(())
             }
             .await;
 
             drop(writer_tx);
-            let join_res = writer_join
-                .await
-                .map_err(|e| format!("Writer join error: {}", e))?;
+            let join_res = match tokio::time::timeout(WRITER_JOIN_ABORT_TIMEOUT, writer_join).await
+            {
+                Ok(res) => res.map_err(|e| format!("Writer join error: {}", e))?,
+                Err(_) => {
+                    crate::commands::log_msg(&format!(
+                        "[dbms_dump] Timeout menunggu writer single file ({} dtk)",
+                        WRITER_JOIN_ABORT_TIMEOUT.as_secs()
+                    ));
+                    Err("Timeout menyimpan buffer terakhir ke disk".to_string())
+                }
+            };
 
             run_seq.and_then(|_| join_res.map(|_| ()))
         };
@@ -4064,7 +4372,16 @@ pub async fn run_streaming_dump(
         if let Some(th) = ticker_handle {
             let _ = th.await;
         }
-        engine_pool.close().await;
+        if tokio::time::timeout(POOL_CLOSE_TIMEOUT, engine_pool.close())
+            .await
+            .is_err()
+        {
+            crate::commands::log_msg(&format!(
+                "[dbms_dump] engine_pool.close() timeout setelah {} dtk (dump_id={})",
+                POOL_CLOSE_TIMEOUT.as_secs(),
+                req.dump_id
+            ));
+        }
 
         let elapsed_ms = start_instant.elapsed().as_millis() as u64;
         let total_rows = rows_counter.load(Ordering::Relaxed);
@@ -4120,6 +4437,14 @@ pub async fn run_streaming_dump(
                 });
             }
             Err(err) => {
+                crate::commands::log_msg(&format!(
+                    "[dbms_dump] attempt {} berakhir error (dump_id={}, rows={}, stop={}): {}",
+                    attempt,
+                    req.dump_id,
+                    total_rows,
+                    stop_signal.load(Ordering::Relaxed),
+                    err
+                ));
                 if stop_signal.load(Ordering::Relaxed) != STOP_NONE || err == "STOPPED" {
                     break;
                 }

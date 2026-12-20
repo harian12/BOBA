@@ -2408,6 +2408,68 @@ pub async fn dbms_start_dump(
 }
 
 #[tauri::command]
+pub async fn dbms_import_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: crate::dbms::DbConnectionConfig,
+    request: crate::dbms_import::DbImportRequest,
+) -> Result<(), String> {
+    use tauri::Emitter;
+
+    if !std::path::Path::new(&request.file_path).is_file() {
+        return Err(format!("File tidak ditemukan: {}", request.file_path));
+    }
+    let stop = crate::dbms_import::register_import(&request.import_id)?;
+
+    let ssh_manager = state.ssh_manager.clone();
+    let current_vault = state.current_vault.clone();
+    let app_for_resolver = app.clone();
+    let cfg_for_resolver = config.clone();
+    let resolver: crate::dbms_dump::ConfigResolver = Arc::new(move |force_reconnect| {
+        let app_c = app_for_resolver.clone();
+        let ssh_c = ssh_manager.clone();
+        let vault_c = current_vault.clone();
+        let cfg_c = cfg_for_resolver.clone();
+        Box::pin(async move {
+            resolve_db_config_with_tunnel_shared(&app_c, &ssh_c, &vault_c, cfg_c, force_reconnect)
+                .await
+        })
+    });
+
+    let app_for_events = app.clone();
+    let cb: crate::dbms_import::ImportCallback = Arc::new(move |evt| {
+        let _ = app_for_events.emit("dbms-import-progress", evt);
+    });
+
+    let import_id = request.import_id.clone();
+    tokio::spawn(async move {
+        crate::dbms_import::run_import(resolver, request, stop, cb).await;
+        crate::dbms_import::unregister_import(&import_id);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dbms_import_preview_csv(
+    file_path: String,
+    delimiter: Option<String>,
+) -> Result<crate::dbms_import::CsvPreview, String> {
+    if !std::path::Path::new(&file_path).is_file() {
+        return Err(format!("File tidak ditemukan: {}", file_path));
+    }
+    tokio::task::spawn_blocking(move || {
+        crate::dbms_import::preview_csv(&file_path, delimiter.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Gagal membaca preview CSV: {}", e))?
+}
+
+#[tauri::command]
+pub async fn dbms_import_stop(import_id: String, cancel: bool) -> Result<bool, String> {
+    Ok(crate::dbms_import::stop_import(&import_id, cancel))
+}
+
+#[tauri::command]
 pub async fn dbms_pause_dump(
     state: State<'_, AppState>,
     dump_id: String,

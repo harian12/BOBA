@@ -185,6 +185,51 @@ export interface DbDumpRequest {
   autoRetryCount?: number;
 }
 
+export type DbImportStatus = 'running' | 'reconnecting' | 'paused' | 'cancelled' | 'completed' | 'error';
+
+export interface DbImportRequest {
+  importId: string;
+  selectedDb?: string;
+  filePath: string;
+  startOffset?: number;
+  disableFkChecks: boolean;
+  onError: 'stop' | 'skip';
+  mode?: 'sql' | 'csv';
+  targetTable?: string;
+  csvDelimiter?: string;
+  csvHasHeader?: boolean;
+  csvBatchRows?: number;
+  csvEmptyAsNull?: boolean;
+}
+
+export interface CsvImportPreview {
+  fileSize: number;
+  delimiter: string;
+  headers: string[];
+  sampleRows: string[][];
+  isGzip: boolean;
+}
+
+export interface DbImportProgressEvent {
+  importId: string;
+  status: DbImportStatus;
+  bytesRead: number;
+  totalBytes: number;
+  statementsDone: number;
+  statementsFailed: number;
+  rowsAffected: number;
+  elapsedMs: number;
+  rowsPerSec: number;
+  percent: number;
+  resumeOffset: number;
+  canResume: boolean;
+  retryAttempt: number;
+  maxRetries: number;
+  currentStatementSecs: number;
+  message: string;
+  errorLogPath: string;
+}
+
 export interface DbDumpProgressEvent {
   dumpId: string;
   currentTable: string;
