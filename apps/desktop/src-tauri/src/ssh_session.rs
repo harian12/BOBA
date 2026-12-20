@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use futures_util::stream::{FuturesOrdered, StreamExt};
 use parking_lot::Mutex;
 use russh::client::{self, Handler};
 use russh::ChannelMsg;
@@ -6,13 +7,21 @@ use russh_keys::key::KeyPair;
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, Mutex as TokioMutex};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use base64::Engine;
+
+use crate::sftp_transfer::{
+    is_script_or_exec_name, is_transient_sftp_error, pipeline_depth_for, read_chunk_fill,
+    sftp_client_config, sh_quote, ActiveUploadStream, ConcurrencyGate, DirEnsureCache,
+    SftpTransferClient, SpeedMeter, TransferGuard, DEFAULT_TRANSFER_CONCURRENCY,
+    LOCAL_IO_BUF_CAPACITY, SFTP_BINARY_MAX_BYTES, SFTP_TRANSFER_POOL_SIZE,
+    SSH_CHANNEL_WINDOW_SIZE, SSH_MAX_PACKET_SIZE,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteFileItem {
@@ -293,7 +302,15 @@ pub struct ActiveSession {
     pub input_tx: mpsc::UnboundedSender<Vec<u8>>,
     pub resize_tx: mpsc::UnboundedSender<(u32, u32)>,
     pub session_handle: Arc<TokioMutex<client::Handle<ClientHandler>>>,
+    /// Dedicated SFTP channel for browsing/metadata/editor (kept separate from bulk transfers)
     pub sftp: Option<Arc<SftpSession>>,
+    /// Dedicated pool of pipelined `RawSftpSession` channels for bulk file/folder transfers
+    pub transfer_pool: Vec<Arc<SftpTransferClient>>,
+    pub transfer_rr: Arc<AtomicUsize>,
+    pub transfer_pool_init_lock: Arc<TokioMutex<()>>,
+    pub transfer_pool_max_reached: bool,
+    /// Per-session dynamic transfer concurrency gate (prevents FE×BE folder stacking explosion)
+    pub transfer_gate: Arc<ConcurrencyGate>,
     pub sftp_sudo: bool,
     pub sftp_sudo_command: Option<String>,
     pub host: String,
@@ -315,6 +332,7 @@ pub struct LogStream {
 pub struct SshManager {
     sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
     active_transfers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active_upload_streams: Arc<Mutex<HashMap<String, Arc<ActiveUploadStream>>>>,
     pub concurrency: Arc<AtomicUsize>,
     active_semaphores: Arc<Mutex<HashMap<u64, (usize, Arc<tokio::sync::Semaphore>)>>>,
     next_semaphore_id: Arc<AtomicU64>,
@@ -335,7 +353,8 @@ impl SshManager {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_transfers: Arc::new(Mutex::new(HashMap::new())),
-            concurrency: Arc::new(AtomicUsize::new(10)),
+            active_upload_streams: Arc::new(Mutex::new(HashMap::new())),
+            concurrency: Arc::new(AtomicUsize::new(DEFAULT_TRANSFER_CONCURRENCY)),
             active_semaphores: Arc::new(Mutex::new(HashMap::new())),
             next_semaphore_id: Arc::new(AtomicU64::new(1)),
             next_conn_id: Arc::new(AtomicU64::new(1)),
@@ -361,6 +380,12 @@ impl SshManager {
     pub fn set_concurrency(&self, new_val: usize) {
         let val = new_val.clamp(1, 20);
         self.concurrency.store(val, Ordering::SeqCst);
+        {
+            let sessions = self.sessions.lock();
+            for s in sessions.values() {
+                s.transfer_gate.set_limit(val);
+            }
+        }
         let mut map = self.active_semaphores.lock();
         for (_, (cur_limit, sem)) in map.iter_mut() {
             if val > *cur_limit {
@@ -375,6 +400,13 @@ impl SshManager {
             }
         }
         crate::commands::log_msg(&format!("Concurrency updated to {} across active transfers", val));
+    }
+
+    pub fn get_session_gate(&self, session_id: &str) -> Arc<ConcurrencyGate> {
+        if let Some(s) = self.sessions.lock().get(session_id) {
+            return s.transfer_gate.clone();
+        }
+        ConcurrencyGate::new(self.get_concurrency())
     }
 
     pub fn register_semaphore(&self, initial: usize) -> (u64, Arc<tokio::sync::Semaphore>) {
@@ -469,11 +501,24 @@ impl SshManager {
         ssh_config.keepalive_interval = Some(std::time::Duration::from_secs(15));
         ssh_config.keepalive_max = 4;
         ssh_config.inactivity_timeout = Some(std::time::Duration::from_secs(3600));
+        ssh_config.window_size = SSH_CHANNEL_WINDOW_SIZE;
+        ssh_config.maximum_packet_size = SSH_MAX_PACKET_SIZE;
+        // Prefer AES-256-GCM first to leverage hardware AES-NI on modern CPUs for bulk SFTP transfers.
+        ssh_config.preferred.cipher = std::borrow::Cow::Owned(vec![
+            russh::cipher::AES_256_GCM,
+            russh::cipher::CHACHA20_POLY1305,
+            russh::cipher::AES_256_CTR,
+            russh::cipher::AES_192_CTR,
+            russh::cipher::AES_128_CTR,
+        ]);
         let config = Arc::new(ssh_config);
         let sh = ClientHandler;
 
-        let addr = format!("{}:{}", host, port);
-        let mut session = client::connect(config, addr, sh)
+        let socket = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .map_err(|e| format!("Connection error: {}", e))?;
+        let _ = socket.set_nodelay(true);
+        let mut session = client::connect_stream(config, socket, sh)
             .await
             .map_err(|e| format!("Connection error: {}", e))?;
 
@@ -507,7 +552,7 @@ impl SshManager {
             };
 
             if req_ok {
-                if let Ok(sftp) = SftpSession::new(sftp_channel.into_stream()).await {
+                if let Ok(sftp) = SftpSession::new_with_config(sftp_channel.into_stream(), sftp_client_config()).await {
                     sftp_client_opt = Some(Arc::new(sftp));
                 }
             }
@@ -548,6 +593,11 @@ impl SshManager {
             resize_tx,
             session_handle: Arc::new(TokioMutex::new(session)),
             sftp: sftp_client_opt,
+            transfer_pool: Vec::new(),
+            transfer_rr: Arc::new(AtomicUsize::new(0)),
+            transfer_pool_init_lock: Arc::new(TokioMutex::new(())),
+            transfer_pool_max_reached: false,
+            transfer_gate: ConcurrencyGate::new(self.get_concurrency()),
             sftp_sudo: is_sudo,
             sftp_sudo_command,
             host: host.clone(),
@@ -705,6 +755,7 @@ impl SshManager {
     /// Fix web file and folder permissions (directories -> 755, files -> 644)
     pub async fn fix_web_permissions(&self, session_id: &str, path: &str) -> Result<String, String> {
         let clean_path = if path.trim().is_empty() || path == "." { "." } else { path.trim() };
+        let q_path = sh_quote(clean_path);
         let (is_sudo, password_opt) = {
             let sessions = self.sessions.lock();
             if let Some(s) = sessions.get(session_id) {
@@ -716,22 +767,36 @@ impl SshManager {
 
         let cmd = if is_sudo {
             format!(
-                "sudo find \"{}\" -type d -exec chmod 755 {{}} + 2>/dev/null; sudo find \"{}\" -type f -exec chmod 644 {{}} + 2>/dev/null",
-                clean_path, clean_path
+                "sudo find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; sudo find {p} -type f -exec chmod 644 {{}} + 2>/dev/null",
+                p = q_path
             )
         } else if let Some(pass) = password_opt {
-            let escaped_pass = pass.replace('\'', "'\\''");
+            let q_pass = sh_quote(&pass);
             format!(
-                "printf '%s\\n' '{}' | sudo -S -p '' find \"{}\" -type d -exec chmod 755 {{}} + 2>/dev/null; printf '%s\\n' '{}' | sudo -S -p '' find \"{}\" -type f -exec chmod 644 {{}} + 2>/dev/null",
-                escaped_pass, clean_path, escaped_pass, clean_path
+                "printf '%s\\n' {pw} | sudo -S -p '' find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; printf '%s\\n' {pw} | sudo -S -p '' find {p} -type f -exec chmod 644 {{}} + 2>/dev/null",
+                pw = q_pass, p = q_path
             )
         } else {
             format!(
-                "sudo -n find \"{}\" -type d -exec chmod 755 {{}} + 2>/dev/null; sudo -n find \"{}\" -type f -exec chmod 644 {{}} + 2>/dev/null || find \"{}\" -type d -exec chmod 755 {{}} + 2>/dev/null; find \"{}\" -type f -exec chmod 644 {{}} + 2>/dev/null",
-                clean_path, clean_path, clean_path, clean_path
+                "sudo -n find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; sudo -n find {p} -type f -exec chmod 644 {{}} + 2>/dev/null || find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; find {p} -type f -exec chmod 644 {{}} + 2>/dev/null",
+                p = q_path
             )
         };
 
+        self.exec_command(session_id, &cmd).await
+    }
+
+    /// Non-destructive post-transfer permission check: adds world read/traverse only where
+    /// missing, skipping already-readable entries and never stripping executable bits.
+    pub async fn ensure_web_readable_permissions(&self, session_id: &str, path: &str) -> Result<String, String> {
+        let clean_path = if path.trim().is_empty() || path == "." { "." } else { path.trim() };
+        let q_path = sh_quote(clean_path);
+        let is_sudo = self.sftp_get_sudo_status(session_id);
+        let pfx = if is_sudo { "sudo -n " } else { "" };
+        let cmd = format!(
+            "{pfx}find {p} -type d ! -perm -005 -exec chmod o+rx {{}} + 2>/dev/null; {pfx}find {p} -type f ! -perm -004 -exec chmod o+r {{}} + 2>/dev/null",
+            pfx = pfx, p = q_path
+        );
         self.exec_command(session_id, &cmd).await
     }
 
@@ -1357,9 +1422,53 @@ echo "---END---"
             .collect()
     }
 
-    /// Get active SFTP session or lazily initialize one
+    fn build_sudo_sftp_cmd(pass_opt: Option<&str>, custom_command: Option<&str>) -> String {
+        if let Some(c) = custom_command {
+            if !c.trim().is_empty() {
+                return c.to_string();
+            }
+        }
+        if let Some(pass) = pass_opt {
+            let escaped_pass = pass.replace('\'', "'\\''");
+            format!(
+                "printf '%s\\n' '{}' | sudo -S -p '' sh -c 'for p in /usr/libexec/openssh/sftp-server /usr/lib/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do [ -x \"$p\" ] && exec \"$p\"; done; exec sftp-server'",
+                escaped_pass
+            )
+        } else {
+            Self::DEFAULT_SUDO_SFTP_CMD.to_string()
+        }
+    }
+
+    async fn open_sftp_channel_stream(
+        handle_arc: &Arc<TokioMutex<client::Handle<ClientHandler>>>,
+        is_sudo: bool,
+        sudo_cmd: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<russh::ChannelStream<client::Msg>, String> {
+        let handle = handle_arc.lock().await;
+        let sftp_channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("Failed to open SFTP session channel: {}", e))?;
+
+        if is_sudo {
+            let cmd = Self::build_sudo_sftp_cmd(password, sudo_cmd);
+            sftp_channel
+                .exec(true, cmd)
+                .await
+                .map_err(|e| format!("Failed to execute sudo SFTP on remote server: {}", e))?;
+        } else {
+            sftp_channel
+                .request_subsystem(true, "sftp")
+                .await
+                .map_err(|e| format!("Failed to request SFTP subsystem on server: {}", e))?;
+        }
+        Ok(sftp_channel.into_stream())
+    }
+
+    /// Get active browse/metadata SFTP session or lazily initialize one
     async fn get_or_init_sftp(&self, session_id: &str) -> Result<Arc<SftpSession>, String> {
-        let (existing_sftp, handle_opt, is_sudo, sudo_cmd) = {
+        let (existing_sftp, handle_opt, is_sudo, sudo_cmd, pass_opt) = {
             let sessions = self.sessions.lock();
             match sessions.get(session_id) {
                 Some(s) => (
@@ -1367,8 +1476,9 @@ echo "---END---"
                     Some(s.session_handle.clone()),
                     s.sftp_sudo,
                     s.sftp_sudo_command.clone(),
+                    s.password.clone(),
                 ),
-                None => (None, None, false, None),
+                None => (None, None, false, None, None),
             }
         };
 
@@ -1377,26 +1487,15 @@ echo "---END---"
         }
 
         if let Some(handle_arc) = handle_opt {
-            let handle = handle_arc.lock().await;
-            let sftp_channel = handle
-                .channel_open_session()
-                .await
-                .map_err(|e| format!("Failed to open SFTP session channel: {}", e))?;
+            let stream = Self::open_sftp_channel_stream(
+                &handle_arc,
+                is_sudo,
+                sudo_cmd.as_deref(),
+                pass_opt.as_deref(),
+            )
+            .await?;
 
-            if is_sudo {
-                let cmd = sudo_cmd.as_deref().unwrap_or(Self::DEFAULT_SUDO_SFTP_CMD);
-                sftp_channel
-                    .exec(true, cmd)
-                    .await
-                    .map_err(|e| format!("Failed to execute sudo SFTP on remote server: {}", e))?;
-            } else {
-                sftp_channel
-                    .request_subsystem(true, "sftp")
-                    .await
-                    .map_err(|e| format!("Failed to request SFTP subsystem on server: {}", e))?;
-            }
-
-            let sftp = SftpSession::new(sftp_channel.into_stream())
+            let sftp = SftpSession::new_with_config(stream, sftp_client_config())
                 .await
                 .map_err(|e| {
                     if is_sudo {
@@ -1420,6 +1519,115 @@ echo "---END---"
         Err("SSH session not found or disconnected".into())
     }
 
+    /// Get a healthy pipelined SFTP transfer client from the session's dedicated transfer pool.
+    /// Kept separate from the browse/metadata channel so bulk transfers never block UI listing.
+    pub async fn get_transfer_client(&self, session_id: &str) -> Result<Arc<SftpTransferClient>, String> {
+        let (fast_pick, init_lock, handle_arc, is_sudo, sudo_cmd, pass_opt, rr_arc) = {
+            let mut sessions = self.sessions.lock();
+            let s = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| "SSH session not found or disconnected".to_string())?;
+            s.transfer_pool.retain(|c| c.is_alive());
+            let pool_len = s.transfer_pool.len();
+            let pick = if pool_len >= SFTP_TRANSFER_POOL_SIZE
+                || (s.transfer_pool_max_reached && pool_len > 0)
+            {
+                let idx = s.transfer_rr.fetch_add(1, Ordering::Relaxed) % pool_len;
+                Some(s.transfer_pool[idx].clone())
+            } else {
+                None
+            };
+            (
+                pick,
+                s.transfer_pool_init_lock.clone(),
+                s.session_handle.clone(),
+                s.sftp_sudo,
+                s.sftp_sudo_command.clone(),
+                s.password.clone(),
+                s.transfer_rr.clone(),
+            )
+        };
+
+        if let Some(client) = fast_pick {
+            return Ok(client);
+        }
+
+        let _init_guard = init_lock.lock().await;
+
+        // Re-check pool under init lock to avoid channel creation stampede
+        let existing_fallback = {
+            let mut sessions = self.sessions.lock();
+            let s = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| "SSH session not found or disconnected".to_string())?;
+            s.transfer_pool.retain(|c| c.is_alive());
+            let pool_len = s.transfer_pool.len();
+            if pool_len >= SFTP_TRANSFER_POOL_SIZE
+                || (s.transfer_pool_max_reached && pool_len > 0)
+            {
+                let idx = rr_arc.fetch_add(1, Ordering::Relaxed) % pool_len;
+                return Ok(s.transfer_pool[idx].clone());
+            }
+            s.transfer_pool.first().cloned()
+        };
+
+        let open_res = Self::open_sftp_channel_stream(
+            &handle_arc,
+            is_sudo,
+            sudo_cmd.as_deref(),
+            pass_opt.as_deref(),
+        )
+        .await;
+
+        let stream = match open_res {
+            Ok(st) => st,
+            Err(e) => {
+                if let Some(fallback) = existing_fallback {
+                    let mut sessions = self.sessions.lock();
+                    if let Some(s) = sessions.get_mut(session_id) {
+                        s.transfer_pool_max_reached = true;
+                    }
+                    crate::commands::log_msg(&format!(
+                        "Transfer pool capped on existing channels for '{}' ({})",
+                        session_id, e
+                    ));
+                    return Ok(fallback);
+                }
+                return Err(e);
+            }
+        };
+
+        match SftpTransferClient::init(stream).await {
+            Ok(c) => {
+                let arc = Arc::new(c);
+                let mut sessions = self.sessions.lock();
+                if let Some(s) = sessions.get_mut(session_id) {
+                    s.transfer_pool.push(arc.clone());
+                }
+                Ok(arc)
+            }
+            Err(e) => {
+                if let Some(fallback) = existing_fallback {
+                    let mut sessions = self.sessions.lock();
+                    if let Some(s) = sessions.get_mut(session_id) {
+                        s.transfer_pool_max_reached = true;
+                    }
+                    return Ok(fallback);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub fn invalidate_transfer_client(&self, session_id: &str, broken: &Arc<SftpTransferClient>) {
+        broken.mark_dead();
+        let mut sessions = self.sessions.lock();
+        if let Some(s) = sessions.get_mut(session_id) {
+            s.transfer_pool.retain(|c| c.is_alive());
+            s.transfer_pool_max_reached = false;
+        }
+    }
+
     /// Dynamically elevate or demote an active SFTP session to/from Sudo (Root) mode
     pub async fn sftp_set_sudo(
         &self,
@@ -1435,39 +1643,15 @@ echo "---END---"
             (s.session_handle.clone(), s.password.clone())
         };
 
-        let handle = handle_arc.lock().await;
-        let sftp_channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("Failed to open new SFTP channel: {}", e))?;
+        let stream = Self::open_sftp_channel_stream(
+            &handle_arc,
+            enable,
+            custom_command.as_deref(),
+            pass_opt.as_deref(),
+        )
+        .await?;
 
-        if enable {
-            let default_cmd = if let Some(pass) = &pass_opt {
-                let escaped_pass = pass.replace('\'', "'\\''");
-                format!(
-                    "printf '%s\\n' '{}' | sudo -S -p '' sh -c 'for p in /usr/libexec/openssh/sftp-server /usr/lib/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do [ -x \"$p\" ] && exec \"$p\"; done; exec sftp-server'",
-                    escaped_pass
-                )
-            } else {
-                Self::DEFAULT_SUDO_SFTP_CMD.to_string()
-            };
-
-            let cmd = match &custom_command {
-                Some(c) if !c.trim().is_empty() => c.as_str(),
-                _ => default_cmd.as_str(),
-            };
-            sftp_channel
-                .exec(true, cmd)
-                .await
-                .map_err(|e| format!("Failed to execute sudo SFTP command on remote server: {}", e))?;
-        } else {
-            sftp_channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(|e| format!("Failed to request standard SFTP subsystem: {}", e))?;
-        }
-
-        let sftp = SftpSession::new(sftp_channel.into_stream())
+        let sftp = SftpSession::new_with_config(stream, sftp_client_config())
             .await
             .map_err(|e| {
                 if enable {
@@ -1483,6 +1667,8 @@ echo "---END---"
             let mut sessions = self.sessions.lock();
             if let Some(s) = sessions.get_mut(session_id) {
                 s.sftp = Some(arc_sftp);
+                s.transfer_pool.clear();
+                s.transfer_pool_max_reached = false;
                 s.sftp_sudo = enable;
                 if custom_command.is_some() {
                     s.sftp_sudo_command = custom_command;
@@ -1618,14 +1804,33 @@ echo "---END---"
 
     pub async fn download_binary(&self, session_id: &str, path: &str) -> Result<String, String> {
         let sftp = self.get_or_init_sftp(session_id).await?;
-        let mut file = sftp.open(path).await.map_err(|e| format!("Failed to open remote file: {}", e))?;
+        if let Ok(meta) = sftp.metadata(path).await {
+            if let Some(sz) = meta.size {
+                if sz > SFTP_BINARY_MAX_BYTES {
+                    return Err(format!(
+                        "File terlalu besar untuk unduhan base64 ({:.1} MB, batas 50 MB). Gunakan streaming download.",
+                        sz as f64 / (1024.0 * 1024.0)
+                    ));
+                }
+            }
+        }
+        let file = sftp.open(path).await.map_err(|e| format!("Failed to open remote file: {}", e))?;
         let mut content = Vec::new();
-        file.read_to_end(&mut content).await.map_err(|e| format!("Failed to read file: {}", e))?;
+        let mut limited = file.take(SFTP_BINARY_MAX_BYTES + 1);
+        limited.read_to_end(&mut content).await.map_err(|e| format!("Failed to read file: {}", e))?;
+        let mut file = limited.into_inner();
         let _ = file.shutdown().await;
+        if content.len() as u64 > SFTP_BINARY_MAX_BYTES {
+            return Err("File terlalu besar untuk unduhan base64 (melebihi 50 MB). Gunakan streaming download.".into());
+        }
         Ok(base64::engine::general_purpose::STANDARD.encode(&content))
     }
 
     pub async fn upload_binary(&self, session_id: &str, path: &str, base64_data: &str) -> Result<(), String> {
+        let max_b64_len = ((SFTP_BINARY_MAX_BYTES as usize) / 3 + 1) * 4;
+        if base64_data.len() > max_b64_len {
+            return Err("Payload base64 melebihi batas 50 MB. Gunakan streaming upload.".into());
+        }
         let sftp = self.get_or_init_sftp(session_id).await?;
         let raw_bytes = base64::engine::general_purpose::STANDARD
             .decode(base64_data)
@@ -1645,10 +1850,12 @@ echo "---END---"
         file.write_all(&raw_bytes).await.map_err(|e| format!("Failed to write binary data: {}", e))?;
         let _ = file.shutdown().await;
 
-        let _ = sftp.set_metadata(path, russh_sftp::protocol::FileAttributes {
-            permissions: Some(0o644),
-            ..Default::default()
-        }).await;
+        if !is_script_or_exec_name(path) {
+            let _ = sftp.set_metadata(path, russh_sftp::protocol::FileAttributes {
+                permissions: Some(0o644),
+                ..Default::default()
+            }).await;
+        }
 
         Ok(())
     }
@@ -1695,8 +1902,9 @@ echo "---END---"
         let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
         let is_absolute = clean.starts_with('/');
 
+        // Walk back from the leaf to find missing segments instead of stat-ing from root every time.
+        let mut prefixes = Vec::with_capacity(parts.len());
         let mut current = if is_absolute { String::from("/") } else { String::new() };
-
         for part in parts {
             if is_absolute && current == "/" {
                 current.push_str(part);
@@ -1706,73 +1914,105 @@ echo "---END---"
                 current.push('/');
                 current.push_str(part);
             }
-
-            // Abaikan direktori root sistem yang pasti sudah ada & biasanya restricted
-            if current == "/home" || current == "/var" || current == "/usr" || current == "/etc" || current == "/root" || current == "/opt" || current == "/srv" {
+            if matches!(current.as_str(), "/home" | "/var" | "/usr" | "/etc" | "/root" | "/opt" | "/srv") {
                 continue;
             }
+            prefixes.push(current.clone());
+        }
 
-            // Jika direktori sudah ada, tidak perlu panggil create_dir
-            if sftp.metadata(&current).await.is_ok() {
-                continue;
+        let mut to_create = Vec::new();
+        for p in prefixes.iter().rev() {
+            if sftp.metadata(p).await.is_ok() {
+                break;
             }
-
-            // Attempt to create directory, ignore error if already exists
-            let _ = sftp.create_dir(&current).await;
+            to_create.push(p);
+        }
+        for p in to_create.into_iter().rev() {
+            let _ = sftp.create_dir(p).await;
         }
 
         Ok(())
     }
 
-    /// Robustly ensure a remote directory exists, using SFTP create_dir with fallback to SSH mkdir -p (or sudo mkdir -p)
+    /// Robustly ensure a remote directory exists, using SFTP create_dir with fallback to SSH mkdir -p (or sudo mkdir -p + chown)
     pub async fn ensure_dir_exists(&self, session_id: &str, sftp: &SftpSession, path: &str) -> Result<(), String> {
         let clean_raw = path.replace('\\', "/");
         let clean = clean_raw.trim_end_matches('/');
         if clean.is_empty() || clean == "." || clean == "/" {
             return Ok(());
         }
+        let q_clean = sh_quote(clean);
 
-        // 1. Cek dulu apakah direktori sudah ada!
-        if tokio::time::timeout(std::time::Duration::from_secs(5), sftp.metadata(clean)).await.map_or(false, |r| r.is_ok()) {
+        // 1. Fast check if already exists
+        if tokio::time::timeout(std::time::Duration::from_secs(5), sftp.metadata(clean))
+            .await
+            .map_or(false, |r| r.is_ok())
+        {
             return Ok(());
         }
 
-        // 2. Coba lewat standar SFTP mkdir_p
+        // 2. Standard SFTP mkdir_p (only creates missing tail segments)
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), Self::mkdir_p_recursive(sftp, clean)).await;
 
-        // Cek apakah sudah ada setelah SFTP mkdir_p
-        if tokio::time::timeout(std::time::Duration::from_secs(5), sftp.metadata(clean)).await.map_or(false, |r| r.is_ok()) {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), sftp.metadata(clean))
+            .await
+            .map_or(false, |r| r.is_ok())
+        {
             return Ok(());
         }
 
-        // 3. Fallback SSH shell commands (dengan timeout singkat 5s agar tidak deadlock)
+        // 3. Fallback SSH shell commands (escaped, no world-writable chmod 777)
         let password_opt = {
             let sessions = self.sessions.lock();
             sessions.get(session_id).and_then(|s| s.password.clone())
         };
 
-        // A. Coba shell mkdir -p standar
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.exec_command(session_id, &format!("mkdir -p \"{}\"", clean))).await;
-        if tokio::time::timeout(std::time::Duration::from_secs(3), sftp.metadata(clean)).await.map_or(false, |r| r.is_ok()) {
+        // A. Standard mkdir -p
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.exec_command(session_id, &format!("mkdir -p {}", q_clean)),
+        )
+        .await;
+        if tokio::time::timeout(std::time::Duration::from_secs(3), sftp.metadata(clean))
+            .await
+            .map_or(false, |r| r.is_ok())
+        {
             return Ok(());
         }
 
-        // B. Coba sudo -n (tanpa password) jika server mengizinkan NOPASSWD sudo + chmod 777 agar SFTP non-root bisa menulis
-        let sudo_cmd = format!("sudo -n mkdir -p \"{}\" && sudo -n chmod 777 \"{}\"", clean, clean);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.exec_command(session_id, &sudo_cmd)).await;
-        if tokio::time::timeout(std::time::Duration::from_secs(3), sftp.metadata(clean)).await.map_or(false, |r| r.is_ok()) {
+        // B. NOPASSWD sudo mkdir -p + chown to current SSH user (keeps safe permissions instead of 777)
+        let sudo_cmd = format!(
+            "u=$(id -u); g=$(id -g); sudo -n mkdir -p {p} && sudo -n chown \"$u:$g\" {p}",
+            p = q_clean
+        );
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.exec_command(session_id, &sudo_cmd),
+        )
+        .await;
+        if tokio::time::timeout(std::time::Duration::from_secs(3), sftp.metadata(clean))
+            .await
+            .map_or(false, |r| r.is_ok())
+        {
             return Ok(());
         }
 
-        // C. Coba dengan password sesi jika tersedia
+        // C. Password sudo fallback if session password is available
         if let Some(pass) = password_opt {
-            let escaped_pass = pass.replace('\'', "'\\''");
+            let q_pass = sh_quote(&pass);
             let pass_cmd = format!(
-                "printf '%s\\n' '{}' | sudo -S -p '' mkdir -p \"{}\" && printf '%s\\n' '{}' | sudo -S -p '' chmod 777 \"{}\"",
-                escaped_pass, clean, escaped_pass, clean
+                "u=$(id -u); g=$(id -g); printf '%s\\n' {pw} | sudo -S -p '' mkdir -p {p} && printf '%s\\n' {pw} | sudo -S -p '' chown \"$u:$g\" {p}",
+                pw = q_pass, p = q_clean
             );
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.exec_command(session_id, &pass_cmd)).await;
-            if tokio::time::timeout(std::time::Duration::from_secs(3), sftp.metadata(clean)).await.map_or(false, |r| r.is_ok()) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.exec_command(session_id, &pass_cmd),
+            )
+            .await;
+            if tokio::time::timeout(std::time::Duration::from_secs(3), sftp.metadata(clean))
+                .await
+                .map_or(false, |r| r.is_ok())
+            {
                 return Ok(());
             }
         }
@@ -1824,6 +2064,9 @@ echo "---END---"
         if let Some(notify) = notifiers.remove(transfer_id) {
             notify.notify_waiters();
         }
+        if let Some(stream) = self.active_upload_streams.lock().get(transfer_id) {
+            stream.cancel_flag.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Cancel all in-progress transfers across all sessions immediately
@@ -1838,10 +2081,56 @@ echo "---END---"
         for (_, flag) in map.drain() {
             flag.store(true, Ordering::SeqCst);
         }
+        for stream in self.active_upload_streams.lock().values() {
+            stream.cancel_flag.store(true, Ordering::SeqCst);
+        }
         crate::commands::log_msg("All active SFTP transfers have been cancelled.");
     }
 
-    /// Stream download remote file directly to local file with real-time progress events and resume support
+    /// Emit a single SFTP progress event helper.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_progress(
+        app: &AppHandle,
+        transfer_id: &str,
+        session_id: &str,
+        file_name: &str,
+        remote_path: &str,
+        local_path: Option<String>,
+        direction: &str,
+        bytes_transferred: u64,
+        total_bytes: u64,
+        speed_bps: f64,
+        status: &str,
+        error_message: Option<String>,
+    ) {
+        let percentage = if status == "completed" {
+            100.0
+        } else if total_bytes > 0 {
+            ((bytes_transferred as f64 / total_bytes as f64) * 100.0).min(99.9) as f32
+        } else {
+            0.0
+        };
+        let _ = app.emit(
+            "sftp-progress",
+            TransferProgress {
+                transfer_id: transfer_id.to_string(),
+                session_id: session_id.to_string(),
+                file_name: file_name.to_string(),
+                remote_path: remote_path.to_string(),
+                local_path,
+                direction: direction.to_string(),
+                bytes_transferred,
+                total_bytes,
+                percentage,
+                speed_bps,
+                status: status.to_string(),
+                error_message,
+            },
+        );
+    }
+
+    /// Stream download remote file directly to local file using pipelined SFTP READs,
+    /// buffered local writes, EMA speed tracking, and verified resume support.
     pub async fn download_file_stream(
         &self,
         app: AppHandle,
@@ -1856,328 +2145,357 @@ echo "---END---"
     ) -> Result<(), String> {
         let start_epoch = self.cancel_epoch.load(Ordering::SeqCst);
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        {
-            self.active_transfers.lock().insert(transfer_id.clone(), cancel_flag.clone());
-        }
+        self.active_transfers
+            .lock()
+            .insert(transfer_id.clone(), cancel_flag.clone());
+        let _guard = TransferGuard::new(
+            self.active_transfers.clone(),
+            None,
+            transfer_id.clone(),
+        );
 
-        if cancel_flag.load(Ordering::SeqCst)
-            || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
-            || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst))
-        {
-            self.active_transfers.lock().remove(&transfer_id);
+        let is_cancelled = || {
+            cancel_flag.load(Ordering::SeqCst)
+                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
+                || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst))
+        };
+
+        if is_cancelled() {
             return Err("Transfer cancelled by user".into());
         }
-
-        let sftp = match self.get_or_init_sftp(&session_id).await {
-            Ok(s) => s,
-            Err(e) => {
-                let err_msg = format!("Failed to initialize SFTP: {}", e);
-                crate::commands::log_msg(&err_msg);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    file_name: "file".into(),
-                    remote_path: remote_path.clone(),
-                    local_path: Some(local_path.clone()),
-                    direction: "download".into(),
-                    bytes_transferred: 0,
-                    total_bytes: 0,
-                    percentage: 0.0,
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
-                self.active_transfers.lock().remove(&transfer_id);
-                return Err(err_msg);
-            }
-        };
 
         let file_name = std::path::Path::new(&remote_path)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| remote_path.clone());
 
-        let file_stat = match sftp.metadata(&remote_path).await {
-            Ok(st) => st,
+        let mut client = match self.get_transfer_client(&session_id).await {
+            Ok(c) => c,
             Err(e) => {
-                let err_msg = format!("Failed to stat remote file '{}': {}", remote_path, e);
+                let err_msg = format!("Failed to initialize SFTP: {}", e);
                 crate::commands::log_msg(&err_msg);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    file_name: file_name.clone(),
-                    remote_path: remote_path.clone(),
-                    local_path: Some(local_path.clone()),
-                    direction: "download".into(),
-                    bytes_transferred: 0,
-                    total_bytes: 0,
-                    percentage: 0.0,
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
-                self.active_transfers.lock().remove(&transfer_id);
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, 0, 0.0, "error", Some(err_msg.clone()));
                 return Err(err_msg);
             }
         };
-        let total_bytes = file_stat.size.unwrap_or(0);
-        let initial_offset = resume_from.unwrap_or(0);
 
-        // Emit transferring status immediately so it shows up in "⚡ Proses" tab (if top-level)
-        if !is_child_of_folder {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: session_id.clone(),
-                file_name: file_name.clone(),
-                remote_path: remote_path.clone(),
-                local_path: Some(local_path.clone()),
-                direction: "download".into(),
-                bytes_transferred: initial_offset,
-                total_bytes,
-                percentage: if total_bytes > 0 { (initial_offset as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                speed_bps: 0.0,
-                status: "transferring".into(),
-                error_message: None,
-            });
-        }
-
-        let mut remote_file = match sftp.open(&remote_path).await {
-            Ok(rf) => rf,
+        let file_stat = match client.stat(&remote_path).await {
+            Ok(st) => st,
             Err(e) => {
                 let err_str = e.to_string();
-                if err_str.contains("handle limit reached") || err_str.contains("Limit exceeded") {
-                    crate::commands::log_msg(&format!("Handle limit reached in download. Reconnecting SFTP for session '{}'...", session_id));
-                    self.invalidate_sftp(&session_id);
-                    if let Ok(new_sftp) = self.get_or_init_sftp(&session_id).await {
-                        match new_sftp.open(&remote_path).await {
-                            Ok(rf) => rf,
-                            Err(e2) => {
-                                let err_msg = format!("Failed to open remote file '{}': {}", remote_path, e2);
-                                crate::commands::log_msg(&err_msg);
-                                let _ = app.emit("sftp-progress", TransferProgress {
-                                    transfer_id: transfer_id.clone(),
-                                    session_id: session_id.clone(),
-                                    file_name: file_name.clone(),
-                                    remote_path: remote_path.clone(),
-                                    local_path: Some(local_path.clone()),
-                                    direction: "download".into(),
-                                    bytes_transferred: 0,
-                                    total_bytes,
-                                    percentage: 0.0,
-                                    speed_bps: 0.0,
-                                    status: "error".into(),
-                                    error_message: Some(err_msg.clone()),
-                                });
-                                self.active_transfers.lock().remove(&transfer_id);
-                                return Err(err_msg);
+                if is_transient_sftp_error(&err_str) {
+                    self.invalidate_transfer_client(&session_id, &client);
+                    match self.get_transfer_client(&session_id).await {
+                        Ok(new_c) => {
+                            client = new_c;
+                            match client.stat(&remote_path).await {
+                                Ok(st) => st,
+                                Err(e2) => {
+                                    let err_msg = format!("Failed to stat remote file '{}': {}", remote_path, e2);
+                                    crate::commands::log_msg(&err_msg);
+                                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, 0, 0.0, "error", Some(err_msg.clone()));
+                                    return Err(err_msg);
+                                }
                             }
                         }
-                    } else {
-                        let err_msg = format!("Failed to reconnect SFTP after handle limit: {}", e);
-                        crate::commands::log_msg(&err_msg);
-                        let _ = app.emit("sftp-progress", TransferProgress {
-                            transfer_id: transfer_id.clone(),
-                            session_id: session_id.clone(),
-                            file_name: file_name.clone(),
-                            remote_path: remote_path.clone(),
-                            local_path: Some(local_path.clone()),
-                            direction: "download".into(),
-                            bytes_transferred: 0,
-                            total_bytes,
-                            percentage: 0.0,
-                            speed_bps: 0.0,
-                            status: "error".into(),
-                            error_message: Some(err_msg.clone()),
-                        });
-                        self.active_transfers.lock().remove(&transfer_id);
-                        return Err(err_msg);
+                        Err(e2) => {
+                            let err_msg = format!("Failed to reconnect SFTP: {}", e2);
+                            crate::commands::log_msg(&err_msg);
+                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, 0, 0.0, "error", Some(err_msg.clone()));
+                            return Err(err_msg);
+                        }
                     }
                 } else {
-                    let err_msg = format!("Failed to open remote file '{}': {}", remote_path, e);
+                    let err_msg = format!("Failed to stat remote file '{}': {}", remote_path, e);
                     crate::commands::log_msg(&err_msg);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: remote_path.clone(),
-                        local_path: Some(local_path.clone()),
-                        direction: "download".into(),
-                        bytes_transferred: 0,
-                        total_bytes,
-                        percentage: 0.0,
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, 0, 0.0, "error", Some(err_msg.clone()));
                     return Err(err_msg);
                 }
             }
         };
-        
+        let total_bytes = file_stat.size.unwrap_or(0);
+
+        // Verify actual local partial file size before resuming so we never skip bytes or leave holes.
+        let requested_offset = resume_from.unwrap_or(0);
+        let initial_offset = if requested_offset > 0 {
+            let actual_local = tokio::fs::metadata(&local_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let verified = requested_offset.min(actual_local);
+            if total_bytes > 0 {
+                verified.min(total_bytes)
+            } else {
+                verified
+            }
+        } else {
+            0
+        };
+
+        if !is_child_of_folder {
+            Self::emit_progress(
+                &app, &transfer_id, &session_id, &file_name, &remote_path,
+                Some(local_path.clone()), "download", initial_offset, total_bytes, 0.0,
+                "transferring", None,
+            );
+        }
+
+        let remote_handle = match client.open_read(&remote_path).await {
+            Ok(h) => h,
+            Err(e) => {
+                let err_str = e.to_string();
+                if is_transient_sftp_error(&err_str) {
+                    crate::commands::log_msg(&format!("Transient SFTP error in download ({}). Reconnecting transfer channel for '{}'...", err_str, session_id));
+                    self.invalidate_transfer_client(&session_id, &client);
+                    match self.get_transfer_client(&session_id).await {
+                        Ok(new_c) => {
+                            client = new_c;
+                            match client.open_read(&remote_path).await {
+                                Ok(h) => h,
+                                Err(e2) => {
+                                    let err_msg = format!("Failed to open remote file '{}': {}", remote_path, e2);
+                                    crate::commands::log_msg(&err_msg);
+                                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                                    return Err(err_msg);
+                                }
+                            }
+                        }
+                        Err(e2) => {
+                            let err_msg = format!("Failed to reconnect SFTP after transient error: {}", e2);
+                            crate::commands::log_msg(&err_msg);
+                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                            return Err(err_msg);
+                        }
+                    }
+                } else {
+                    let err_msg = format!("Failed to open remote file '{}': {}", remote_path, e);
+                    crate::commands::log_msg(&err_msg);
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                    return Err(err_msg);
+                }
+            }
+        };
+
         if let Some(parent) = std::path::Path::new(&local_path).parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
 
-        let initial_offset = resume_from.unwrap_or(0);
-        let mut local_file = if initial_offset > 0 {
+        let local_file = if initial_offset > 0 {
             let mut f = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .open(&local_path)
                 .await
-                .map_err(|e| format!("Failed to open local destination file for resume: {}", e))?;
-            f.seek(std::io::SeekFrom::Start(initial_offset))
-                .await
-                .map_err(|e| format!("Failed to seek local file: {}", e))?;
+                .map_err(|e| {
+                    let msg = format!("Failed to open local destination file for resume: {}", e);
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path.clone()), "download", 0, total_bytes, 0.0, "error", Some(msg.clone()));
+                    msg
+                })?;
+            if let Err(e) = f.seek(std::io::SeekFrom::Start(initial_offset)).await {
+                client.close_handle(remote_handle).await;
+                let msg = format!("Failed to seek local file: {}", e);
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(msg.clone()));
+                return Err(msg);
+            }
             f
         } else {
-            tokio::fs::File::create(&local_path)
-                .await
-                .map_err(|e| format!("Failed to create local destination file: {}", e))?
+            match tokio::fs::File::create(&local_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    client.close_handle(remote_handle).await;
+                    let msg = format!("Failed to create local destination file: {}", e);
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(msg.clone()));
+                    return Err(msg);
+                }
+            }
         };
 
-        if initial_offset > 0 {
-            remote_file
-                .seek(std::io::SeekFrom::Start(initial_offset))
-                .await
-                .map_err(|e| format!("Failed to seek remote file: {}", e))?;
-        }
-
-        let mut buffer = vec![0u8; 64 * 1024]; // 64 KB chunk
+        let mut writer = BufWriter::with_capacity(LOCAL_IO_BUF_CAPACITY, local_file);
         let mut transferred: u64 = initial_offset;
-        let start_time = Instant::now();
+        let mut speed_meter = SpeedMeter::new(initial_offset);
         let mut last_emit = Instant::now();
+        let mut chunk_len = client.effective_read_len();
+        let depth = pipeline_depth_for(is_child_of_folder, self.get_concurrency());
 
-        loop {
-            let is_cancelled = cancel_flag.load(Ordering::SeqCst)
-                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
-                || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst));
-            if is_cancelled {
-                // Hapus file lokal yang belum selesai agar tidak menjadi file korup di komputer lokal
-                drop(local_file);
-                let _ = tokio::fs::remove_file(&local_path).await;
+        if total_bytes == 0 {
+            // Sequential probe for zero/unknown-size files (e.g. empty or virtual /proc files)
+            let mut offset = 0u64;
+            loop {
+                if is_cancelled() {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&local_path).await;
+                    client.close_handle(remote_handle).await;
+                    if !is_child_of_folder {
+                        Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
+                    }
+                    return Err("Transfer cancelled by user".into());
+                }
+                match client.raw.read(&remote_handle, offset, chunk_len as u32).await {
+                    Ok(data) if data.data.is_empty() => break,
+                    Ok(data) => {
+                        if let Err(e) = writer.write_all(&data.data).await {
+                            client.close_handle(remote_handle).await;
+                            let err_msg = format!("Error writing to local file: {}", e);
+                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                            return Err(err_msg);
+                        }
+                        let n = data.data.len() as u64;
+                        offset += n;
+                        transferred += n;
+                        if let Some(ref fx) = folder_transferred_bytes {
+                            fx.fetch_add(n, Ordering::Relaxed);
+                        }
+                    }
+                    Err(russh_sftp::client::error::Error::Status(s))
+                        if s.status_code == russh_sftp::protocol::StatusCode::Eof =>
+                    {
+                        break;
+                    }
+                    Err(e) => {
+                        if is_transient_sftp_error(&e.to_string()) {
+                            self.invalidate_transfer_client(&session_id, &client);
+                        }
+                        client.close_handle(remote_handle).await;
+                        let err_msg = format!("Error reading remote stream: {}", e);
+                        Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                        return Err(err_msg);
+                    }
+                }
+            }
+        } else {
+            // Pipelined sliding-window SFTP READ loop (keeps `depth` reads in flight concurrently)
+            let mut next_offset = initial_offset;
+            let mut in_flight = FuturesOrdered::new();
 
-                if !is_child_of_folder {
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: remote_path.clone(),
-                        local_path: Some(local_path.clone()),
-                        direction: "download".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "cancelled".into(),
-                        error_message: Some("Transfer cancelled by user".into()),
+            loop {
+                if is_cancelled() {
+                    drop(in_flight);
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&local_path).await;
+                    client.close_handle(remote_handle).await;
+                    if !is_child_of_folder {
+                        Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
+                    }
+                    return Err("Transfer cancelled by user".into());
+                }
+
+                while next_offset < total_bytes && in_flight.len() < depth {
+                    let req_len = (total_bytes - next_offset).min(chunk_len as u64) as u32;
+                    let off = next_offset;
+                    next_offset += req_len as u64;
+                    let raw = client.raw.clone();
+                    let h = remote_handle.clone();
+                    in_flight.push_back(async move {
+                        let res = raw.read(h, off, req_len).await;
+                        (off, req_len, res)
                     });
                 }
-                self.active_transfers.lock().remove(&transfer_id);
-                return Err("Transfer cancelled by user".into());
-            }
 
-            let n = match remote_file.read(&mut buffer).await {
-                Ok(bytes_read) => bytes_read,
-                Err(e) => {
-                    let err_msg = format!("Error reading remote stream: {}", e);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: remote_path.clone(),
-                        local_path: Some(local_path.clone()),
-                        direction: "download".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
-                    return Err(err_msg);
+                let Some((off, req_len, res)) = in_flight.next().await else {
+                    break;
+                };
+
+                match res {
+                    Ok(data) => {
+                        if data.data.is_empty() {
+                            break;
+                        }
+                        if let Err(e) = writer.write_all(&data.data).await {
+                            drop(in_flight);
+                            client.close_handle(remote_handle).await;
+                            let err_msg = format!("Error writing to local file: {}", e);
+                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                            return Err(err_msg);
+                        }
+                        let mut got = data.data.len();
+                        transferred += got as u64;
+                        if let Some(ref fx) = folder_transferred_bytes {
+                            fx.fetch_add(got as u64, Ordering::Relaxed);
+                        }
+
+                        // Handle short read from older/non-limits SFTP servers while keeping strict offset order
+                        if got < req_len as usize {
+                            chunk_len = chunk_len.min(got.max(1024));
+                            match client
+                                .read_exact_tail(&remote_handle, off + got as u64, req_len as usize - got, chunk_len)
+                                .await
+                            {
+                                Ok((tail, hit_eof)) => {
+                                    if !tail.is_empty() {
+                                        if let Err(e) = writer.write_all(&tail).await {
+                                            drop(in_flight);
+                                            client.close_handle(remote_handle).await;
+                                            let err_msg = format!("Error writing to local file: {}", e);
+                                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                                            return Err(err_msg);
+                                        }
+                                        let tail_len = tail.len() as u64;
+                                        got += tail.len();
+                                        transferred += tail_len;
+                                        if let Some(ref fx) = folder_transferred_bytes {
+                                            fx.fetch_add(tail_len, Ordering::Relaxed);
+                                        }
+                                    }
+                                    if hit_eof && got < req_len as usize {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    drop(in_flight);
+                                    if is_transient_sftp_error(&e.to_string()) {
+                                        self.invalidate_transfer_client(&session_id, &client);
+                                    }
+                                    client.close_handle(remote_handle).await;
+                                    let err_msg = format!("Error reading remote stream: {}", e);
+                                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                                    return Err(err_msg);
+                                }
+                            }
+                        }
+
+                        if !is_child_of_folder && last_emit.elapsed().as_millis() >= 200 {
+                            let speed_bps = speed_meter.sample(transferred);
+                            Self::emit_progress(
+                                &app, &transfer_id, &session_id, &file_name, &remote_path,
+                                Some(local_path.clone()), "download", transferred, total_bytes,
+                                speed_bps, "transferring", None,
+                            );
+                            last_emit = Instant::now();
+                        }
+                    }
+                    Err(russh_sftp::client::error::Error::Status(s))
+                        if s.status_code == russh_sftp::protocol::StatusCode::Eof =>
+                    {
+                        break;
+                    }
+                    Err(e) => {
+                        drop(in_flight);
+                        if is_transient_sftp_error(&e.to_string()) {
+                            self.invalidate_transfer_client(&session_id, &client);
+                        }
+                        client.close_handle(remote_handle).await;
+                        let err_msg = format!("Error reading remote stream: {}", e);
+                        Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                        return Err(err_msg);
+                    }
                 }
-            };
-
-            if n == 0 {
-                break;
-            }
-
-            if let Err(e) = local_file.write_all(&buffer[..n]).await {
-                let err_msg = format!("Error writing to local file: {}", e);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    file_name: file_name.clone(),
-                    remote_path: remote_path.clone(),
-                    local_path: Some(local_path.clone()),
-                    direction: "download".into(),
-                    bytes_transferred: transferred,
-                    total_bytes,
-                    percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
-                self.active_transfers.lock().remove(&transfer_id);
-                return Err(err_msg);
-            }
-
-            transferred += n as u64;
-            if let Some(ref fx) = folder_transferred_bytes {
-                fx.fetch_add(n as u64, Ordering::Relaxed);
-            }
-
-            // Emit progress event every 200ms or on completion
-            if !is_child_of_folder && (last_emit.elapsed().as_millis() > 200 || transferred >= total_bytes) {
-                let elapsed_secs = start_time.elapsed().as_secs_f64();
-                let newly_transferred = transferred.saturating_sub(initial_offset);
-                let speed_bps = if elapsed_secs > 0.0 { newly_transferred as f64 / elapsed_secs } else { 0.0 };
-                let percentage = if total_bytes > 0 { ((transferred as f32 / total_bytes as f32) * 100.0).min(100.0) } else { 100.0 };
-
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    file_name: file_name.clone(),
-                    remote_path: remote_path.clone(),
-                    local_path: Some(local_path.clone()),
-                    direction: "download".into(),
-                    bytes_transferred: transferred,
-                    total_bytes,
-                    percentage,
-                    speed_bps,
-                    status: if transferred >= total_bytes { "completed".into() } else { "transferring".into() },
-                    error_message: None,
-                });
-                last_emit = Instant::now();
-            }
-
-            if total_bytes > 0 && transferred >= total_bytes {
-                break;
             }
         }
 
-        let _ = local_file.flush().await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), remote_file.shutdown()).await;
-        self.active_transfers.lock().remove(&transfer_id);
+        if let Err(e) = writer.flush().await {
+            client.close_handle(remote_handle).await;
+            let err_msg = format!("Error flushing local file: {}", e);
+            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+            return Err(err_msg);
+        }
+        client.close_handle(remote_handle).await;
 
         if !is_child_of_folder {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: session_id.clone(),
-                file_name,
-                remote_path,
-                local_path: Some(local_path),
-                direction: "download".into(),
-                bytes_transferred: transferred,
-                total_bytes,
-                percentage: 100.0,
-                speed_bps: 0.0,
-                status: "completed".into(),
-                error_message: None,
-            });
+            Self::emit_progress(
+                &app, &transfer_id, &session_id, &file_name, &remote_path,
+                Some(local_path), "download", transferred, total_bytes.max(transferred),
+                0.0, "completed", None,
+            );
         }
 
         Ok(())
@@ -2202,23 +2520,27 @@ echo "---END---"
             remote_path,
             resume_from,
             None,
-            true, // single file upload sets web permissions
+            true,
             None,
             None,
             false,
-        ).await
+        )
+        .await
     }
 
+    /// Pipelined SFTP upload using `RawSftpSession` write sliding window, buffered local reads,
+    /// verified resume offset, race-free `DirEnsureCache`, EMA speed, and single completion emit.
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_file_stream_fast(
         &self,
         app: AppHandle,
         session_id: String,
-        sftp_opt: Option<Arc<SftpSession>>,
+        _sftp_opt: Option<Arc<SftpSession>>,
         transfer_id: String,
         local_path: String,
         remote_path: String,
         resume_from: Option<u64>,
-        known_dirs: Option<Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
+        dir_cache: Option<Arc<DirEnsureCache>>,
         set_web_permissions: bool,
         parent_cancel: Option<Arc<AtomicBool>>,
         folder_transferred_bytes: Option<Arc<AtomicU64>>,
@@ -2226,366 +2548,514 @@ echo "---END---"
     ) -> Result<(), String> {
         let start_epoch = self.cancel_epoch.load(Ordering::SeqCst);
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        {
-            self.active_transfers.lock().insert(transfer_id.clone(), cancel_flag.clone());
-        }
+        self.active_transfers
+            .lock()
+            .insert(transfer_id.clone(), cancel_flag.clone());
+        let _guard = TransferGuard::new(
+            self.active_transfers.clone(),
+            None,
+            transfer_id.clone(),
+        );
 
-        if cancel_flag.load(Ordering::SeqCst)
-            || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
-            || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst))
-        {
-            self.active_transfers.lock().remove(&transfer_id);
+        let is_cancelled = || {
+            cancel_flag.load(Ordering::SeqCst)
+                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
+                || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst))
+        };
+
+        if is_cancelled() {
             return Err("Transfer cancelled by user".into());
         }
+
+        let file_name = std::path::Path::new(&local_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| local_path.clone());
 
         let mut local_file = match tokio::fs::File::open(&local_path).await {
             Ok(f) => f,
             Err(e) => {
                 let err_msg = format!("Failed to open local file '{}': {}", local_path, e);
                 crate::commands::log_msg(&err_msg);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    file_name: "file".into(),
-                    remote_path: remote_path.clone(),
-                    local_path: Some(local_path.clone()),
-                    direction: "upload".into(),
-                    bytes_transferred: 0,
-                    total_bytes: 0,
-                    percentage: 0.0,
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
-                self.active_transfers.lock().remove(&transfer_id);
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, 0, 0.0, "error", Some(err_msg.clone()));
                 return Err(err_msg);
             }
         };
 
-        let meta = local_file.metadata().await.map_err(|e| format!("Failed to read local file metadata: {}", e))?;
+        let meta = match local_file.metadata().await {
+            Ok(m) => m,
+            Err(e) => {
+                let err_msg = format!("Failed to read local file metadata: {}", e);
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, 0, 0.0, "error", Some(err_msg.clone()));
+                return Err(err_msg);
+            }
+        };
         let total_bytes = meta.len();
-        let file_name = std::path::Path::new(&local_path)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| local_path.clone());
 
-        let initial_offset = resume_from.unwrap_or(0);
+        #[cfg(unix)]
+        let local_unix_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let local_unix_mode: Option<u32> = None;
 
-        // Emit transferring status immediately so it shows up in "⚡ Proses" tab (if top-level)
-        if !is_child_of_folder {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: session_id.clone(),
-                file_name: file_name.clone(),
-                remote_path: remote_path.clone(),
-                local_path: Some(local_path.clone()),
-                direction: "upload".into(),
-                bytes_transferred: initial_offset,
-                total_bytes,
-                percentage: if total_bytes > 0 { (initial_offset as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                speed_bps: 0.0,
-                status: "transferring".into(),
-                error_message: None,
-            });
-        }
-
-        let sftp = match sftp_opt {
-            Some(s) => s,
-            None => match self.get_or_init_sftp(&session_id).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let err_msg = format!("Failed to initialize SFTP: {}", e);
-                    crate::commands::log_msg(&err_msg);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: remote_path.clone(),
-                        local_path: Some(local_path.clone()),
-                        direction: "upload".into(),
-                        bytes_transferred: 0,
-                        total_bytes,
-                        percentage: 0.0,
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
-                    return Err(err_msg);
-                }
-            },
+        let mut client = match self.get_transfer_client(&session_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("Failed to initialize SFTP: {}", e);
+                crate::commands::log_msg(&err_msg);
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                return Err(err_msg);
+            }
         };
 
         let parent_str = match remote_path.rfind('/') {
             Some(idx) if idx > 0 => remote_path[..idx].to_string(),
             Some(0) => "/".to_string(),
-            _ => "".to_string(),
+            _ => String::new(),
         };
         if !parent_str.is_empty() && parent_str != "." && parent_str != "/" {
-            let is_known = if let Some(ref kd) = known_dirs {
-                kd.lock().unwrap().contains(&parent_str)
-            } else {
-                false
-            };
-            if !is_known {
-                let _ = self.ensure_dir_exists(&session_id, &sftp, &parent_str).await;
-                if let Some(ref kd) = known_dirs {
-                    kd.lock().unwrap().insert(parent_str);
+            let need_ensure = dir_cache
+                .as_ref()
+                .map_or(true, |dc| !dc.is_done(&parent_str));
+            if need_ensure {
+                let sftp_browse = self.get_or_init_sftp(&session_id).await;
+                if let Ok(sftp_b) = sftp_browse {
+                    if let Some(ref dc) = dir_cache {
+                        let _ = dc
+                            .ensure_once(&parent_str, || {
+                                self.ensure_dir_exists(&session_id, &sftp_b, &parent_str)
+                            })
+                            .await;
+                    } else {
+                        let _ = self.ensure_dir_exists(&session_id, &sftp_b, &parent_str).await;
+                    }
                 }
             }
         }
 
-        let mut remote_file = if initial_offset > 0 {
-            let mut rf = match sftp
-                .open_with_flags(
-                    &remote_path,
-                    russh_sftp::protocol::OpenFlags::WRITE | russh_sftp::protocol::OpenFlags::CREATE,
-                )
-                .await {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let err_str = e.to_string();
-                        if err_str.contains("handle limit reached") || err_str.contains("Limit exceeded") {
-                            crate::commands::log_msg(&format!("Handle limit reached on upload resume. Reconnecting SFTP for session '{}'...", session_id));
-                            self.invalidate_sftp(&session_id);
-                            let new_sftp = self.get_or_init_sftp(&session_id).await.map_err(|e| format!("Failed to reinit SFTP: {}", e))?;
-                            new_sftp.open_with_flags(
-                                &remote_path,
-                                russh_sftp::protocol::OpenFlags::WRITE | russh_sftp::protocol::OpenFlags::CREATE,
-                            ).await.map_err(|e| format!("Failed to open remote file after reconnect: {}", e))?
-                        } else {
-                            let err_msg = format!("Failed to open remote file for resume: {}", e);
+        // Verify actual remote file size when resuming so we never corrupt or leave sparse holes.
+        let requested_offset = resume_from.unwrap_or(0);
+        let existing_remote_meta = if requested_offset > 0 || set_web_permissions {
+            client.stat(&remote_path).await.ok()
+        } else {
+            None
+        };
+        let existed_before = existing_remote_meta.is_some();
+        let initial_offset = if requested_offset > 0 {
+            let actual_remote = existing_remote_meta
+                .as_ref()
+                .and_then(|m| m.size)
+                .unwrap_or(0);
+            requested_offset.min(actual_remote).min(total_bytes)
+        } else {
+            0
+        };
+
+        if !is_child_of_folder {
+            Self::emit_progress(
+                &app, &transfer_id, &session_id, &file_name, &remote_path,
+                Some(local_path.clone()), "upload", initial_offset, total_bytes, 0.0,
+                "transferring", None,
+            );
+        }
+
+        if initial_offset > 0 {
+            if let Err(e) = local_file.seek(std::io::SeekFrom::Start(initial_offset)).await {
+                let err_msg = format!("Failed to seek local file: {}", e);
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", initial_offset, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                return Err(err_msg);
+            }
+        }
+
+        let open_res = if initial_offset > 0 {
+            client.open_write_resume(&remote_path).await
+        } else {
+            client.open_write_create(&remote_path).await
+        };
+
+        let remote_handle = match open_res {
+            Ok(h) => h,
+            Err(e) => {
+                let err_str = e.to_string();
+                if is_transient_sftp_error(&err_str) {
+                    crate::commands::log_msg(&format!("Transient SFTP error on upload ({}). Reconnecting transfer channel for '{}'...", err_str, session_id));
+                    self.invalidate_transfer_client(&session_id, &client);
+                    match self.get_transfer_client(&session_id).await {
+                        Ok(new_c) => {
+                            client = new_c;
+                            let retry = if initial_offset > 0 {
+                                client.open_write_resume(&remote_path).await
+                            } else {
+                                client.open_write_create(&remote_path).await
+                            };
+                            match retry {
+                                Ok(h) => h,
+                                Err(e2) => {
+                                    let err_msg = format!("Failed to open remote file '{}' after reconnect: {}", remote_path, e2);
+                                    crate::commands::log_msg(&err_msg);
+                                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                                    return Err(err_msg);
+                                }
+                            }
+                        }
+                        Err(e2) => {
+                            let err_msg = format!("Failed to reinit SFTP: {}", e2);
                             crate::commands::log_msg(&err_msg);
-                            let _ = app.emit("sftp-progress", TransferProgress {
-                                transfer_id: transfer_id.clone(),
-                                session_id: session_id.clone(),
-                                file_name: file_name.clone(),
-                                remote_path: remote_path.clone(),
-                                local_path: Some(local_path.clone()),
-                                direction: "upload".into(),
-                                bytes_transferred: 0,
-                                total_bytes,
-                                percentage: 0.0,
-                                speed_bps: 0.0,
-                                status: "error".into(),
-                                error_message: Some(err_msg.clone()),
-                            });
-                            self.active_transfers.lock().remove(&transfer_id);
+                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                             return Err(err_msg);
                         }
                     }
-                };
-            rf.seek(std::io::SeekFrom::Start(initial_offset))
-                .await
-                .map_err(|e| format!("Failed to seek remote file: {}", e))?;
-            local_file
-                .seek(std::io::SeekFrom::Start(initial_offset))
-                .await
-                .map_err(|e| format!("Failed to seek local file: {}", e))?;
-            rf
-        } else {
-            match sftp.create(&remote_path).await {
-                Ok(f) => f,
-                Err(e) => {
-                    let err_str = e.to_string();
-                    if err_str.contains("handle limit reached") || err_str.contains("Limit exceeded") {
-                        crate::commands::log_msg(&format!("Handle limit reached on upload create. Reconnecting SFTP for session '{}'...", session_id));
-                        self.invalidate_sftp(&session_id);
-                        let new_sftp = self.get_or_init_sftp(&session_id).await.map_err(|e| format!("Failed to reinit SFTP: {}", e))?;
-                        match new_sftp.create(&remote_path).await {
-                            Ok(f) => f,
-                            Err(e2) => {
-                                let err_msg = format!("Failed to create destination remote file '{}': {}", remote_path, e2);
-                                crate::commands::log_msg(&err_msg);
-                                let _ = app.emit("sftp-progress", TransferProgress {
-                                    transfer_id: transfer_id.clone(),
-                                    session_id: session_id.clone(),
-                                    file_name: file_name.clone(),
-                                    remote_path: remote_path.clone(),
-                                    local_path: Some(local_path.clone()),
-                                    direction: "upload".into(),
-                                    bytes_transferred: 0,
-                                    total_bytes,
-                                    percentage: 0.0,
-                                    speed_bps: 0.0,
-                                    status: "error".into(),
-                                    error_message: Some(err_msg.clone()),
-                                });
-                                self.active_transfers.lock().remove(&transfer_id);
-                                return Err(err_msg);
-                            }
-                        }
-                    } else {
-                        let err_msg = format!("Failed to create destination remote file '{}': {}", remote_path, e);
-                        crate::commands::log_msg(&err_msg);
-                        let _ = app.emit("sftp-progress", TransferProgress {
-                            transfer_id: transfer_id.clone(),
-                            session_id: session_id.clone(),
-                            file_name: file_name.clone(),
-                            remote_path: remote_path.clone(),
-                            local_path: Some(local_path.clone()),
-                            direction: "upload".into(),
-                            bytes_transferred: 0,
-                            total_bytes,
-                            percentage: 0.0,
-                            speed_bps: 0.0,
-                            status: "error".into(),
-                            error_message: Some(err_msg.clone()),
-                        });
-                        self.active_transfers.lock().remove(&transfer_id);
-                        return Err(err_msg);
-                    }
+                } else {
+                    let err_msg = format!("Failed to create destination remote file '{}': {}", remote_path, e);
+                    crate::commands::log_msg(&err_msg);
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                    return Err(err_msg);
                 }
             }
         };
 
-        let mut buffer = vec![0u8; 64 * 1024]; // 64 KB chunk
-        let mut transferred: u64 = initial_offset;
-        let start_time = Instant::now();
+        let mut reader = BufReader::with_capacity(LOCAL_IO_BUF_CAPACITY, local_file);
+        let write_len = client.effective_write_len(remote_handle.len());
+        let depth = pipeline_depth_for(is_child_of_folder, self.get_concurrency());
+        let mut write_offset = initial_offset;
+        let mut transferred = initial_offset;
+        let mut speed_meter = SpeedMeter::new(initial_offset);
         let mut last_emit = Instant::now();
+        let mut in_flight = FuturesOrdered::new();
 
+        let mut cancelled_mid = false;
         loop {
-            let is_cancelled = cancel_flag.load(Ordering::SeqCst)
-                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
-                || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst));
-            if is_cancelled {
-                // Hapus file remote yang belum selesai ditransfer agar tidak menjadi file korup di server
-                let _ = remote_file.shutdown().await;
-                let _ = sftp.remove_file(&remote_path).await;
-
-                if !is_child_of_folder {
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: remote_path.clone(),
-                        local_path: Some(local_path.clone()),
-                        direction: "upload".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "cancelled".into(),
-                        error_message: Some("Transfer cancelled by user".into()),
-                    });
-                }
-                self.active_transfers.lock().remove(&transfer_id);
-                return Err("Transfer cancelled by user".into());
+            if is_cancelled() {
+                cancelled_mid = true;
+                break;
             }
 
-            let n = match local_file.read(&mut buffer).await {
-                Ok(bytes_read) => bytes_read,
+            let chunk = match read_chunk_fill(&mut reader, write_len).await {
+                Ok(c) => c,
                 Err(e) => {
-                    let _ = remote_file.shutdown().await;
+                    drop(in_flight);
+                    client.close_handle(remote_handle).await;
                     let err_msg = format!("Error reading local stream: {}", e);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: remote_path.clone(),
-                        local_path: Some(local_path.clone()),
-                        direction: "upload".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
                     return Err(err_msg);
                 }
             };
 
-            if n == 0 {
+            if chunk.is_empty() {
                 break;
             }
 
-            if let Err(e) = remote_file.write_all(&buffer[..n]).await {
-                let _ = remote_file.shutdown().await;
+            let chunk_size = chunk.len();
+            let off = write_offset;
+            write_offset += chunk_size as u64;
+            let raw = client.raw.clone();
+            let h = remote_handle.clone();
+            in_flight.push_back(async move {
+                let res = raw.write(h, off, chunk).await;
+                (chunk_size as u64, res)
+            });
+
+            while in_flight.len() >= depth {
+                if is_cancelled() {
+                    cancelled_mid = true;
+                    break;
+                }
+                if let Some((acked, res)) = in_flight.next().await {
+                    if let Err(e) = res {
+                        drop(in_flight);
+                        if is_transient_sftp_error(&e.to_string()) {
+                            self.invalidate_transfer_client(&session_id, &client);
+                        }
+                        client.close_handle(remote_handle).await;
+                        let err_msg = format!("Error writing to remote file: {}", e);
+                        Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                        return Err(err_msg);
+                    }
+                    transferred += acked;
+                    if let Some(ref fx) = folder_transferred_bytes {
+                        fx.fetch_add(acked, Ordering::Relaxed);
+                    }
+                    if !is_child_of_folder && last_emit.elapsed().as_millis() >= 200 {
+                        let speed_bps = speed_meter.sample(transferred);
+                        Self::emit_progress(
+                            &app, &transfer_id, &session_id, &file_name, &remote_path,
+                            Some(local_path.clone()), "upload", transferred, total_bytes,
+                            speed_bps, "transferring", None,
+                        );
+                        last_emit = Instant::now();
+                    }
+                }
+            }
+            if cancelled_mid {
+                break;
+            }
+        }
+
+        if cancelled_mid {
+            drop(in_flight);
+            client.close_handle(remote_handle).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.raw.remove(&remote_path),
+            )
+            .await;
+            if !is_child_of_folder {
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
+            }
+            return Err("Transfer cancelled by user".into());
+        }
+
+        while let Some((acked, res)) = in_flight.next().await {
+            if is_cancelled() {
+                drop(in_flight);
+                client.close_handle(remote_handle).await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.raw.remove(&remote_path),
+                )
+                .await;
+                if !is_child_of_folder {
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
+                }
+                return Err("Transfer cancelled by user".into());
+            }
+            if let Err(e) = res {
+                drop(in_flight);
+                if is_transient_sftp_error(&e.to_string()) {
+                    self.invalidate_transfer_client(&session_id, &client);
+                }
+                client.close_handle(remote_handle).await;
                 let err_msg = format!("Error writing to remote file: {}", e);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    file_name: file_name.clone(),
-                    remote_path: remote_path.clone(),
-                    local_path: Some(local_path.clone()),
-                    direction: "upload".into(),
-                    bytes_transferred: transferred,
-                    total_bytes,
-                    percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
-                self.active_transfers.lock().remove(&transfer_id);
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
                 return Err(err_msg);
             }
-
-            transferred += n as u64;
+            transferred += acked;
             if let Some(ref fx) = folder_transferred_bytes {
-                fx.fetch_add(n as u64, Ordering::Relaxed);
-            }
-
-            // Emit progress event every 200ms or on completion
-            if !is_child_of_folder && (last_emit.elapsed().as_millis() > 200 || transferred >= total_bytes) {
-                let elapsed_secs = start_time.elapsed().as_secs_f64();
-                let newly_transferred = transferred.saturating_sub(initial_offset);
-                let speed_bps = if elapsed_secs > 0.0 { newly_transferred as f64 / elapsed_secs } else { 0.0 };
-                let percentage = if total_bytes > 0 { ((transferred as f32 / total_bytes as f32) * 100.0).min(100.0) } else { 100.0 };
-
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.clone(),
-                    file_name: file_name.clone(),
-                    remote_path: remote_path.clone(),
-                    local_path: Some(local_path.clone()),
-                    direction: "upload".into(),
-                    bytes_transferred: transferred,
-                    total_bytes,
-                    percentage,
-                    speed_bps,
-                    status: if transferred >= total_bytes { "completed".into() } else { "transferring".into() },
-                    error_message: None,
-                });
-                last_emit = Instant::now();
-            }
-
-            if total_bytes > 0 && transferred >= total_bytes {
-                break;
+                fx.fetch_add(acked, Ordering::Relaxed);
             }
         }
 
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), remote_file.shutdown()).await;
+        client.close_handle(remote_handle).await;
 
+        // Preserve existing remote permissions and never strip executable bits from scripts/binaries.
         if set_web_permissions {
-            // Ensure safe web permissions (644) so web server never gets 403 Forbidden
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sftp.set_metadata(&remote_path, russh_sftp::protocol::FileAttributes {
-                permissions: Some(0o644),
-                ..Default::default()
-            })).await;
+            let target_mode = if let Some(m) = local_unix_mode {
+                Some(m)
+            } else if !existed_before && !is_script_or_exec_name(&remote_path) {
+                Some(0o644)
+            } else {
+                None
+            };
+            if let Some(mode) = target_mode {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.raw.setstat(
+                        &remote_path,
+                        russh_sftp::protocol::FileAttributes {
+                            permissions: Some(mode),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .await;
+            }
         }
-
-        self.active_transfers.lock().remove(&transfer_id);
 
         if !is_child_of_folder {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: session_id.clone(),
-                file_name,
-                remote_path,
-                local_path: Some(local_path),
-                direction: "upload".into(),
-                bytes_transferred: transferred,
-                total_bytes,
-                percentage: 100.0,
-                speed_bps: 0.0,
-                status: "completed".into(),
-                error_message: None,
-            });
+            Self::emit_progress(
+                &app, &transfer_id, &session_id, &file_name, &remote_path,
+                Some(local_path), "upload", transferred, total_bytes.max(transferred),
+                0.0, "completed", None,
+            );
         }
 
         Ok(())
+    }
+
+    /// Open a chunked raw-binary upload stream (used by `SftpDrawer.vue` drag-drop without OS paths).
+    pub async fn upload_stream_open(
+        &self,
+        app: AppHandle,
+        session_id: String,
+        transfer_id: String,
+        remote_path: String,
+        total_bytes: u64,
+    ) -> Result<(), String> {
+        let start_epoch = self.cancel_epoch.load(Ordering::SeqCst);
+        let file_name = remote_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&remote_path)
+            .to_string();
+
+        let client = self.get_transfer_client(&session_id).await?;
+        let parent_str = match remote_path.rfind('/') {
+            Some(idx) if idx > 0 => remote_path[..idx].to_string(),
+            Some(0) => "/".to_string(),
+            _ => String::new(),
+        };
+        if !parent_str.is_empty() && parent_str != "." && parent_str != "/" {
+            if let Ok(sftp_b) = self.get_or_init_sftp(&session_id).await {
+                let _ = self.ensure_dir_exists(&session_id, &sftp_b, &parent_str).await;
+            }
+        }
+
+        let handle = client
+            .open_write_create(&remote_path)
+            .await
+            .map_err(|e| format!("Failed to create remote file '{}': {}", remote_path, e))?;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let stream = Arc::new(ActiveUploadStream {
+            transfer_id: transfer_id.clone(),
+            session_id: session_id.clone(),
+            file_name: file_name.clone(),
+            remote_path: remote_path.clone(),
+            client,
+            handle,
+            total_bytes,
+            bytes_written: AtomicU64::new(0),
+            cancel_flag: cancel_flag.clone(),
+            write_lock: TokioMutex::new(SpeedMeter::new(0)),
+            start_epoch,
+            last_emit_ms: AtomicU64::new(0),
+            created_at: Instant::now(),
+        });
+
+        self.active_transfers
+            .lock()
+            .insert(transfer_id.clone(), cancel_flag);
+        self.active_upload_streams
+            .lock()
+            .insert(transfer_id.clone(), stream);
+
+        Self::emit_progress(
+            &app, &transfer_id, &session_id, &file_name, &remote_path,
+            None, "upload", 0, total_bytes, 0.0, "transferring", None,
+        );
+        Ok(())
+    }
+
+    /// Write a raw binary chunk into an open chunked upload stream (no base64 overhead).
+    pub async fn upload_stream_chunk(
+        &self,
+        app: AppHandle,
+        transfer_id: String,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<u64, String> {
+        let stream = self
+            .active_upload_streams
+            .lock()
+            .get(&transfer_id)
+            .cloned()
+            .ok_or_else(|| "Upload stream tidak ditemukan atau sudah ditutup.".to_string())?;
+
+        if stream.cancel_flag.load(Ordering::SeqCst)
+            || self.cancel_epoch.load(Ordering::SeqCst) != stream.start_epoch
+        {
+            self.upload_stream_abort(&transfer_id).await;
+            return Err("Transfer cancelled by user".into());
+        }
+
+        let mut meter = stream.write_lock.lock().await;
+        let max_w = stream.client.effective_write_len(stream.handle.len());
+        let mut cursor = 0usize;
+        let mut in_flight = FuturesOrdered::new();
+
+        while cursor < data.len() {
+            let end = (cursor + max_w).min(data.len());
+            let slice = data[cursor..end].to_vec();
+            let off = offset + cursor as u64;
+            let len = slice.len() as u64;
+            let raw = stream.client.raw.clone();
+            let h = stream.handle.clone();
+            in_flight.push_back(async move {
+                let res = raw.write(h, off, slice).await;
+                (len, res)
+            });
+            cursor = end;
+            while in_flight.len() >= 8 {
+                if let Some((acked, res)) = in_flight.next().await {
+                    res.map_err(|e| format!("Gagal menulis chunk ke remote: {}", e))?;
+                    stream.bytes_written.fetch_add(acked, Ordering::Relaxed);
+                }
+            }
+        }
+        while let Some((acked, res)) = in_flight.next().await {
+            res.map_err(|e| format!("Gagal menulis chunk ke remote: {}", e))?;
+            stream.bytes_written.fetch_add(acked, Ordering::Relaxed);
+        }
+
+        let written = stream.bytes_written.load(Ordering::Relaxed);
+        let now_ms = stream.created_at.elapsed().as_millis() as u64;
+        let prev_ms = stream.last_emit_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev_ms) >= 200 {
+            stream.last_emit_ms.store(now_ms, Ordering::Relaxed);
+            let speed_bps = meter.sample(written);
+            Self::emit_progress(
+                &app, &stream.transfer_id, &stream.session_id, &stream.file_name,
+                &stream.remote_path, None, "upload", written, stream.total_bytes,
+                speed_bps, "transferring", None,
+            );
+        }
+        Ok(written)
+    }
+
+    pub async fn upload_stream_finish(
+        &self,
+        app: AppHandle,
+        transfer_id: String,
+    ) -> Result<(), String> {
+        let stream = self.active_upload_streams.lock().remove(&transfer_id);
+        self.active_transfers.lock().remove(&transfer_id);
+        let Some(stream) = stream else {
+            return Err("Upload stream tidak ditemukan.".into());
+        };
+        let _meter = stream.write_lock.lock().await;
+        stream.client.close_handle(stream.handle.clone()).await;
+
+        if stream.cancel_flag.load(Ordering::SeqCst)
+            || self.cancel_epoch.load(Ordering::SeqCst) != stream.start_epoch
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.client.raw.remove(&stream.remote_path),
+            )
+            .await;
+            Self::emit_progress(
+                &app, &stream.transfer_id, &stream.session_id, &stream.file_name,
+                &stream.remote_path, None, "upload",
+                stream.bytes_written.load(Ordering::Relaxed), stream.total_bytes,
+                0.0, "cancelled", Some("Transfer cancelled by user".into()),
+            );
+            return Err("Transfer cancelled by user".into());
+        }
+
+        let final_bytes = stream.bytes_written.load(Ordering::Relaxed);
+        Self::emit_progress(
+            &app, &stream.transfer_id, &stream.session_id, &stream.file_name,
+            &stream.remote_path, None, "upload", final_bytes,
+            stream.total_bytes.max(final_bytes), 0.0, "completed", None,
+        );
+        Ok(())
+    }
+
+    pub async fn upload_stream_abort(&self, transfer_id: &str) {
+        let stream = self.active_upload_streams.lock().remove(transfer_id);
+        self.active_transfers.lock().remove(transfer_id);
+        if let Some(stream) = stream {
+            stream.cancel_flag.store(true, Ordering::SeqCst);
+            let _meter = stream.write_lock.lock().await;
+            stream.client.close_handle(stream.handle.clone()).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.client.raw.remove(&stream.remote_path),
+            )
+            .await;
+        }
     }
 
     /// Direct Server-to-Server file transfer piped in RAM memory (no local disk touch)
@@ -2602,72 +3072,60 @@ echo "---END---"
         let src_sftp = self.get_or_init_sftp(&src_session_id).await?;
         let src_meta_res = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            src_sftp.metadata(&src_path)
-        ).await;
+            src_sftp.metadata(&src_path),
+        )
+        .await;
 
         let src_meta = match src_meta_res {
             Ok(Ok(meta)) => meta,
             Ok(Err(e)) => {
                 let err_msg = format!("File sumber tidak ditemukan atau sudah terhapus: {}", e);
                 crate::commands::log_msg(&err_msg);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: src_session_id.clone(),
-                    file_name: src_path.split('/').last().unwrap_or(&src_path).to_string(),
-                    remote_path: src_path.clone(),
-                    local_path: Some(dst_path.clone()),
-                    direction: "remote-to-remote".into(),
-                    bytes_transferred: 0,
-                    total_bytes: 0,
-                    percentage: 0.0,
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
+                let fname = src_path.split('/').last().unwrap_or(&src_path);
+                Self::emit_progress(&app, &transfer_id, &src_session_id, fname, &src_path, Some(dst_path), "remote-to-remote", 0, 0, 0.0, "error", Some(err_msg.clone()));
                 return Err(err_msg);
             }
             Err(_) => {
                 let err_msg = format!("Timeout membaca info file sumber '{}'", src_path);
                 crate::commands::log_msg(&err_msg);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: src_session_id.clone(),
-                    file_name: src_path.split('/').last().unwrap_or(&src_path).to_string(),
-                    remote_path: src_path.clone(),
-                    local_path: Some(dst_path.clone()),
-                    direction: "remote-to-remote".into(),
-                    bytes_transferred: 0,
-                    total_bytes: 0,
-                    percentage: 0.0,
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
+                let fname = src_path.split('/').last().unwrap_or(&src_path);
+                Self::emit_progress(&app, &transfer_id, &src_session_id, fname, &src_path, Some(dst_path), "remote-to-remote", 0, 0, 0.0, "error", Some(err_msg.clone()));
                 return Err(err_msg);
             }
         };
 
         if src_meta.is_dir() {
-            return self.transfer_remote_to_remote_folder_recursive(
-                app,
-                src_session_id,
-                dst_session_id,
-                transfer_id,
-                src_path,
-                dst_path,
-                concurrency,
-            ).await;
+            return self
+                .transfer_remote_to_remote_folder_recursive(
+                    app,
+                    src_session_id,
+                    dst_session_id,
+                    transfer_id,
+                    src_path,
+                    dst_path,
+                    concurrency,
+                )
+                .await;
         }
 
-        self.transfer_remote_to_remote_file(
+        self.transfer_remote_to_remote_file_fast(
             app,
             src_session_id,
             dst_session_id,
+            None,
+            None,
             transfer_id,
             src_path,
             dst_path,
             src_meta.size.unwrap_or(0),
-        ).await
+            src_meta.permissions.map(|p| p & 0o777),
+            None,
+            true,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     /// Single file stream transfer directly between two remote servers via RAM memory pipe
@@ -2692,25 +3150,32 @@ echo "---END---"
             dst_path,
             total_bytes,
             None,
-            true, // single file: set web permissions
+            None,
+            true,
             None,
             None,
             false,
-        ).await
+        )
+        .await
     }
 
+    /// Double-buffered pipelined server-to-server file transfer:
+    /// Reader task pipelines SFTP READs from `src`, sends chunks over a bounded channel,
+    /// while writer pipelines SFTP WRITEs to `dst` overlapping both network round-trips.
+    #[allow(clippy::too_many_arguments)]
     pub async fn transfer_remote_to_remote_file_fast(
         &self,
         app: AppHandle,
         src_session_id: String,
         dst_session_id: String,
-        src_sftp_opt: Option<Arc<SftpSession>>,
-        dst_sftp_opt: Option<Arc<SftpSession>>,
+        _src_sftp_opt: Option<Arc<SftpSession>>,
+        _dst_sftp_opt: Option<Arc<SftpSession>>,
         transfer_id: String,
         src_path: String,
         dst_path: String,
         total_bytes: u64,
-        known_dirs: Option<Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
+        src_permissions: Option<u32>,
+        dir_cache: Option<Arc<DirEnsureCache>>,
         set_web_permissions: bool,
         parent_cancel: Option<Arc<AtomicBool>>,
         folder_transferred_bytes: Option<Arc<AtomicU64>>,
@@ -2721,262 +3186,160 @@ echo "---END---"
         self.active_transfers
             .lock()
             .insert(transfer_id.clone(), cancel_flag.clone());
+        let _guard = TransferGuard::new(
+            self.active_transfers.clone(),
+            None,
+            transfer_id.clone(),
+        );
 
-        if cancel_flag.load(Ordering::SeqCst)
-            || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
-            || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst))
-        {
-            self.active_transfers.lock().remove(&transfer_id);
+        let is_cancelled = || {
+            cancel_flag.load(Ordering::SeqCst)
+                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
+                || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst))
+        };
+
+        if is_cancelled() {
             return Err("Transfer cancelled by user".into());
         }
 
-        let file_name = src_path
-            .split('/')
-            .last()
-            .unwrap_or(&src_path)
-            .to_string();
+        let file_name = src_path.split('/').last().unwrap_or(&src_path).to_string();
 
-        // 1. Pancarkan status "transferring" segera saat worker mulai memproses file ini (jika top-level)
         if !is_child_of_folder {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: src_session_id.clone(),
-                file_name: file_name.clone(),
-                remote_path: src_path.clone(),
-                local_path: Some(dst_path.clone()),
-                direction: "remote-to-remote".into(),
-                bytes_transferred: 0,
-                total_bytes,
-                percentage: 0.0,
-                speed_bps: 0.0,
-                status: "transferring".into(),
-                error_message: None,
-            });
+            Self::emit_progress(
+                &app, &transfer_id, &src_session_id, &file_name, &src_path,
+                Some(dst_path.clone()), "remote-to-remote", 0, total_bytes, 0.0,
+                "transferring", None,
+            );
         }
 
-        let src_sftp = match src_sftp_opt {
-            Some(s) => s,
-            None => match self.get_or_init_sftp(&src_session_id).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let err_msg = format!("Failed to connect to source SFTP: {}", e);
-                    crate::commands::log_msg(&err_msg);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: 0,
-                        total_bytes,
-                        percentage: 0.0,
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
-                    return Err(err_msg);
-                }
-            },
+        let mut src_client = match self.get_transfer_client(&src_session_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("Failed to connect to source SFTP: {}", e);
+                crate::commands::log_msg(&err_msg);
+                Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                return Err(err_msg);
+            }
         };
 
-        let dst_sftp = match dst_sftp_opt {
-            Some(s) => s,
-            None => match self.get_or_init_sftp(&dst_session_id).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let err_msg = format!("Failed to connect to destination SFTP: {}", e);
-                    crate::commands::log_msg(&err_msg);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: 0,
-                        total_bytes,
-                        percentage: 0.0,
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
-                    return Err(err_msg);
-                }
-            },
+        let mut dst_client = match self.get_transfer_client(&dst_session_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("Failed to connect to destination SFTP: {}", e);
+                crate::commands::log_msg(&err_msg);
+                Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                return Err(err_msg);
+            }
         };
 
         let src_open_res = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            src_sftp.open(&src_path)
-        ).await;
+            std::time::Duration::from_secs(20),
+            src_client.open_read(&src_path),
+        )
+        .await;
 
-        let mut src_file = match src_open_res {
-            Ok(Ok(f)) => f,
+        let src_handle = match src_open_res {
+            Ok(Ok(h)) => h,
             Ok(Err(e)) => {
                 let err_str = e.to_string();
-                if err_str.contains("handle limit reached")
-                    || err_str.contains("Limit exceeded")
-                    || err_str.contains("session closed")
-                    || err_str.contains("Timeout")
-                    || err_str.contains("channel closed")
-                {
-                    crate::commands::log_msg(&format!("Transient SFTP error on src ({}). Reconnecting SFTP for session '{}'...", err_str, src_session_id));
-                    self.invalidate_sftp(&src_session_id);
-                    let new_src = self.get_or_init_sftp(&src_session_id).await.map_err(|e| format!("Failed to reinit SFTP on src: {}", e))?;
-                    match tokio::time::timeout(std::time::Duration::from_secs(15), new_src.open(&src_path)).await {
-                        Ok(Ok(f)) => f,
+                if is_transient_sftp_error(&err_str) {
+                    self.invalidate_transfer_client(&src_session_id, &src_client);
+                    src_client = self
+                        .get_transfer_client(&src_session_id)
+                        .await
+                        .map_err(|e2| format!("Failed to reinit SFTP on src: {}", e2))?;
+                    match tokio::time::timeout(std::time::Duration::from_secs(20), src_client.open_read(&src_path)).await {
+                        Ok(Ok(h)) => h,
                         _ => {
                             let err_msg = format!("Failed to open source remote file '{}': {}", src_path, err_str);
                             crate::commands::log_msg(&err_msg);
-                            let _ = app.emit("sftp-progress", TransferProgress {
-                                transfer_id: transfer_id.clone(),
-                                session_id: src_session_id.clone(),
-                                file_name: file_name.clone(),
-                                remote_path: src_path.clone(),
-                                local_path: Some(dst_path.clone()),
-                                direction: "remote-to-remote".into(),
-                                bytes_transferred: 0,
-                                total_bytes,
-                                percentage: 0.0,
-                                speed_bps: 0.0,
-                                status: "error".into(),
-                                error_message: Some(err_msg.clone()),
-                            });
-                            self.active_transfers.lock().remove(&transfer_id);
+                            Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                             return Err(err_msg);
                         }
                     }
                 } else {
-                    let is_not_found = err_str.contains("No such file") || err_str.contains("NotFound");
-                    let err_msg = if is_not_found {
+                    let err_msg = if err_str.contains("No such file") || err_str.contains("NotFound") {
                         format!("File sumber sudah terhapus / tidak ada: {}", src_path)
                     } else {
                         format!("Failed to open source remote file '{}': {}", src_path, e)
                     };
                     crate::commands::log_msg(&err_msg);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: 0,
-                        total_bytes,
-                        percentage: 0.0,
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
+                    Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                     return Err(err_msg);
                 }
             }
             Err(_) => {
-                let err_msg = format!("Timeout membuka file sumber '{}' (15s)", src_path);
+                let err_msg = format!("Timeout membuka file sumber '{}' (20s)", src_path);
                 crate::commands::log_msg(&err_msg);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: src_session_id.clone(),
-                    file_name: file_name.clone(),
-                    remote_path: src_path.clone(),
-                    local_path: Some(dst_path.clone()),
-                    direction: "remote-to-remote".into(),
-                    bytes_transferred: 0,
-                    total_bytes,
-                    percentage: 0.0,
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
-                self.active_transfers.lock().remove(&transfer_id);
+                Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                 return Err(err_msg);
             }
         };
 
-        // Pastikan parent directory selalu dibuat di destination sebelum create file (FAST cache)
         let parent_str = match dst_path.rfind('/') {
             Some(idx) if idx > 0 => dst_path[..idx].to_string(),
             Some(0) => "/".to_string(),
-            _ => "".to_string(),
+            _ => String::new(),
         };
         if !parent_str.is_empty() && parent_str != "." && parent_str != "/" {
-            let is_known = if let Some(ref kd) = known_dirs {
-                kd.lock().unwrap().contains(&parent_str)
-            } else {
-                false
-            };
-
-            if !is_known {
-                if let Err(e) = self.ensure_dir_exists(&dst_session_id, &dst_sftp, &parent_str).await {
-                    let _ = src_file.shutdown().await;
+            let need_ensure = dir_cache
+                .as_ref()
+                .map_or(true, |dc| !dc.is_done(&parent_str));
+            if need_ensure {
+                let dst_sftp_b = match self.get_or_init_sftp(&dst_session_id).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        src_client.close_handle(src_handle).await;
+                        let err_msg = format!("Failed to init dst SFTP for mkdir: {}", e);
+                        Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                        return Err(err_msg);
+                    }
+                };
+                let res = if let Some(ref dc) = dir_cache {
+                    dc.ensure_once(&parent_str, || {
+                        self.ensure_dir_exists(&dst_session_id, &dst_sftp_b, &parent_str)
+                    })
+                    .await
+                } else {
+                    self.ensure_dir_exists(&dst_session_id, &dst_sftp_b, &parent_str)
+                        .await
+                };
+                if let Err(e) = res {
+                    src_client.close_handle(src_handle).await;
                     let err_msg = format!("Failed to create destination folder '{}': {}", parent_str, e);
                     crate::commands::log_msg(&err_msg);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: 0,
-                        total_bytes,
-                        percentage: 0.0,
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
+                    Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                     return Err(err_msg);
-                }
-                if let Some(ref kd) = known_dirs {
-                    kd.lock().unwrap().insert(parent_str.clone());
                 }
             }
         }
 
         let dst_create_res = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            dst_sftp.create(&dst_path)
-        ).await;
+            std::time::Duration::from_secs(20),
+            dst_client.open_write_create(&dst_path),
+        )
+        .await;
 
-        let mut dst_file = match dst_create_res {
-            Ok(Ok(f)) => f,
+        let dst_handle = match dst_create_res {
+            Ok(Ok(h)) => h,
             Ok(Err(e)) => {
                 let err_str = e.to_string();
-                if err_str.contains("handle limit reached")
-                    || err_str.contains("Limit exceeded")
-                    || err_str.contains("session closed")
-                    || err_str.contains("Timeout")
-                    || err_str.contains("channel closed")
-                {
-                    crate::commands::log_msg(&format!("Transient SFTP error on dst ({}). Reconnecting SFTP for session '{}'...", err_str, dst_session_id));
-                    self.invalidate_sftp(&dst_session_id);
-                    let new_dst = self.get_or_init_sftp(&dst_session_id).await.map_err(|e| format!("Failed to reinit SFTP on dst: {}", e))?;
-                    match tokio::time::timeout(std::time::Duration::from_secs(15), new_dst.create(&dst_path)).await {
-                        Ok(Ok(f)) => f,
+                if is_transient_sftp_error(&err_str) {
+                    self.invalidate_transfer_client(&dst_session_id, &dst_client);
+                    dst_client = match self.get_transfer_client(&dst_session_id).await {
+                        Ok(c) => c,
+                        Err(e2) => {
+                            src_client.close_handle(src_handle).await;
+                            return Err(format!("Failed to reinit SFTP on dst: {}", e2));
+                        }
+                    };
+                    match tokio::time::timeout(std::time::Duration::from_secs(20), dst_client.open_write_create(&dst_path)).await {
+                        Ok(Ok(h)) => h,
                         _ => {
-                            let _ = src_file.shutdown().await;
+                            src_client.close_handle(src_handle).await;
                             let err_msg = format!("Failed to create destination remote file '{}': {}", dst_path, err_str);
                             crate::commands::log_msg(&err_msg);
-                            let _ = app.emit("sftp-progress", TransferProgress {
-                                transfer_id: transfer_id.clone(),
-                                session_id: src_session_id.clone(),
-                                file_name: file_name.clone(),
-                                remote_path: src_path.clone(),
-                                local_path: Some(dst_path.clone()),
-                                direction: "remote-to-remote".into(),
-                                bytes_transferred: 0,
-                                total_bytes,
-                                percentage: 0.0,
-                                speed_bps: 0.0,
-                                status: "error".into(),
-                                error_message: Some(err_msg.clone()),
-                            });
-                            self.active_transfers.lock().remove(&transfer_id);
+                            Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                             return Err(err_msg);
                         }
                     }
@@ -2984,296 +3347,967 @@ echo "---END---"
                     || err_str.contains("Status(3)")
                     || err_str.contains("Failure")
                 {
-                    // Coba hapus file lama yang bentrok langsung via SFTP
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_sftp.remove_file(&dst_path)).await;
-                    match tokio::time::timeout(std::time::Duration::from_secs(10), dst_sftp.create(&dst_path)).await {
-                        Ok(Ok(f)) => f,
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_client.raw.remove(&dst_path)).await;
+                    match tokio::time::timeout(std::time::Duration::from_secs(10), dst_client.open_write_create(&dst_path)).await {
+                        Ok(Ok(h)) => h,
                         _ => {
-                            let _ = src_file.shutdown().await;
+                            src_client.close_handle(src_handle).await;
                             let err_msg = format!("Failed to create destination remote file '{}': {}", dst_path, err_str);
                             crate::commands::log_msg(&err_msg);
-                            let _ = app.emit("sftp-progress", TransferProgress {
-                                transfer_id: transfer_id.clone(),
-                                session_id: src_session_id.clone(),
-                                file_name: file_name.clone(),
-                                remote_path: src_path.clone(),
-                                local_path: Some(dst_path.clone()),
-                                direction: "remote-to-remote".into(),
-                                bytes_transferred: 0,
-                                total_bytes,
-                                percentage: 0.0,
-                                speed_bps: 0.0,
-                                status: "error".into(),
-                                error_message: Some(err_msg.clone()),
-                            });
-                            self.active_transfers.lock().remove(&transfer_id);
+                            Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                             return Err(err_msg);
                         }
                     }
                 } else {
-                    let _ = src_file.shutdown().await;
+                    src_client.close_handle(src_handle).await;
                     let err_msg = format!("Failed to create destination remote file '{}': {}", dst_path, e);
                     crate::commands::log_msg(&err_msg);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: 0,
-                        total_bytes,
-                        percentage: 0.0,
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
+                    Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                     return Err(err_msg);
                 }
             }
             Err(_) => {
-                let _ = src_file.shutdown().await;
-                let err_msg = format!("Timeout membuat file tujuan '{}' (15s)", dst_path);
+                src_client.close_handle(src_handle).await;
+                let err_msg = format!("Timeout membuat file tujuan '{}' (20s)", dst_path);
                 crate::commands::log_msg(&err_msg);
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: src_session_id.clone(),
-                    file_name: file_name.clone(),
-                    remote_path: src_path.clone(),
-                    local_path: Some(dst_path.clone()),
-                    direction: "remote-to-remote".into(),
-                    bytes_transferred: 0,
-                    total_bytes,
-                    percentage: 0.0,
-                    speed_bps: 0.0,
-                    status: "error".into(),
-                    error_message: Some(err_msg.clone()),
-                });
-                self.active_transfers.lock().remove(&transfer_id);
+                Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
                 return Err(err_msg);
             }
         };
 
         if total_bytes == 0 {
-            let _ = dst_file.shutdown().await;
-            let _ = src_file.shutdown().await;
-            self.active_transfers.lock().remove(&transfer_id);
-            if !is_child_of_folder {
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: src_session_id.clone(),
-                    file_name,
-                    remote_path: src_path,
-                    local_path: Some(dst_path),
-                    direction: "remote-to-remote".into(),
-                    bytes_transferred: 0,
-                    total_bytes: 0,
-                    percentage: 100.0,
-                    speed_bps: 0.0,
-                    status: "completed".into(),
-                    error_message: None,
+            dst_client.close_handle(dst_handle).await;
+            src_client.close_handle(src_handle).await;
+            if set_web_permissions {
+                let mode = src_permissions.unwrap_or_else(|| {
+                    if is_script_or_exec_name(&dst_path) { 0o755 } else { 0o644 }
                 });
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    dst_client.raw.setstat(
+                        &dst_path,
+                        russh_sftp::protocol::FileAttributes {
+                            permissions: Some(mode),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .await;
+            }
+            if !is_child_of_folder {
+                Self::emit_progress(
+                    &app, &transfer_id, &src_session_id, &file_name, &src_path,
+                    Some(dst_path), "remote-to-remote", 0, 0, 0.0, "completed", None,
+                );
             }
             return Ok(());
         }
 
-        let mut buffer = vec![0u8; 64 * 1024]; // 64 KB in-memory buffer
-        let mut transferred: u64 = 0;
-        let start_time = Instant::now();
+        let depth = pipeline_depth_for(is_child_of_folder, self.get_concurrency());
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(depth.max(8));
+
+        // Reader task: pipelined reads from src server into bounded RAM channel
+        let r_client = src_client.clone();
+        let r_handle = src_handle.clone();
+        let r_cancel = cancel_flag.clone();
+        let r_parent_cancel = parent_cancel.clone();
+        let r_epoch = self.cancel_epoch.clone();
+        let reader_task = tokio::spawn(async move {
+            let mut chunk_len = r_client.effective_read_len();
+            let mut next_offset = 0u64;
+            let mut in_flight = FuturesOrdered::new();
+
+            loop {
+                if r_cancel.load(Ordering::SeqCst)
+                    || r_epoch.load(Ordering::SeqCst) != start_epoch
+                    || r_parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst))
+                {
+                    return Err("Transfer cancelled by user".to_string());
+                }
+
+                while next_offset < total_bytes && in_flight.len() < depth {
+                    let req_len = (total_bytes - next_offset).min(chunk_len as u64) as u32;
+                    let off = next_offset;
+                    next_offset += req_len as u64;
+                    let raw = r_client.raw.clone();
+                    let h = r_handle.clone();
+                    in_flight.push_back(async move {
+                        let res = raw.read(h, off, req_len).await;
+                        (off, req_len, res)
+                    });
+                }
+
+                let Some((off, req_len, res)) = in_flight.next().await else {
+                    break;
+                };
+
+                match res {
+                    Ok(data) => {
+                        if data.data.is_empty() {
+                            break;
+                        }
+                        let got = data.data.len();
+                        if chunk_tx.send(data.data).await.is_err() {
+                            return Err("Writer closed channel".to_string());
+                        }
+                        if got < req_len as usize {
+                            chunk_len = chunk_len.min(got.max(1024));
+                            let (tail, hit_eof) = r_client
+                                .read_exact_tail(&r_handle, off + got as u64, req_len as usize - got, chunk_len)
+                                .await
+                                .map_err(|e| format!("Error reading source remote file: {}", e))?;
+                            if !tail.is_empty() && chunk_tx.send(tail).await.is_err() {
+                                return Err("Writer closed channel".to_string());
+                            }
+                            if hit_eof {
+                                break;
+                            }
+                        }
+                    }
+                    Err(russh_sftp::client::error::Error::Status(s))
+                        if s.status_code == russh_sftp::protocol::StatusCode::Eof =>
+                    {
+                        break;
+                    }
+                    Err(e) => {
+                        if is_transient_sftp_error(&e.to_string()) {
+                            r_client.mark_dead();
+                        }
+                        return Err(format!("Error reading source remote file: {}", e));
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        });
+
+        async fn sftp_write_chunk(
+            raw: Arc<russh_sftp::client::RawSftpSession>,
+            handle: String,
+            offset: u64,
+            chunk: Vec<u8>,
+        ) -> (u64, russh_sftp::client::rawsession::SftpResult<russh_sftp::protocol::Status>) {
+            let len = chunk.len() as u64;
+            let res = raw.write(handle, offset, chunk).await;
+            (len, res)
+        }
+
+        // Writer loop: repacks chunks to dst server's write_len and pipelines WRITEs
+        let dst_write_len = dst_client.effective_write_len(dst_handle.len());
+        let mut pending_buf: Vec<u8> = Vec::with_capacity(dst_write_len * 2);
+        let mut write_offset = 0u64;
+        let mut transferred = 0u64;
+        let mut speed_meter = SpeedMeter::new(0);
         let mut last_emit = Instant::now();
+        let mut in_flight = FuturesOrdered::new();
+        let mut write_error: Option<String> = None;
+        let mut cancelled_mid = false;
 
         loop {
-            let is_cancelled = cancel_flag.load(Ordering::SeqCst)
-                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
-                || parent_cancel.as_ref().map_or(false, |p| p.load(Ordering::SeqCst));
-            if is_cancelled {
-                let _ = dst_file.shutdown().await;
-                let _ = src_file.shutdown().await;
-                let _ = dst_sftp.remove_file(&dst_path).await;
-
-                if !is_child_of_folder {
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "cancelled".into(),
-                        error_message: Some("Transfer cancelled by user".into()),
-                    });
-                }
-                self.active_transfers.lock().remove(&transfer_id);
-                return Err("Transfer cancelled by user".into());
-            }
-
-            let n = match tokio::time::timeout(std::time::Duration::from_secs(30), src_file.read(&mut buffer)).await {
-                Ok(Ok(bytes_read)) => bytes_read,
-                Ok(Err(e)) => {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_file.shutdown()).await;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), src_file.shutdown()).await;
-                    let err_msg = format!("Error reading source remote file: {}", e);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
-                    return Err(err_msg);
-                }
-                Err(_) => {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_file.shutdown()).await;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), src_file.shutdown()).await;
-                    let err_msg = format!("Timeout reading source remote file '{}' (>30s)", src_path);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
-                    return Err(err_msg);
-                }
-            };
-
-            if n == 0 {
+            if is_cancelled() {
+                cancelled_mid = true;
                 break;
             }
 
-            let write_res = tokio::time::timeout(std::time::Duration::from_secs(30), dst_file.write_all(&buffer[..n])).await;
-            match write_res {
-                Ok(Ok(())) => {},
-                Ok(Err(e)) => {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_file.shutdown()).await;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), src_file.shutdown()).await;
-                    let err_msg = format!("Error writing destination remote file: {}", e);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
-                    return Err(err_msg);
+            match chunk_rx.recv().await {
+                Some(data) => {
+                    pending_buf.extend_from_slice(&data);
+                    while pending_buf.len() >= dst_write_len {
+                        let rest = pending_buf.split_off(dst_write_len);
+                        let chunk = std::mem::replace(&mut pending_buf, rest);
+                        let len = chunk.len() as u64;
+                        let off = write_offset;
+                        write_offset += len;
+                        in_flight.push_back(sftp_write_chunk(
+                            dst_client.raw.clone(),
+                            dst_handle.clone(),
+                            off,
+                            chunk,
+                        ));
+
+                        while in_flight.len() >= depth {
+                            if is_cancelled() {
+                                cancelled_mid = true;
+                                break;
+                            }
+                            if let Some((acked, res)) = in_flight.next().await {
+                                if let Err(e) = res {
+                                    if is_transient_sftp_error(&e.to_string()) {
+                                        self.invalidate_transfer_client(&dst_session_id, &dst_client);
+                                    }
+                                    write_error = Some(format!("Error writing destination remote file: {}", e));
+                                    break;
+                                }
+                                transferred += acked;
+                                if let Some(ref fx) = folder_transferred_bytes {
+                                    fx.fetch_add(acked, Ordering::Relaxed);
+                                }
+                                if !is_child_of_folder && last_emit.elapsed().as_millis() >= 200 {
+                                    let speed_bps = speed_meter.sample(transferred);
+                                    Self::emit_progress(
+                                        &app, &transfer_id, &src_session_id, &file_name,
+                                        &src_path, Some(dst_path.clone()), "remote-to-remote",
+                                        transferred, total_bytes, speed_bps, "transferring", None,
+                                    );
+                                    last_emit = Instant::now();
+                                }
+                            }
+                        }
+                        if cancelled_mid || write_error.is_some() {
+                            break;
+                        }
+                    }
+                    if cancelled_mid || write_error.is_some() {
+                        break;
+                    }
                 }
-                Err(_) => {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_file.shutdown()).await;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), src_file.shutdown()).await;
-                    let err_msg = format!("Timeout writing destination remote file '{}' (>30s)", dst_path);
-                    let _ = app.emit("sftp-progress", TransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        session_id: src_session_id.clone(),
-                        file_name: file_name.clone(),
-                        remote_path: src_path.clone(),
-                        local_path: Some(dst_path.clone()),
-                        direction: "remote-to-remote".into(),
-                        bytes_transferred: transferred,
-                        total_bytes,
-                        percentage: if total_bytes > 0 { (transferred as f32 / total_bytes as f32) * 100.0 } else { 0.0 },
-                        speed_bps: 0.0,
-                        status: "error".into(),
-                        error_message: Some(err_msg.clone()),
-                    });
-                    self.active_transfers.lock().remove(&transfer_id);
-                    return Err(err_msg);
-                }
-            }
-
-            transferred += n as u64;
-            if let Some(ref fx) = folder_transferred_bytes {
-                fx.fetch_add(n as u64, Ordering::Relaxed);
-            }
-
-            if !is_child_of_folder && (last_emit.elapsed().as_millis() > 200 || transferred >= total_bytes) {
-                let elapsed_secs = start_time.elapsed().as_secs_f64();
-                let speed_bps = if elapsed_secs > 0.0 { transferred as f64 / elapsed_secs } else { 0.0 };
-                let percentage = if total_bytes > 0 { ((transferred as f32 / total_bytes as f32) * 100.0).min(100.0) } else { 100.0 };
-
-                let _ = app.emit("sftp-progress", TransferProgress {
-                    transfer_id: transfer_id.clone(),
-                    session_id: src_session_id.clone(),
-                    file_name: file_name.clone(),
-                    remote_path: src_path.clone(),
-                    local_path: Some(dst_path.clone()),
-                    direction: "remote-to-remote".into(),
-                    bytes_transferred: transferred,
-                    total_bytes,
-                    percentage,
-                    speed_bps,
-                    status: if transferred >= total_bytes { "completed".into() } else { "transferring".into() },
-                    error_message: None,
-                });
-                last_emit = Instant::now();
-            }
-
-            if total_bytes > 0 && transferred >= total_bytes {
-                break;
+                None => break,
             }
         }
 
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), dst_file.shutdown()).await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), src_file.shutdown()).await;
+        // Flush remaining partial buffer
+        if !cancelled_mid && write_error.is_none() && !pending_buf.is_empty() {
+            let chunk = std::mem::take(&mut pending_buf);
+            let off = write_offset;
+            in_flight.push_back(sftp_write_chunk(
+                dst_client.raw.clone(),
+                dst_handle.clone(),
+                off,
+                chunk,
+            ));
+        }
 
+        drop(chunk_rx);
+
+        if cancelled_mid {
+            drop(in_flight);
+            let _ = reader_task.await;
+            dst_client.close_handle(dst_handle).await;
+            src_client.close_handle(src_handle).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_client.raw.remove(&dst_path)).await;
+            if !is_child_of_folder {
+                Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
+            }
+            return Err("Transfer cancelled by user".into());
+        }
+
+        if write_error.is_none() {
+            while let Some((acked, res)) = in_flight.next().await {
+                if let Err(e) = res {
+                    if is_transient_sftp_error(&e.to_string()) {
+                        self.invalidate_transfer_client(&dst_session_id, &dst_client);
+                    }
+                    write_error = Some(format!("Error writing destination remote file: {}", e));
+                    break;
+                }
+                transferred += acked;
+                if let Some(ref fx) = folder_transferred_bytes {
+                    fx.fetch_add(acked, Ordering::Relaxed);
+                }
+            }
+        } else {
+            drop(in_flight);
+        }
+
+        let reader_res = reader_task
+            .await
+            .map_err(|e| format!("Reader task join error: {}", e))
+            .and_then(|r| r);
+
+        dst_client.close_handle(dst_handle).await;
+        src_client.close_handle(src_handle).await;
+
+        if !src_client.is_alive() {
+            self.invalidate_transfer_client(&src_session_id, &src_client);
+        }
+
+        if let Some(err_msg) = write_error {
+            Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+            return Err(err_msg);
+        }
+        if let Err(err_msg) = reader_res {
+            Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", transferred, total_bytes, 0.0, "error", Some(err_msg.clone()));
+            return Err(err_msg);
+        }
+
+        // Preserve source permissions when available instead of blindly forcing 0644.
         if set_web_permissions {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_sftp.set_metadata(&dst_path, russh_sftp::protocol::FileAttributes {
-                permissions: Some(0o644),
-                ..Default::default()
-            })).await;
+            let mode = src_permissions.unwrap_or_else(|| {
+                if is_script_or_exec_name(&dst_path) { 0o755 } else { 0o644 }
+            });
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                dst_client.raw.setstat(
+                    &dst_path,
+                    russh_sftp::protocol::FileAttributes {
+                        permissions: Some(mode),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await;
         }
-
-        self.active_transfers.lock().remove(&transfer_id);
 
         if !is_child_of_folder {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: src_session_id.clone(),
-                file_name,
-                remote_path: src_path,
-                local_path: Some(dst_path),
-                direction: "remote-to-remote".into(),
-                bytes_transferred: transferred,
-                total_bytes,
-                percentage: 100.0,
-                speed_bps: 0.0,
-                status: "completed".into(),
-                error_message: None,
-            });
+            Self::emit_progress(
+                &app, &transfer_id, &src_session_id, &file_name, &src_path,
+                Some(dst_path), "remote-to-remote", transferred, total_bytes.max(transferred),
+                0.0, "completed", None,
+            );
         }
 
         Ok(())
     }
 
-    /// Recursively transfer a whole folder directly between two remote servers via RAM pipe (pipelined)
+    async fn remote_supports_tar(&self, session_id: &str) -> bool {
+        let is_sudo = self.sftp_get_sudo_status(session_id);
+        let probe = if is_sudo {
+            "command -v tar >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1 && echo BOBA_TAR_OK"
+        } else {
+            "command -v tar >/dev/null 2>&1 && echo BOBA_TAR_OK"
+        };
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.exec_command(session_id, probe),
+        )
+        .await
+        {
+            Ok(Ok(out)) => out.contains("BOBA_TAR_OK"),
+            _ => false,
+        }
+    }
+
+    async fn local_tar_bin() -> Option<&'static str> {
+        let candidate = if cfg!(target_os = "windows") { "tar.exe" } else { "tar" };
+        let mut cmd = tokio::process::Command::new(candidate);
+        cmd.arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(3), cmd.status()).await {
+            Ok(Ok(st)) if st.success() => Some(candidate),
+            _ => None,
+        }
+    }
+
+    fn split_remote_parent_and_name(path: &str) -> Option<(String, String)> {
+        let clean = path.trim_end_matches('/');
+        if clean.is_empty() || clean == "." {
+            return None;
+        }
+        match clean.rfind('/') {
+            Some(0) => {
+                let name = &clean[1..];
+                if name.is_empty() { None } else { Some(("/".to_string(), name.to_string())) }
+            }
+            Some(idx) => {
+                let parent = &clean[..idx];
+                let name = &clean[idx + 1..];
+                if name.is_empty() { None } else { Some((parent.to_string(), name.to_string())) }
+            }
+            None => Some((".".to_string(), clean.to_string())),
+        }
+    }
+
+    /// Fast-path folder upload using `tar -cf - | tar -xf -` over SSH exec channel.
+    /// Returns `Ok(true)` if finished via tar, `Ok(false)` to fall back to pipelined SFTP.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_tar_upload_folder(
+        &self,
+        app: &AppHandle,
+        session_id: &str,
+        transfer_id: &str,
+        local_folder: &str,
+        remote_parent: &str,
+        folder_name: &str,
+        target_remote_root: &str,
+        cancel_flag: &Arc<AtomicBool>,
+        start_epoch: u64,
+    ) -> Result<bool, String> {
+        let base_local = std::path::PathBuf::from(local_folder);
+        let Some(local_parent) = base_local.parent() else {
+            return Ok(false);
+        };
+        let Some(tar_bin) = Self::local_tar_bin().await else {
+            return Ok(false);
+        };
+        if !self.remote_supports_tar(session_id).await {
+            return Ok(false);
+        }
+
+        let is_sudo = self.sftp_get_sudo_status(session_id);
+        let sudo_pfx = if is_sudo { "sudo -n " } else { "" };
+        let remote_cmd = format!(
+            "{}tar -xf - -C {}",
+            sudo_pfx,
+            sh_quote(remote_parent)
+        );
+
+        let handle_arc = {
+            let sessions = self.sessions.lock();
+            match sessions.get(session_id) {
+                Some(s) => s.session_handle.clone(),
+                None => return Err("SSH session not found".into()),
+            }
+        };
+
+        let mut channel = {
+            let handle = handle_arc.lock().await;
+            match handle.channel_open_session().await {
+                Ok(c) => c,
+                Err(_) => return Ok(false),
+            }
+        };
+        if channel.exec(true, remote_cmd).await.is_err() {
+            return Ok(false);
+        }
+
+        let mut child_cmd = tokio::process::Command::new(tar_bin);
+        child_cmd
+            .arg("-cf")
+            .arg("-")
+            .arg("-C")
+            .arg(local_parent)
+            .arg(folder_name)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            child_cmd.creation_flags(0x08000000);
+        }
+        let mut child = match child_cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => return Ok(false),
+        };
+        let Some(mut child_stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            return Ok(false);
+        };
+        let mut child_stderr = child.stderr.take();
+
+        let mut remote_writer = channel.make_writer();
+        let remote_reader_task = tokio::spawn(async move {
+            let mut exit_status: Option<u32> = None;
+            let mut stderr_buf = Vec::new();
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::ExtendedData { data, .. } => {
+                        if stderr_buf.len() < 4096 {
+                            stderr_buf.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            (exit_status, String::from_utf8_lossy(&stderr_buf).trim().to_string())
+        });
+
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut sent_bytes: u64 = 0;
+        let mut speed_meter = SpeedMeter::new(0);
+        let mut last_emit = Instant::now();
+        let mut cancelled = false;
+        let mut write_err: Option<String> = None;
+
+        loop {
+            if cancel_flag.load(Ordering::SeqCst)
+                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
+            {
+                cancelled = true;
+                let _ = child.kill().await;
+                break;
+            }
+            match child_stdout.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = remote_writer.write_all(&buf[..n]).await {
+                        write_err = Some(e.to_string());
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    sent_bytes += n as u64;
+                    if last_emit.elapsed().as_millis() >= 200 {
+                        let bps = speed_meter.sample(sent_bytes);
+                        Self::emit_progress(
+                            app,
+                            transfer_id,
+                            session_id,
+                            &format!("📁 {} (tar stream)", folder_name),
+                            target_remote_root,
+                            Some(local_folder.to_string()),
+                            "upload",
+                            sent_bytes,
+                            0,
+                            bps,
+                            "transferring",
+                            None,
+                        );
+                        last_emit = Instant::now();
+                    }
+                }
+                Err(e) => {
+                    write_err = Some(e.to_string());
+                    let _ = child.kill().await;
+                    break;
+                }
+            }
+        }
+
+        let _ = remote_writer.shutdown().await;
+        let local_status = child.wait().await.ok();
+        let mut local_err = String::new();
+        if let Some(ref mut err_io) = child_stderr {
+            let mut b = Vec::new();
+            let _ = err_io.read_to_end(&mut b).await;
+            local_err = String::from_utf8_lossy(&b).trim().to_string();
+        }
+        let (remote_exit, remote_err) = remote_reader_task.await.unwrap_or((None, String::new()));
+
+        if cancelled {
+            return Err("Transfer cancelled by user".into());
+        }
+
+        let local_ok = local_status.map_or(false, |s| s.success());
+        let remote_ok = remote_exit == Some(0);
+        if local_ok && remote_ok && write_err.is_none() {
+            Self::emit_progress(
+                app,
+                transfer_id,
+                session_id,
+                &format!("📁 {} (tar stream selesai)", folder_name),
+                target_remote_root,
+                Some(local_folder.to_string()),
+                "upload",
+                sent_bytes,
+                sent_bytes,
+                0.0,
+                "completed",
+                None,
+            );
+            return Ok(true);
+        }
+
+        if sent_bytes == 0 {
+            crate::commands::log_msg(&format!(
+                "tar upload fallback to SFTP (local_err='{}', remote_err='{}')",
+                local_err, remote_err
+            ));
+            return Ok(false);
+        }
+
+        Err(format!(
+            "Tar upload gagal (local={:?}: {}, remote={:?}: {}, io={:?})",
+            local_status.and_then(|s| s.code()),
+            local_err,
+            remote_exit,
+            remote_err,
+            write_err
+        ))
+    }
+
+    /// Fast-path folder download using remote `tar -cf -` piped to local `tar -xf -`.
+    /// Returns `Ok(true)` if finished via tar, `Ok(false)` to fall back to pipelined SFTP.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_tar_download_folder(
+        &self,
+        app: &AppHandle,
+        session_id: &str,
+        transfer_id: &str,
+        remote_folder: &str,
+        local_parent_dir: &str,
+        folder_name: &str,
+        local_root: &str,
+        cancel_flag: &Arc<AtomicBool>,
+        start_epoch: u64,
+    ) -> Result<bool, String> {
+        let Some((remote_parent, remote_name)) = Self::split_remote_parent_and_name(remote_folder) else {
+            return Ok(false);
+        };
+        let Some(tar_bin) = Self::local_tar_bin().await else {
+            return Ok(false);
+        };
+        if !self.remote_supports_tar(session_id).await {
+            return Ok(false);
+        }
+
+        let is_sudo = self.sftp_get_sudo_status(session_id);
+        let sudo_pfx = if is_sudo { "sudo -n " } else { "" };
+        let remote_cmd = format!(
+            "{}tar -cf - -C {} {}",
+            sudo_pfx,
+            sh_quote(&remote_parent),
+            sh_quote(&remote_name)
+        );
+
+        let handle_arc = {
+            let sessions = self.sessions.lock();
+            match sessions.get(session_id) {
+                Some(s) => s.session_handle.clone(),
+                None => return Err("SSH session not found".into()),
+            }
+        };
+
+        let mut channel = {
+            let handle = handle_arc.lock().await;
+            match handle.channel_open_session().await {
+                Ok(c) => c,
+                Err(_) => return Ok(false),
+            }
+        };
+        if channel.exec(true, remote_cmd).await.is_err() {
+            return Ok(false);
+        }
+
+        let mut child_cmd = tokio::process::Command::new(tar_bin);
+        child_cmd
+            .arg("-xf")
+            .arg("-")
+            .arg("-C")
+            .arg(local_parent_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            child_cmd.creation_flags(0x08000000);
+        }
+        let mut child = match child_cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => return Ok(false),
+        };
+        let Some(child_stdin) = child.stdin.take() else {
+            let _ = child.kill().await;
+            return Ok(false);
+        };
+        let mut child_stderr = child.stderr.take();
+        let mut local_writer = BufWriter::with_capacity(LOCAL_IO_BUF_CAPACITY, child_stdin);
+
+        let mut recv_bytes: u64 = 0;
+        let mut speed_meter = SpeedMeter::new(0);
+        let mut last_emit = Instant::now();
+        let mut remote_exit: Option<u32> = None;
+        let mut remote_stderr = Vec::new();
+        let mut cancelled = false;
+        let mut write_err: Option<String> = None;
+
+        while let Some(msg) = channel.wait().await {
+            if cancel_flag.load(Ordering::SeqCst)
+                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
+            {
+                cancelled = true;
+                let _ = child.kill().await;
+                break;
+            }
+            match msg {
+                ChannelMsg::Data { data } => {
+                    if let Err(e) = local_writer.write_all(&data).await {
+                        write_err = Some(e.to_string());
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    recv_bytes += data.len() as u64;
+                    if last_emit.elapsed().as_millis() >= 200 {
+                        let bps = speed_meter.sample(recv_bytes);
+                        Self::emit_progress(
+                            app,
+                            transfer_id,
+                            session_id,
+                            &format!("📁 {} (tar stream)", folder_name),
+                            remote_folder,
+                            Some(local_root.to_string()),
+                            "download",
+                            recv_bytes,
+                            0,
+                            bps,
+                            "transferring",
+                            None,
+                        );
+                        last_emit = Instant::now();
+                    }
+                }
+                ChannelMsg::ExtendedData { data, .. } => {
+                    if remote_stderr.len() < 4096 {
+                        remote_stderr.extend_from_slice(&data);
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => remote_exit = Some(exit_status),
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+
+        let _ = local_writer.flush().await;
+        drop(local_writer);
+        let local_status = child.wait().await.ok();
+        let mut local_err = String::new();
+        if let Some(ref mut err_io) = child_stderr {
+            let mut b = Vec::new();
+            let _ = err_io.read_to_end(&mut b).await;
+            local_err = String::from_utf8_lossy(&b).trim().to_string();
+        }
+        let remote_err = String::from_utf8_lossy(&remote_stderr).trim().to_string();
+
+        if cancelled {
+            return Err("Transfer cancelled by user".into());
+        }
+
+        let local_ok = local_status.map_or(false, |s| s.success());
+        let remote_ok = remote_exit == Some(0);
+        if local_ok && remote_ok && write_err.is_none() {
+            Self::emit_progress(
+                app,
+                transfer_id,
+                session_id,
+                &format!("📁 {} (tar stream selesai)", folder_name),
+                remote_folder,
+                Some(local_root.to_string()),
+                "download",
+                recv_bytes,
+                recv_bytes,
+                0.0,
+                "completed",
+                None,
+            );
+            return Ok(true);
+        }
+
+        if recv_bytes == 0 {
+            crate::commands::log_msg(&format!(
+                "tar download fallback to SFTP (remote_err='{}', local_err='{}')",
+                remote_err, local_err
+            ));
+            return Ok(false);
+        }
+
+        Err(format!(
+            "Tar download gagal (remote={:?}: {}, local={:?}: {}, io={:?})",
+            remote_exit,
+            remote_err,
+            local_status.and_then(|s| s.code()),
+            local_err,
+            write_err
+        ))
+    }
+
+    /// Fast-path server-to-server folder transfer via `tar -cf -` -> bounded RAM pipe -> `tar -xf -`.
+    /// Never shares credentials between servers and falls back cleanly to pipelined SFTP.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_tar_remote_to_remote_folder(
+        &self,
+        app: &AppHandle,
+        src_session_id: &str,
+        dst_session_id: &str,
+        transfer_id: &str,
+        src_folder: &str,
+        dst_parent_folder: &str,
+        dst_root: &str,
+        folder_name: &str,
+        cancel_flag: &Arc<AtomicBool>,
+        start_epoch: u64,
+    ) -> Result<bool, String> {
+        let Some((src_parent, src_name)) = Self::split_remote_parent_and_name(src_folder) else {
+            return Ok(false);
+        };
+        let expected_root = if dst_parent_folder == "." || dst_parent_folder.is_empty() {
+            src_name.clone()
+        } else {
+            format!("{}/{}", dst_parent_folder.trim_end_matches('/'), src_name)
+        };
+        if expected_root != dst_root {
+            return Ok(false);
+        }
+        if !self.remote_supports_tar(src_session_id).await
+            || !self.remote_supports_tar(dst_session_id).await
+        {
+            return Ok(false);
+        }
+
+        let src_sudo = if self.sftp_get_sudo_status(src_session_id) { "sudo -n " } else { "" };
+        let dst_sudo = if self.sftp_get_sudo_status(dst_session_id) { "sudo -n " } else { "" };
+        let src_cmd = format!(
+            "{}tar -cf - -C {} {}",
+            src_sudo,
+            sh_quote(&src_parent),
+            sh_quote(&src_name)
+        );
+        let dst_target_parent = if dst_parent_folder.is_empty() { "." } else { dst_parent_folder };
+        let dst_cmd = format!(
+            "{}tar -xf - -C {}",
+            dst_sudo,
+            sh_quote(dst_target_parent)
+        );
+
+        let (src_handle_arc, dst_handle_arc) = {
+            let sessions = self.sessions.lock();
+            let s = sessions
+                .get(src_session_id)
+                .ok_or_else(|| "Source SSH session not found".to_string())?;
+            let d = sessions
+                .get(dst_session_id)
+                .ok_or_else(|| "Destination SSH session not found".to_string())?;
+            (s.session_handle.clone(), d.session_handle.clone())
+        };
+
+        let mut src_channel = {
+            let h = src_handle_arc.lock().await;
+            match h.channel_open_session().await {
+                Ok(c) => c,
+                Err(_) => return Ok(false),
+            }
+        };
+        if src_channel.exec(true, src_cmd).await.is_err() {
+            return Ok(false);
+        }
+
+        let mut dst_channel = {
+            let h = dst_handle_arc.lock().await;
+            match h.channel_open_session().await {
+                Ok(c) => c,
+                Err(_) => return Ok(false),
+            }
+        };
+        if dst_channel.exec(true, dst_cmd).await.is_err() {
+            return Ok(false);
+        }
+
+        let mut dst_writer = dst_channel.make_writer();
+        let dst_reader_task = tokio::spawn(async move {
+            let mut exit_status: Option<u32> = None;
+            let mut stderr_buf = Vec::new();
+            while let Some(msg) = dst_channel.wait().await {
+                match msg {
+                    ChannelMsg::ExtendedData { data, .. } => {
+                        if stderr_buf.len() < 4096 {
+                            stderr_buf.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            (exit_status, String::from_utf8_lossy(&stderr_buf).trim().to_string())
+        });
+
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+        let cancel_r = cancel_flag.clone();
+        let epoch_r = self.cancel_epoch.clone();
+        let src_reader_task = tokio::spawn(async move {
+            let mut exit_status: Option<u32> = None;
+            let mut stderr_buf = Vec::new();
+            let mut batch = Vec::with_capacity(256 * 1024);
+            while let Some(msg) = src_channel.wait().await {
+                if cancel_r.load(Ordering::SeqCst) || epoch_r.load(Ordering::SeqCst) != start_epoch {
+                    break;
+                }
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        batch.extend_from_slice(&data);
+                        if batch.len() >= 256 * 1024 {
+                            let chunk = std::mem::replace(&mut batch, Vec::with_capacity(256 * 1024));
+                            if tx.send(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, .. } => {
+                        if stderr_buf.len() < 4096 {
+                            stderr_buf.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            if !batch.is_empty() {
+                let _ = tx.send(batch).await;
+            }
+            (exit_status, String::from_utf8_lossy(&stderr_buf).trim().to_string())
+        });
+
+        let mut sent_bytes: u64 = 0;
+        let mut speed_meter = SpeedMeter::new(0);
+        let mut last_emit = Instant::now();
+        let mut cancelled = false;
+        let mut write_err: Option<String> = None;
+
+        while let Some(chunk) = rx.recv().await {
+            if cancel_flag.load(Ordering::SeqCst)
+                || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
+            {
+                cancelled = true;
+                break;
+            }
+            if let Err(e) = dst_writer.write_all(&chunk).await {
+                write_err = Some(e.to_string());
+                break;
+            }
+            sent_bytes += chunk.len() as u64;
+            if last_emit.elapsed().as_millis() >= 200 {
+                let bps = speed_meter.sample(sent_bytes);
+                Self::emit_progress(
+                    app,
+                    transfer_id,
+                    src_session_id,
+                    &format!("📁 {} (tar stream)", folder_name),
+                    src_folder,
+                    Some(dst_parent_folder.to_string()),
+                    "remote-to-remote",
+                    sent_bytes,
+                    0,
+                    bps,
+                    "transferring",
+                    None,
+                );
+                last_emit = Instant::now();
+            }
+        }
+        drop(rx);
+        let _ = dst_writer.shutdown().await;
+        let (src_exit, src_err) = src_reader_task.await.unwrap_or((None, String::new()));
+        let (dst_exit, dst_err) = dst_reader_task.await.unwrap_or((None, String::new()));
+
+        if cancelled {
+            return Err("Transfer cancelled by user".into());
+        }
+        if src_exit == Some(0) && dst_exit == Some(0) && write_err.is_none() {
+            Self::emit_progress(
+                app,
+                transfer_id,
+                src_session_id,
+                &format!("📁 {} (tar stream selesai)", folder_name),
+                src_folder,
+                Some(dst_parent_folder.to_string()),
+                "remote-to-remote",
+                sent_bytes,
+                sent_bytes,
+                0.0,
+                "completed",
+                None,
+            );
+            return Ok(true);
+        }
+        if sent_bytes == 0 {
+            crate::commands::log_msg(&format!(
+                "tar remote-to-remote fallback to SFTP (src_err='{}', dst_err='{}')",
+                src_err, dst_err
+            ));
+            return Ok(false);
+        }
+        Err(format!(
+            "Tar remote-to-remote gagal (src={:?}: {}, dst={:?}: {}, io={:?})",
+            src_exit, src_err, dst_exit, dst_err, write_err
+        ))
+    }
+
+    /// Recursively transfer a whole folder directly between two remote servers via RAM pipe (pipelined + tar fast-path)
     pub async fn transfer_remote_to_remote_folder_recursive(
         &self,
         app: AppHandle,
@@ -3293,6 +4327,11 @@ echo "---END---"
         self.folder_notifiers
             .lock()
             .insert(transfer_id.clone(), folder_notify.clone());
+        let _guard = TransferGuard::new(
+            self.active_transfers.clone(),
+            Some(self.folder_notifiers.clone()),
+            transfer_id.clone(),
+        );
 
         let src_sftp = self.get_or_init_sftp(&src_session_id).await?;
         let dst_sftp = self.get_or_init_sftp(&dst_session_id).await?;
@@ -3311,38 +4350,54 @@ echo "---END---"
             format!("{}/{}", dst_parent_folder.trim_end_matches('/'), folder_name)
         };
 
-        // Create root dir on target remote
+        // Ensure target root (or parent for tar) exists
         self.ensure_dir_exists(&dst_session_id, &dst_sftp, &dst_root).await?;
 
-        let known_dirs = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
-        {
-            known_dirs.lock().unwrap().insert(dst_root.clone());
+        if let Some(c) = concurrency {
+            self.set_concurrency(c);
         }
 
-        let conc = concurrency.unwrap_or_else(|| self.get_concurrency()).clamp(1, 20);
-        let (sem_id, semaphore) = self.register_semaphore(conc);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String, String, u64)>(500);
+        // Fast-path: single-stream tar pipe when both servers have `tar` (massive win for small files)
+        if let Ok(true) = self
+            .try_tar_remote_to_remote_folder(
+                &app,
+                &src_session_id,
+                &dst_session_id,
+                &transfer_id,
+                &src_folder,
+                &dst_parent_folder,
+                &dst_root,
+                folder_name,
+                &cancel_flag,
+                start_epoch,
+            )
+            .await
+        {
+            return Ok(());
+        } else if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+            return Err("Transfer cancelled by user".into());
+        }
+
+        let dir_cache = Arc::new(DirEnsureCache::new());
+        dir_cache.mark_done(&dst_root);
+
+        let session_gate = self.get_session_gate(&dst_session_id);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String, String, u64, Option<u32>)>(500);
 
         let total_files = Arc::new(AtomicU64::new(0));
         let done_files = Arc::new(AtomicU64::new(0));
+        let failed_files = Arc::new(AtomicU64::new(0));
+        let last_error = Arc::new(Mutex::new(None::<String>));
         let total_bytes = Arc::new(AtomicU64::new(0));
         let transferred_bytes = Arc::new(AtomicU64::new(0));
         let scan_finished = Arc::new(AtomicBool::new(false));
 
-        let _ = app.emit("sftp-progress", TransferProgress {
-            transfer_id: transfer_id.clone(),
-            session_id: src_session_id.clone(),
-            file_name: format!("📁 {} (Memindai...)", folder_name),
-            remote_path: src_folder.clone(),
-            local_path: Some(dst_parent_folder.clone()),
-            direction: "remote-to-remote".into(),
-            bytes_transferred: 0,
-            total_bytes: 0,
-            percentage: 0.0,
-            speed_bps: 0.0,
-            status: "transferring".into(),
-            error_message: None,
-        });
+        Self::emit_progress(
+            &app, &transfer_id, &src_session_id,
+            &format!("📁 {} (Memindai...)", folder_name),
+            &src_folder, Some(dst_parent_folder.clone()), "remote-to-remote",
+            0, 0, 0.0, "transferring", None,
+        );
 
         // 250ms progress ticker for the folder
         let ticker_app = app.clone();
@@ -3363,8 +4418,7 @@ echo "---END---"
         let progress_ticker = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_bytes = 0u64;
-            let mut last_tick = Instant::now();
+            let mut meter = SpeedMeter::new(0);
 
             loop {
                 tokio::select! {
@@ -3378,19 +4432,7 @@ echo "---END---"
                         let tot_b = ticker_total_bytes.load(Ordering::Relaxed);
                         let xfer_b = ticker_transferred_bytes.load(Ordering::Relaxed);
                         let scan_done = ticker_scan_finished.load(Ordering::Relaxed);
-
-                        let now = Instant::now();
-                        let dt = now.duration_since(last_tick).as_secs_f64();
-                        let delta_b = xfer_b.saturating_sub(last_bytes);
-                        let current_speed = if dt > 0.0 { delta_b as f64 / dt } else { 0.0 };
-                        last_bytes = xfer_b;
-                        last_tick = now;
-
-                        let pct = if tot_b > 0 {
-                            ((xfer_b as f64 / tot_b as f64) * 100.0).min(99.9) as f32
-                        } else {
-                            0.0
-                        };
+                        let current_speed = meter.sample(xfer_b);
 
                         let label = if scan_done {
                             format!("📁 {} ({}/{} file)", ticker_folder_name, done_f, tot_f)
@@ -3400,20 +4442,12 @@ echo "---END---"
                             format!("📁 {} (Memindai...)", ticker_folder_name)
                         };
 
-                        let _ = ticker_app.emit("sftp-progress", TransferProgress {
-                            transfer_id: ticker_tid.clone(),
-                            session_id: ticker_src_id.clone(),
-                            file_name: label,
-                            remote_path: ticker_src_folder.clone(),
-                            local_path: Some(ticker_dst_parent.clone()),
-                            direction: "remote-to-remote".into(),
-                            bytes_transferred: xfer_b,
-                            total_bytes: tot_b,
-                            percentage: pct,
-                            speed_bps: current_speed,
-                            status: "transferring".into(),
-                            error_message: None,
-                        });
+                        Self::emit_progress(
+                            &ticker_app, &ticker_tid, &ticker_src_id, &label,
+                            &ticker_src_folder, Some(ticker_dst_parent.clone()),
+                            "remote-to-remote", xfer_b, tot_b, current_speed,
+                            "transferring", None,
+                        );
                     }
                 }
             }
@@ -3425,12 +4459,11 @@ echo "---END---"
         let scanner_dst_sftp = dst_sftp.clone();
         let scanner_src_folder = src_folder.clone();
         let scanner_dst_root = dst_root.clone();
-        let scanner_known_dirs = known_dirs.clone();
+        let scanner_dir_cache = dir_cache.clone();
         let total_files_scan = total_files.clone();
         let total_bytes_scan = total_bytes.clone();
         let scan_finished_task = scan_finished.clone();
 
-        // 5 Parallel directory scan workers to smoothly feed the queue
         let scan_semaphore = Arc::new(tokio::sync::Semaphore::new(5));
         let (dir_tx, mut dir_rx) = tokio::sync::mpsc::unbounded_channel::<(String, usize)>();
         let visited_src_dirs = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
@@ -3494,7 +4527,7 @@ echo "---END---"
                                 let dst_root_c = scanner_dst_root.clone();
                                 let this_c = scanner_this.clone();
                                 let dst_id_c = scanner_dst_id.clone();
-                                let known_dirs_c = scanner_known_dirs.clone();
+                                let dir_cache_c = scanner_dir_cache.clone();
                                 let visited_src_c = visited_src_dirs.clone();
                                 let dir_tx_c = dir_tx.clone();
                                 let tx_c = tx.clone();
@@ -3550,33 +4583,41 @@ echo "---END---"
                                         }
 
                                         if is_dir {
-                                            if is_symlink {
-                                                let canon = match tokio::time::timeout(std::time::Duration::from_secs(5), sftp_c.canonicalize(&full_src)).await {
+                                            let visit_key = if is_symlink {
+                                                match tokio::time::timeout(std::time::Duration::from_secs(5), sftp_c.canonicalize(&full_src)).await {
                                                     Ok(Ok(c)) => c,
                                                     _ => continue,
-                                                };
-                                                if !visited_src_c.lock().unwrap().insert(canon) {
-                                                    continue;
                                                 }
-                                            }
-                                            let is_new = {
-                                                let mut kd = known_dirs_c.lock().unwrap();
-                                                kd.insert(full_dst.clone())
+                                            } else {
+                                                full_src.clone()
                                             };
-                                            if !is_new {
+                                            if !visited_src_c.lock().unwrap().insert(visit_key) {
                                                 continue;
                                             }
-                                            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), this_c.ensure_dir_exists(&dst_id_c, &dst_sftp_c, &full_dst)).await;
+                                            if dir_cache_c.is_done(&full_dst) {
+                                                continue;
+                                            }
+                                            let _ = dir_cache_c
+                                                .ensure_once(&full_dst, || async {
+                                                    tokio::time::timeout(
+                                                        std::time::Duration::from_secs(15),
+                                                        this_c.ensure_dir_exists(&dst_id_c, &dst_sftp_c, &full_dst),
+                                                    )
+                                                    .await
+                                                    .map_err(|_| format!("Timeout creating dir '{}'", full_dst))?
+                                                })
+                                                .await;
                                             active_dirs_c.fetch_add(1, Ordering::SeqCst);
                                             let _ = dir_tx_c.send((full_src, depth + 1));
                                         } else {
                                             let size = entry.metadata().size.unwrap_or(0);
+                                            let perms = entry.metadata().permissions.map(|p| p & 0o777);
                                             total_files_task.fetch_add(1, Ordering::Relaxed);
                                             total_bytes_task.fetch_add(size, Ordering::Relaxed);
                                             let idx = file_idx_c.fetch_add(1, Ordering::Relaxed);
-                                            let transfer_id = format!("tx_{}_{}_{}", chrono::Utc::now().timestamp_millis(), idx, name.replace('/', "_"));
+                                            let file_tid = format!("tx_{}_{}_{}", chrono::Utc::now().timestamp_millis(), idx, name.replace('/', "_"));
 
-                                            if tx_c.send((full_src, full_dst, transfer_id, size)).await.is_err() {
+                                            if tx_c.send((full_src, full_dst, file_tid, size, perms)).await.is_err() {
                                                 if active_dirs_c.fetch_sub(1, Ordering::SeqCst) == 1 {
                                                     done_notify_c.notify_one();
                                                 }
@@ -3609,9 +4650,6 @@ echo "---END---"
                 progress_ticker.abort();
                 scan_handle.abort();
                 join_set.abort_all();
-                self.unregister_semaphore(sem_id);
-                self.active_transfers.lock().remove(&transfer_id);
-                self.folder_notifiers.lock().remove(&transfer_id);
                 return Err("Transfer cancelled by user".into());
             }
 
@@ -3621,9 +4659,6 @@ echo "---END---"
                     progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
-                    self.unregister_semaphore(sem_id);
-                    self.active_transfers.lock().remove(&transfer_id);
-                    self.folder_notifiers.lock().remove(&transfer_id);
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
@@ -3631,64 +4666,30 @@ echo "---END---"
                     progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
-                    self.unregister_semaphore(sem_id);
-                    self.active_transfers.lock().remove(&transfer_id);
-                    self.folder_notifiers.lock().remove(&transfer_id);
                     return Err("Transfer cancelled by user".into());
                 }
                 recv_res = rx.recv() => {
                     match recv_res {
-                        Some((src_file_path, dst_file_path, file_transfer_id, size)) => {
-                            if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                        Some((src_file_path, dst_file_path, file_transfer_id, size, perms)) => {
+                            let is_canc = || cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch;
+                            let Some(permit) = session_gate.acquire_cancellable(is_canc, &folder_notify, &global_notify).await else {
                                 ticker_stop.notify_one();
                                 progress_ticker.abort();
                                 scan_handle.abort();
                                 join_set.abort_all();
-                                self.unregister_semaphore(sem_id);
-                                self.active_transfers.lock().remove(&transfer_id);
-                                self.folder_notifiers.lock().remove(&transfer_id);
                                 return Err("Transfer cancelled by user".into());
-                            }
-
-                            let permit = tokio::select! {
-                                _ = folder_notify.notified() => {
-                                    ticker_stop.notify_one();
-                                    progress_ticker.abort();
-                                    scan_handle.abort();
-                                    join_set.abort_all();
-                                    self.unregister_semaphore(sem_id);
-                                    self.active_transfers.lock().remove(&transfer_id);
-                                    self.folder_notifiers.lock().remove(&transfer_id);
-                                    return Err("Transfer cancelled by user".into());
-                                }
-                                _ = global_notify.notified() => {
-                                    ticker_stop.notify_one();
-                                    progress_ticker.abort();
-                                    scan_handle.abort();
-                                    join_set.abort_all();
-                                    self.unregister_semaphore(sem_id);
-                                    self.active_transfers.lock().remove(&transfer_id);
-                                    self.folder_notifiers.lock().remove(&transfer_id);
-                                    return Err("Transfer cancelled by user".into());
-                                }
-                                p = semaphore.clone().acquire_owned() => {
-                                    match p {
-                                        Ok(perm) => perm,
-                                        Err(_) => break,
-                                    }
-                                }
                             };
 
                             let this = self.clone();
                             let app_c = app.clone();
                             let src_id_c = src_session_id.clone();
                             let dst_id_c = dst_session_id.clone();
-                            let src_sftp_c = src_sftp.clone();
-                            let dst_sftp_c = dst_sftp.clone();
-                            let known_dirs_c = known_dirs.clone();
+                            let dir_cache_c = dir_cache.clone();
                             let cancel_c = cancel_flag.clone();
                             let epoch_c = start_epoch;
                             let done_files_c = done_files.clone();
+                            let failed_files_c = failed_files.clone();
+                            let last_error_c = last_error.clone();
                             let transferred_bytes_c = transferred_bytes.clone();
 
                             join_set.spawn(async move {
@@ -3696,23 +4697,33 @@ echo "---END---"
                                 if cancel_c.load(Ordering::SeqCst) || this.cancel_epoch.load(Ordering::SeqCst) != epoch_c {
                                     return;
                                 }
-                                let _ = this.transfer_remote_to_remote_file_fast(
+                                match this.transfer_remote_to_remote_file_fast(
                                     app_c,
                                     src_id_c,
                                     dst_id_c,
-                                    Some(src_sftp_c),
-                                    Some(dst_sftp_c),
+                                    None,
+                                    None,
                                     file_transfer_id,
                                     src_file_path,
                                     dst_file_path,
                                     size,
-                                    Some(known_dirs_c),
-                                    false, // batch: fix_web_permissions is called once at the end
+                                    perms,
+                                    Some(dir_cache_c),
+                                    false,
                                     Some(cancel_c),
                                     Some(transferred_bytes_c),
-                                    true, // is_child_of_folder
-                                ).await;
-                                done_files_c.fetch_add(1, Ordering::Relaxed);
+                                    true,
+                                ).await {
+                                    Ok(()) => {
+                                        done_files_c.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        if !e.contains("cancelled by user") {
+                                            failed_files_c.fetch_add(1, Ordering::Relaxed);
+                                            *last_error_c.lock() = Some(e);
+                                        }
+                                    }
+                                }
                             });
                         }
                         None => break,
@@ -3726,54 +4737,50 @@ echo "---END---"
         ticker_stop.notify_one();
         let _ = progress_ticker.await;
 
-        self.unregister_semaphore(sem_id);
-        self.active_transfers.lock().remove(&transfer_id);
-        self.folder_notifiers.lock().remove(&transfer_id);
-
         let final_done_f = done_files.load(Ordering::Relaxed);
+        let final_failed_f = failed_files.load(Ordering::Relaxed);
+        let final_tot_f = total_files.load(Ordering::Relaxed);
         let final_tot_b = total_bytes.load(Ordering::Relaxed);
         let final_xfer_b = transferred_bytes.load(Ordering::Relaxed);
 
         if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: src_session_id.clone(),
-                file_name: format!("📁 {} (Dibatalkan)", folder_name),
-                remote_path: src_folder.clone(),
-                local_path: Some(dst_parent_folder.clone()),
-                direction: "remote-to-remote".into(),
-                bytes_transferred: final_xfer_b,
-                total_bytes: final_tot_b,
-                percentage: 0.0,
-                speed_bps: 0.0,
-                status: "cancelled".into(),
-                error_message: Some("Transfer cancelled by user".into()),
-            });
+            Self::emit_progress(
+                &app, &transfer_id, &src_session_id,
+                &format!("📁 {} (Dibatalkan)", folder_name),
+                &src_folder, Some(dst_parent_folder), "remote-to-remote",
+                final_xfer_b, final_tot_b, 0.0, "cancelled",
+                Some("Transfer cancelled by user".into()),
+            );
             return Err("Transfer cancelled by user".into());
         }
 
-        // Fix web permissions (755 for dirs, 644 for files)
-        let _ = self.fix_web_permissions(&dst_session_id, &dst_root).await;
+        // Non-destructive web readability check (never strips executable bits)
+        let _ = self.ensure_web_readable_permissions(&dst_session_id, &dst_root).await;
 
-        let _ = app.emit("sftp-progress", TransferProgress {
-            transfer_id: transfer_id.clone(),
-            session_id: src_session_id.clone(),
-            file_name: format!("📁 {} ({} file)", folder_name, final_done_f),
-            remote_path: src_folder.clone(),
-            local_path: Some(dst_parent_folder.clone()),
-            direction: "remote-to-remote".into(),
-            bytes_transferred: final_tot_b,
-            total_bytes: final_tot_b,
-            percentage: 100.0,
-            speed_bps: 0.0,
-            status: "completed".into(),
-            error_message: None,
-        });
+        if final_failed_f > 0 {
+            let detail = last_error.lock().clone().unwrap_or_default();
+            let err_msg = format!("{} dari {} file gagal ditransfer ({})", final_failed_f, final_tot_f, detail);
+            Self::emit_progress(
+                &app, &transfer_id, &src_session_id,
+                &format!("📁 {} ({}/{} gagal)", folder_name, final_failed_f, final_tot_f),
+                &src_folder, Some(dst_parent_folder), "remote-to-remote",
+                final_xfer_b, final_tot_b, 0.0, "error", Some(err_msg.clone()),
+            );
+            return Err(err_msg);
+        }
+
+        Self::emit_progress(
+            &app, &transfer_id, &src_session_id,
+            &format!("📁 {} ({} file)", folder_name, final_done_f),
+            &src_folder, Some(dst_parent_folder), "remote-to-remote",
+            final_xfer_b.max(final_tot_b), final_tot_b.max(final_xfer_b),
+            0.0, "completed", None,
+        );
 
         Ok(())
     }
 
-    /// Upload a whole local folder recursively to remote server (pipelined)
+    /// Upload a whole local folder recursively to remote server (tar fast-path + pipelined SFTP fallback)
     pub async fn upload_folder_recursive(
         &self,
         app: AppHandle,
@@ -3792,12 +4799,16 @@ echo "---END---"
         self.folder_notifiers
             .lock()
             .insert(transfer_id.clone(), folder_notify.clone());
+        let _guard = TransferGuard::new(
+            self.active_transfers.clone(),
+            Some(self.folder_notifiers.clone()),
+            transfer_id.clone(),
+        );
 
         let sftp = self.get_or_init_sftp(&session_id).await?;
         let base_local = std::path::PathBuf::from(&local_folder);
 
         if !base_local.is_dir() {
-            self.active_transfers.lock().remove(&transfer_id);
             return Err(format!("Local path '{}' is not a folder", local_folder));
         }
 
@@ -3806,45 +4817,60 @@ echo "---END---"
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "folder".to_string());
 
-        let target_remote_root = if remote_folder == "." || remote_folder.is_empty() {
+        let remote_parent = if remote_folder.is_empty() { "." } else { remote_folder.as_str() };
+        let target_remote_root = if remote_parent == "." {
             folder_name.clone()
         } else {
-            format!("{}/{}", remote_folder.trim_end_matches('/'), folder_name)
+            format!("{}/{}", remote_parent.trim_end_matches('/'), folder_name)
         };
 
-        // Create remote root folder
-        if let Err(e) = self.ensure_dir_exists(&session_id, &sftp, &target_remote_root).await {
-            self.active_transfers.lock().remove(&transfer_id);
-            return Err(e);
+        self.ensure_dir_exists(&session_id, &sftp, remote_parent).await?;
+
+        if let Some(c) = concurrency {
+            self.set_concurrency(c);
         }
 
-        let known_dirs = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
+        // Fast-path: single-stream tar upload when both local and remote support `tar`
+        if let Ok(true) = self
+            .try_tar_upload_folder(
+                &app,
+                &session_id,
+                &transfer_id,
+                &local_folder,
+                remote_parent,
+                &folder_name,
+                &target_remote_root,
+                &cancel_flag,
+                start_epoch,
+            )
+            .await
         {
-            known_dirs.lock().unwrap().insert(target_remote_root.clone());
+            return Ok(());
+        } else if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+            return Err("Transfer cancelled by user".into());
         }
+
+        // Create remote root folder for SFTP fallback
+        self.ensure_dir_exists(&session_id, &sftp, &target_remote_root).await?;
+
+        let dir_cache = Arc::new(DirEnsureCache::new());
+        dir_cache.mark_done(&target_remote_root);
 
         let total_files = Arc::new(AtomicU64::new(0));
         let done_files = Arc::new(AtomicU64::new(0));
+        let failed_files = Arc::new(AtomicU64::new(0));
+        let last_error = Arc::new(Mutex::new(None::<String>));
         let total_bytes = Arc::new(AtomicU64::new(0));
         let transferred_bytes = Arc::new(AtomicU64::new(0));
         let scan_finished = Arc::new(AtomicBool::new(false));
 
-        let _ = app.emit("sftp-progress", TransferProgress {
-            transfer_id: transfer_id.clone(),
-            session_id: session_id.clone(),
-            file_name: format!("📁 {} (Memindai...)", folder_name),
-            remote_path: target_remote_root.clone(),
-            local_path: Some(local_folder.clone()),
-            direction: "upload".into(),
-            bytes_transferred: 0,
-            total_bytes: 0,
-            percentage: 0.0,
-            speed_bps: 0.0,
-            status: "transferring".into(),
-            error_message: None,
-        });
+        Self::emit_progress(
+            &app, &transfer_id, &session_id,
+            &format!("📁 {} (Memindai...)", folder_name),
+            &target_remote_root, Some(local_folder.clone()), "upload",
+            0, 0, 0.0, "transferring", None,
+        );
 
-        // 250ms progress ticker for the folder
         let ticker_app = app.clone();
         let ticker_tid = transfer_id.clone();
         let ticker_session_id = session_id.clone();
@@ -3863,8 +4889,7 @@ echo "---END---"
         let progress_ticker = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_bytes = 0u64;
-            let mut last_tick = Instant::now();
+            let mut meter = SpeedMeter::new(0);
 
             loop {
                 tokio::select! {
@@ -3878,19 +4903,7 @@ echo "---END---"
                         let tot_b = ticker_total_bytes.load(Ordering::Relaxed);
                         let xfer_b = ticker_transferred_bytes.load(Ordering::Relaxed);
                         let scan_done = ticker_scan_finished.load(Ordering::Relaxed);
-
-                        let now = Instant::now();
-                        let dt = now.duration_since(last_tick).as_secs_f64();
-                        let delta_b = xfer_b.saturating_sub(last_bytes);
-                        let current_speed = if dt > 0.0 { delta_b as f64 / dt } else { 0.0 };
-                        last_bytes = xfer_b;
-                        last_tick = now;
-
-                        let pct = if tot_b > 0 {
-                            ((xfer_b as f64 / tot_b as f64) * 100.0).min(99.9) as f32
-                        } else {
-                            0.0
-                        };
+                        let current_speed = meter.sample(xfer_b);
 
                         let label = if scan_done {
                             format!("📁 {} ({}/{} file)", ticker_folder_name, done_f, tot_f)
@@ -3900,27 +4913,17 @@ echo "---END---"
                             format!("📁 {} (Memindai...)", ticker_folder_name)
                         };
 
-                        let _ = ticker_app.emit("sftp-progress", TransferProgress {
-                            transfer_id: ticker_tid.clone(),
-                            session_id: ticker_session_id.clone(),
-                            file_name: label,
-                            remote_path: ticker_target_root.clone(),
-                            local_path: Some(ticker_local_folder.clone()),
-                            direction: "upload".into(),
-                            bytes_transferred: xfer_b,
-                            total_bytes: tot_b,
-                            percentage: pct,
-                            speed_bps: current_speed,
-                            status: "transferring".into(),
-                            error_message: None,
-                        });
+                        Self::emit_progress(
+                            &ticker_app, &ticker_tid, &ticker_session_id, &label,
+                            &ticker_target_root, Some(ticker_local_folder.clone()),
+                            "upload", xfer_b, tot_b, current_speed, "transferring", None,
+                        );
                     }
                 }
             }
         });
 
-        let conc = concurrency.unwrap_or_else(|| self.get_concurrency()).clamp(1, 20);
-        let (sem_id, semaphore) = self.register_semaphore(conc);
+        let session_gate = self.get_session_gate(&session_id);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(std::path::PathBuf, String, String)>(500);
 
         let scanner_session_id = session_id.clone();
@@ -3928,7 +4931,7 @@ echo "---END---"
         let scanner_this = self.clone();
         let scanner_base_local = base_local.clone();
         let scanner_target_remote_root = target_remote_root.clone();
-        let scanner_known_dirs = known_dirs.clone();
+        let scanner_dir_cache = dir_cache.clone();
         let cancel_flag_scan = cancel_flag.clone();
         let folder_notify_scan = folder_notify.clone();
         let global_notify_scan = self.cancel_notify.clone();
@@ -3937,7 +4940,6 @@ echo "---END---"
         let total_bytes_scan = total_bytes.clone();
         let scan_finished_task = scan_finished.clone();
 
-        // Parallel directory scanner (5 workers) to traverse folders concurrently
         let scan_semaphore = Arc::new(tokio::sync::Semaphore::new(5));
         let (dir_tx, mut dir_rx) = tokio::sync::mpsc::unbounded_channel::<(std::path::PathBuf, usize)>();
         let active_dirs = Arc::new(AtomicUsize::new(1));
@@ -3991,7 +4993,7 @@ echo "---END---"
                                 let this_c = scanner_this.clone();
                                 let sess_c = scanner_session_id.clone();
                                 let sftp_c = scanner_sftp.clone();
-                                let known_dirs_c = scanner_known_dirs.clone();
+                                let dir_cache_c = scanner_dir_cache.clone();
                                 let dir_tx_c = dir_tx.clone();
                                 let tx_c = tx.clone();
                                 let active_dirs_c = active_dirs.clone();
@@ -4011,29 +5013,35 @@ echo "---END---"
                                         return;
                                     }
 
-                                    let entries = match std::fs::read_dir(&current_dir) {
-                                        Ok(e) => e,
-                                        Err(_) => {
-                                            if active_dirs_c.fetch_sub(1, Ordering::SeqCst) == 1 {
-                                                done_notify_c.notify_one();
+                                    // Offload blocking local filesystem enumeration onto Tokio's blocking pool
+                                    let scanned = tokio::task::spawn_blocking(move || {
+                                        let mut out = Vec::new();
+                                        let Ok(entries) = std::fs::read_dir(&current_dir) else {
+                                            return out;
+                                        };
+                                        for entry in entries.flatten() {
+                                            let Ok(ty) = entry.file_type() else { continue };
+                                            if ty.is_symlink() {
+                                                continue;
                                             }
-                                            return;
+                                            let path = entry.path();
+                                            let is_dir = ty.is_dir();
+                                            let size = if is_dir {
+                                                0
+                                            } else {
+                                                entry.metadata().map(|m| m.len()).unwrap_or(0)
+                                            };
+                                            out.push((path, is_dir, size));
                                         }
-                                    };
+                                        out
+                                    })
+                                    .await
+                                    .unwrap_or_default();
 
-                                    for entry in entries.flatten() {
+                                    for (path, is_dir, size) in scanned {
                                         if cancel_task.load(Ordering::SeqCst) || epoch_task.load(Ordering::SeqCst) != start_epoch {
                                             break;
                                         }
-                                        let ty = match entry.file_type() {
-                                            Ok(t) => t,
-                                            Err(_) => continue,
-                                        };
-                                        if ty.is_symlink() {
-                                            continue;
-                                        }
-                                        let path = entry.path();
-                                        let is_dir = ty.is_dir();
                                         let rel = match path.strip_prefix(&base_local_c) {
                                             Ok(r) => r.to_string_lossy().replace('\\', "/"),
                                             Err(_) => continue,
@@ -4041,18 +5049,22 @@ echo "---END---"
                                         let remote_path = format!("{}/{}", target_root_c, rel);
 
                                         if is_dir {
-                                            let is_new = {
-                                                let mut kd = known_dirs_c.lock().unwrap();
-                                                kd.insert(remote_path.clone())
-                                            };
-                                            if !is_new {
+                                            if dir_cache_c.is_done(&remote_path) {
                                                 continue;
                                             }
-                                            let _ = this_c.ensure_dir_exists(&sess_c, &sftp_c, &remote_path).await;
+                                            let _ = dir_cache_c
+                                                .ensure_once(&remote_path, || async {
+                                                    tokio::time::timeout(
+                                                        std::time::Duration::from_secs(15),
+                                                        this_c.ensure_dir_exists(&sess_c, &sftp_c, &remote_path),
+                                                    )
+                                                    .await
+                                                    .map_err(|_| format!("Timeout creating dir '{}'", remote_path))?
+                                                })
+                                                .await;
                                             active_dirs_c.fetch_add(1, Ordering::SeqCst);
                                             let _ = dir_tx_c.send((path, depth + 1));
                                         } else {
-                                            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                                             total_files_task.fetch_add(1, Ordering::Relaxed);
                                             total_bytes_task.fetch_add(size, Ordering::Relaxed);
                                             let idx = file_idx_c.fetch_add(1, Ordering::Relaxed);
@@ -4091,9 +5103,6 @@ echo "---END---"
                 progress_ticker.abort();
                 scan_handle.abort();
                 join_set.abort_all();
-                self.unregister_semaphore(sem_id);
-                self.active_transfers.lock().remove(&transfer_id);
-                self.folder_notifiers.lock().remove(&transfer_id);
                 return Err("Transfer cancelled by user".into());
             }
 
@@ -4103,9 +5112,6 @@ echo "---END---"
                     progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
-                    self.unregister_semaphore(sem_id);
-                    self.active_transfers.lock().remove(&transfer_id);
-                    self.folder_notifiers.lock().remove(&transfer_id);
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
@@ -4113,62 +5119,29 @@ echo "---END---"
                     progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
-                    self.unregister_semaphore(sem_id);
-                    self.active_transfers.lock().remove(&transfer_id);
-                    self.folder_notifiers.lock().remove(&transfer_id);
                     return Err("Transfer cancelled by user".into());
                 }
                 recv_res = rx.recv() => {
                     match recv_res {
                         Some((local_file_path, remote_file_path, file_transfer_id)) => {
-                            if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                            let is_canc = || cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch;
+                            let Some(permit) = session_gate.acquire_cancellable(is_canc, &folder_notify, &global_notify).await else {
                                 ticker_stop.notify_one();
                                 progress_ticker.abort();
                                 scan_handle.abort();
                                 join_set.abort_all();
-                                self.unregister_semaphore(sem_id);
-                                self.active_transfers.lock().remove(&transfer_id);
-                                self.folder_notifiers.lock().remove(&transfer_id);
                                 return Err("Transfer cancelled by user".into());
-                            }
-
-                            let permit = tokio::select! {
-                                _ = folder_notify.notified() => {
-                                    ticker_stop.notify_one();
-                                    progress_ticker.abort();
-                                    scan_handle.abort();
-                                    join_set.abort_all();
-                                    self.unregister_semaphore(sem_id);
-                                    self.active_transfers.lock().remove(&transfer_id);
-                                    self.folder_notifiers.lock().remove(&transfer_id);
-                                    return Err("Transfer cancelled by user".into());
-                                }
-                                _ = global_notify.notified() => {
-                                    ticker_stop.notify_one();
-                                    progress_ticker.abort();
-                                    scan_handle.abort();
-                                    join_set.abort_all();
-                                    self.unregister_semaphore(sem_id);
-                                    self.active_transfers.lock().remove(&transfer_id);
-                                    self.folder_notifiers.lock().remove(&transfer_id);
-                                    return Err("Transfer cancelled by user".into());
-                                }
-                                p = semaphore.clone().acquire_owned() => {
-                                    match p {
-                                        Ok(perm) => perm,
-                                        Err(_) => break,
-                                    }
-                                }
                             };
 
                             let this = self.clone();
                             let app_c = app.clone();
                             let sess_c = session_id.clone();
-                            let sftp_c = sftp.clone();
-                            let known_dirs_c = known_dirs.clone();
+                            let dir_cache_c = dir_cache.clone();
                             let cancel_c = cancel_flag.clone();
                             let epoch_c = start_epoch;
                             let done_files_c = done_files.clone();
+                            let failed_files_c = failed_files.clone();
+                            let last_error_c = last_error.clone();
                             let transferred_bytes_c = transferred_bytes.clone();
 
                             join_set.spawn(async move {
@@ -4176,21 +5149,30 @@ echo "---END---"
                                 if cancel_c.load(Ordering::SeqCst) || this.cancel_epoch.load(Ordering::SeqCst) != epoch_c {
                                     return;
                                 }
-                                let _ = this.upload_file_stream_fast(
+                                match this.upload_file_stream_fast(
                                     app_c,
                                     sess_c,
-                                    Some(sftp_c),
+                                    None,
                                     file_transfer_id,
                                     local_file_path.to_string_lossy().to_string(),
                                     remote_file_path,
                                     None,
-                                    Some(known_dirs_c),
-                                    false, // batch: fix_web_permissions is called once at the end
+                                    Some(dir_cache_c),
+                                    false,
                                     Some(cancel_c),
                                     Some(transferred_bytes_c),
-                                    true, // is_child_of_folder
-                                ).await;
-                                done_files_c.fetch_add(1, Ordering::Relaxed);
+                                    true,
+                                ).await {
+                                    Ok(()) => {
+                                        done_files_c.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        if !e.contains("cancelled by user") {
+                                            failed_files_c.fetch_add(1, Ordering::Relaxed);
+                                            *last_error_c.lock() = Some(e);
+                                        }
+                                    }
+                                }
                             });
                         }
                         None => break,
@@ -4204,54 +5186,50 @@ echo "---END---"
         ticker_stop.notify_one();
         let _ = progress_ticker.await;
 
-        self.unregister_semaphore(sem_id);
-        self.active_transfers.lock().remove(&transfer_id);
-        self.folder_notifiers.lock().remove(&transfer_id);
-
         let final_done_f = done_files.load(Ordering::Relaxed);
+        let final_failed_f = failed_files.load(Ordering::Relaxed);
+        let final_tot_f = total_files.load(Ordering::Relaxed);
         let final_tot_b = total_bytes.load(Ordering::Relaxed);
         let final_xfer_b = transferred_bytes.load(Ordering::Relaxed);
 
         if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: session_id.clone(),
-                file_name: format!("📁 {} (Dibatalkan)", folder_name),
-                remote_path: target_remote_root,
-                local_path: Some(local_folder),
-                direction: "upload".into(),
-                bytes_transferred: final_xfer_b,
-                total_bytes: final_tot_b,
-                percentage: 0.0,
-                speed_bps: 0.0,
-                status: "cancelled".into(),
-                error_message: Some("Transfer cancelled by user".into()),
-            });
+            Self::emit_progress(
+                &app, &transfer_id, &session_id,
+                &format!("📁 {} (Dibatalkan)", folder_name),
+                &target_remote_root, Some(local_folder), "upload",
+                final_xfer_b, final_tot_b, 0.0, "cancelled",
+                Some("Transfer cancelled by user".into()),
+            );
             return Err("Transfer cancelled by user".into());
         }
 
-        // Fix web permissions (755 for dirs, 644 for files)
-        let _ = self.fix_web_permissions(&session_id, &target_remote_root).await;
+        // Non-destructive web readability check (never strips executable bits)
+        let _ = self.ensure_web_readable_permissions(&session_id, &target_remote_root).await;
 
-        let _ = app.emit("sftp-progress", TransferProgress {
-            transfer_id: transfer_id.clone(),
-            session_id: session_id.clone(),
-            file_name: format!("📁 {} ({} file)", folder_name, final_done_f),
-            remote_path: target_remote_root,
-            local_path: Some(local_folder),
-            direction: "upload".into(),
-            bytes_transferred: final_tot_b,
-            total_bytes: final_tot_b,
-            percentage: 100.0,
-            speed_bps: 0.0,
-            status: "completed".into(),
-            error_message: None,
-        });
+        if final_failed_f > 0 {
+            let detail = last_error.lock().clone().unwrap_or_default();
+            let err_msg = format!("{} dari {} file gagal diupload ({})", final_failed_f, final_tot_f, detail);
+            Self::emit_progress(
+                &app, &transfer_id, &session_id,
+                &format!("📁 {} ({}/{} gagal)", folder_name, final_failed_f, final_tot_f),
+                &target_remote_root, Some(local_folder), "upload",
+                final_xfer_b, final_tot_b, 0.0, "error", Some(err_msg.clone()),
+            );
+            return Err(err_msg);
+        }
+
+        Self::emit_progress(
+            &app, &transfer_id, &session_id,
+            &format!("📁 {} ({} file)", folder_name, final_done_f),
+            &target_remote_root, Some(local_folder), "upload",
+            final_xfer_b.max(final_tot_b), final_tot_b.max(final_xfer_b),
+            0.0, "completed", None,
+        );
 
         Ok(())
     }
 
-    /// Download a whole remote folder recursively to local machine (pipelined)
+    /// Download a whole remote folder recursively to local machine (tar fast-path + pipelined SFTP fallback)
     pub async fn download_folder_recursive(
         &self,
         app: AppHandle,
@@ -4270,10 +5248,16 @@ echo "---END---"
         self.folder_notifiers
             .lock()
             .insert(transfer_id.clone(), folder_notify.clone());
+        let _guard = TransferGuard::new(
+            self.active_transfers.clone(),
+            Some(self.folder_notifiers.clone()),
+            transfer_id.clone(),
+        );
 
         let sftp = self.get_or_init_sftp(&session_id).await?;
-        let conc = concurrency.unwrap_or_else(|| self.get_concurrency()).clamp(1, 20);
-        let (sem_id, semaphore) = self.register_semaphore(conc);
+        if let Some(c) = concurrency {
+            self.set_concurrency(c);
+        }
 
         let folder_name = remote_folder
             .trim_end_matches('/')
@@ -4283,43 +5267,54 @@ echo "---END---"
             .to_string();
 
         let local_root = std::path::PathBuf::from(&local_parent_dir).join(&folder_name);
-        if let Err(e) = tokio::fs::create_dir_all(&local_root).await {
-            self.unregister_semaphore(sem_id);
-            self.active_transfers.lock().remove(&transfer_id);
-            return Err(format!("Failed to create local directory: {}", e));
+        tokio::fs::create_dir_all(&local_parent_dir)
+            .await
+            .map_err(|e| format!("Failed to create local parent directory: {}", e))?;
+
+        // Fast-path: single-stream tar download when both sides support `tar`
+        if let Ok(true) = self
+            .try_tar_download_folder(
+                &app,
+                &session_id,
+                &transfer_id,
+                &remote_folder,
+                &local_parent_dir,
+                &folder_name,
+                &local_root.to_string_lossy(),
+                &cancel_flag,
+                start_epoch,
+            )
+            .await
+        {
+            return Ok(());
+        } else if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+            return Err("Transfer cancelled by user".into());
         }
 
+        tokio::fs::create_dir_all(&local_root)
+            .await
+            .map_err(|e| format!("Failed to create local directory: {}", e))?;
+
         let local_dirs = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<std::path::PathBuf>::new()));
-        {
-            local_dirs.lock().unwrap().insert(local_root.clone());
-        }
+        local_dirs.lock().unwrap().insert(local_root.clone());
         let visited_remote_dirs = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
-        {
-            visited_remote_dirs.lock().unwrap().insert(remote_folder.clone());
-        }
+        visited_remote_dirs.lock().unwrap().insert(remote_folder.clone());
 
         let total_files = Arc::new(AtomicU64::new(0));
         let done_files = Arc::new(AtomicU64::new(0));
+        let failed_files = Arc::new(AtomicU64::new(0));
+        let last_error = Arc::new(Mutex::new(None::<String>));
         let total_bytes = Arc::new(AtomicU64::new(0));
         let transferred_bytes = Arc::new(AtomicU64::new(0));
         let scan_finished = Arc::new(AtomicBool::new(false));
 
-        let _ = app.emit("sftp-progress", TransferProgress {
-            transfer_id: transfer_id.clone(),
-            session_id: session_id.clone(),
-            file_name: format!("📁 {} (Memindai...)", folder_name),
-            remote_path: remote_folder.clone(),
-            local_path: Some(local_parent_dir.clone()),
-            direction: "download".into(),
-            bytes_transferred: 0,
-            total_bytes: 0,
-            percentage: 0.0,
-            speed_bps: 0.0,
-            status: "transferring".into(),
-            error_message: None,
-        });
+        Self::emit_progress(
+            &app, &transfer_id, &session_id,
+            &format!("📁 {} (Memindai...)", folder_name),
+            &remote_folder, Some(local_parent_dir.clone()), "download",
+            0, 0, 0.0, "transferring", None,
+        );
 
-        // 250ms progress ticker for the folder
         let ticker_app = app.clone();
         let ticker_tid = transfer_id.clone();
         let ticker_session_id = session_id.clone();
@@ -4338,8 +5333,7 @@ echo "---END---"
         let progress_ticker = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_bytes = 0u64;
-            let mut last_tick = Instant::now();
+            let mut meter = SpeedMeter::new(0);
 
             loop {
                 tokio::select! {
@@ -4353,19 +5347,7 @@ echo "---END---"
                         let tot_b = ticker_total_bytes.load(Ordering::Relaxed);
                         let xfer_b = ticker_transferred_bytes.load(Ordering::Relaxed);
                         let scan_done = ticker_scan_finished.load(Ordering::Relaxed);
-
-                        let now = Instant::now();
-                        let dt = now.duration_since(last_tick).as_secs_f64();
-                        let delta_b = xfer_b.saturating_sub(last_bytes);
-                        let current_speed = if dt > 0.0 { delta_b as f64 / dt } else { 0.0 };
-                        last_bytes = xfer_b;
-                        last_tick = now;
-
-                        let pct = if tot_b > 0 {
-                            ((xfer_b as f64 / tot_b as f64) * 100.0).min(99.9) as f32
-                        } else {
-                            0.0
-                        };
+                        let current_speed = meter.sample(xfer_b);
 
                         let label = if scan_done {
                             format!("📁 {} ({}/{} file)", ticker_folder_name, done_f, tot_f)
@@ -4375,25 +5357,17 @@ echo "---END---"
                             format!("📁 {} (Memindai...)", ticker_folder_name)
                         };
 
-                        let _ = ticker_app.emit("sftp-progress", TransferProgress {
-                            transfer_id: ticker_tid.clone(),
-                            session_id: ticker_session_id.clone(),
-                            file_name: label,
-                            remote_path: ticker_remote_folder.clone(),
-                            local_path: Some(ticker_local_parent.clone()),
-                            direction: "download".into(),
-                            bytes_transferred: xfer_b,
-                            total_bytes: tot_b,
-                            percentage: pct,
-                            speed_bps: current_speed,
-                            status: "transferring".into(),
-                            error_message: None,
-                        });
+                        Self::emit_progress(
+                            &ticker_app, &ticker_tid, &ticker_session_id, &label,
+                            &ticker_remote_folder, Some(ticker_local_parent.clone()),
+                            "download", xfer_b, tot_b, current_speed, "transferring", None,
+                        );
                     }
                 }
             }
         });
 
+        let session_gate = self.get_session_gate(&session_id);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String, String)>(500);
 
         let scanner_sftp = sftp.clone();
@@ -4409,7 +5383,6 @@ echo "---END---"
         let total_bytes_scan = total_bytes.clone();
         let scan_finished_task = scan_finished.clone();
 
-        // Parallel remote directory scanner (5 workers)
         let scan_semaphore = Arc::new(tokio::sync::Semaphore::new(5));
         let (dir_tx, mut dir_rx) = tokio::sync::mpsc::unbounded_channel::<(String, usize)>();
         let active_dirs = Arc::new(AtomicUsize::new(1));
@@ -4607,9 +5580,6 @@ echo "---END---"
                 progress_ticker.abort();
                 scan_handle.abort();
                 join_set.abort_all();
-                self.unregister_semaphore(sem_id);
-                self.active_transfers.lock().remove(&transfer_id);
-                self.folder_notifiers.lock().remove(&transfer_id);
                 return Err("Transfer cancelled by user".into());
             }
 
@@ -4619,9 +5589,6 @@ echo "---END---"
                     progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
-                    self.unregister_semaphore(sem_id);
-                    self.active_transfers.lock().remove(&transfer_id);
-                    self.folder_notifiers.lock().remove(&transfer_id);
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
@@ -4629,52 +5596,18 @@ echo "---END---"
                     progress_ticker.abort();
                     scan_handle.abort();
                     join_set.abort_all();
-                    self.unregister_semaphore(sem_id);
-                    self.active_transfers.lock().remove(&transfer_id);
-                    self.folder_notifiers.lock().remove(&transfer_id);
                     return Err("Transfer cancelled by user".into());
                 }
                 recv_res = rx.recv() => {
                     match recv_res {
                         Some((remote_path, local_dest, file_transfer_id)) => {
-                            if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+                            let is_canc = || cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch;
+                            let Some(permit) = session_gate.acquire_cancellable(is_canc, &folder_notify, &global_notify).await else {
                                 ticker_stop.notify_one();
                                 progress_ticker.abort();
                                 scan_handle.abort();
                                 join_set.abort_all();
-                                self.unregister_semaphore(sem_id);
-                                self.active_transfers.lock().remove(&transfer_id);
-                                self.folder_notifiers.lock().remove(&transfer_id);
                                 return Err("Transfer cancelled by user".into());
-                            }
-
-                            let permit = tokio::select! {
-                                _ = folder_notify.notified() => {
-                                    ticker_stop.notify_one();
-                                    progress_ticker.abort();
-                                    scan_handle.abort();
-                                    join_set.abort_all();
-                                    self.unregister_semaphore(sem_id);
-                                    self.active_transfers.lock().remove(&transfer_id);
-                                    self.folder_notifiers.lock().remove(&transfer_id);
-                                    return Err("Transfer cancelled by user".into());
-                                }
-                                _ = global_notify.notified() => {
-                                    ticker_stop.notify_one();
-                                    progress_ticker.abort();
-                                    scan_handle.abort();
-                                    join_set.abort_all();
-                                    self.unregister_semaphore(sem_id);
-                                    self.active_transfers.lock().remove(&transfer_id);
-                                    self.folder_notifiers.lock().remove(&transfer_id);
-                                    return Err("Transfer cancelled by user".into());
-                                }
-                                p = semaphore.clone().acquire_owned() => {
-                                    match p {
-                                        Ok(perm) => perm,
-                                        Err(_) => break,
-                                    }
-                                }
                             };
 
                             let this = self.clone();
@@ -4683,6 +5616,8 @@ echo "---END---"
                             let cancel_c = cancel_flag.clone();
                             let epoch_c = start_epoch;
                             let done_files_c = done_files.clone();
+                            let failed_files_c = failed_files.clone();
+                            let last_error_c = last_error.clone();
                             let transferred_bytes_c = transferred_bytes.clone();
 
                             join_set.spawn(async move {
@@ -4690,7 +5625,7 @@ echo "---END---"
                                 if cancel_c.load(Ordering::SeqCst) || this.cancel_epoch.load(Ordering::SeqCst) != epoch_c {
                                     return;
                                 }
-                                let _ = this.download_file_stream(
+                                match this.download_file_stream(
                                     app_c,
                                     sess_c,
                                     file_transfer_id,
@@ -4699,9 +5634,18 @@ echo "---END---"
                                     None,
                                     Some(cancel_c),
                                     Some(transferred_bytes_c),
-                                    true, // is_child_of_folder
-                                ).await;
-                                done_files_c.fetch_add(1, Ordering::Relaxed);
+                                    true,
+                                ).await {
+                                    Ok(()) => {
+                                        done_files_c.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        if !e.contains("cancelled by user") {
+                                            failed_files_c.fetch_add(1, Ordering::Relaxed);
+                                            *last_error_c.lock() = Some(e);
+                                        }
+                                    }
+                                }
                             });
                         }
                         None => break,
@@ -4715,46 +5659,42 @@ echo "---END---"
         ticker_stop.notify_one();
         let _ = progress_ticker.await;
 
-        self.unregister_semaphore(sem_id);
-        self.active_transfers.lock().remove(&transfer_id);
-        self.folder_notifiers.lock().remove(&transfer_id);
-
         let final_done_f = done_files.load(Ordering::Relaxed);
+        let final_failed_f = failed_files.load(Ordering::Relaxed);
+        let final_tot_f = total_files.load(Ordering::Relaxed);
         let final_tot_b = total_bytes.load(Ordering::Relaxed);
         let final_xfer_b = transferred_bytes.load(Ordering::Relaxed);
 
         if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
-            let _ = app.emit("sftp-progress", TransferProgress {
-                transfer_id: transfer_id.clone(),
-                session_id: session_id.clone(),
-                file_name: format!("📁 {} (Dibatalkan)", folder_name),
-                remote_path: remote_folder,
-                local_path: Some(local_root.to_string_lossy().to_string()),
-                direction: "download".into(),
-                bytes_transferred: final_xfer_b,
-                total_bytes: final_tot_b,
-                percentage: 0.0,
-                speed_bps: 0.0,
-                status: "cancelled".into(),
-                error_message: Some("Transfer cancelled by user".into()),
-            });
+            Self::emit_progress(
+                &app, &transfer_id, &session_id,
+                &format!("📁 {} (Dibatalkan)", folder_name),
+                &remote_folder, Some(local_root.to_string_lossy().to_string()),
+                "download", final_xfer_b, final_tot_b, 0.0, "cancelled",
+                Some("Transfer cancelled by user".into()),
+            );
             return Err("Transfer cancelled by user".into());
         }
 
-        let _ = app.emit("sftp-progress", TransferProgress {
-            transfer_id: transfer_id.clone(),
-            session_id: session_id.clone(),
-            file_name: format!("📁 {} ({} file)", folder_name, final_done_f),
-            remote_path: remote_folder,
-            local_path: Some(local_root.to_string_lossy().to_string()),
-            direction: "download".into(),
-            bytes_transferred: final_tot_b,
-            total_bytes: final_tot_b,
-            percentage: 100.0,
-            speed_bps: 0.0,
-            status: "completed".into(),
-            error_message: None,
-        });
+        if final_failed_f > 0 {
+            let detail = last_error.lock().clone().unwrap_or_default();
+            let err_msg = format!("{} dari {} file gagal didownload ({})", final_failed_f, final_tot_f, detail);
+            Self::emit_progress(
+                &app, &transfer_id, &session_id,
+                &format!("📁 {} ({}/{} gagal)", folder_name, final_failed_f, final_tot_f),
+                &remote_folder, Some(local_root.to_string_lossy().to_string()),
+                "download", final_xfer_b, final_tot_b, 0.0, "error", Some(err_msg.clone()),
+            );
+            return Err(err_msg);
+        }
+
+        Self::emit_progress(
+            &app, &transfer_id, &session_id,
+            &format!("📁 {} ({} file)", folder_name, final_done_f),
+            &remote_folder, Some(local_root.to_string_lossy().to_string()),
+            "download", final_xfer_b.max(final_tot_b), final_tot_b.max(final_xfer_b),
+            0.0, "completed", None,
+        );
 
         Ok(())
     }
@@ -4765,6 +5705,14 @@ echo "---END---"
 
     pub fn close(&self, session_id: &str) {
         self.sessions.lock().remove(session_id);
+        // Cancel any in-flight raw-binary upload streams for this session
+        let upload_streams = self.active_upload_streams.lock();
+        for stream in upload_streams.values() {
+            if stream.session_id == session_id {
+                stream.cancel_flag.store(true, Ordering::SeqCst);
+            }
+        }
+        drop(upload_streams);
         // Reap any live log streams for this session so no `tail -f` is left
         // running on the remote host after the user closes the tab.
         let mut streams = self.log_streams.lock();

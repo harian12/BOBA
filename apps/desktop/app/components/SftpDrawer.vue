@@ -13,14 +13,6 @@
       </div>
 
       <div class="flex items-center space-x-1">
-        <input
-          ref="fileInputRef"
-          type="file"
-          class="hidden"
-          multiple
-          @change="handleFileUpload"
-        />
-
         <!-- New Folder -->
         <button
           @click="promptNewFolder"
@@ -628,20 +620,17 @@ async function saveFile() {
 }
 
 async function downloadFile(file: RemoteFileItem) {
-  // Try native save dialog if available in Tauri environment
+  // Use native Rust rfd save dialog so downloads stream directly to disk (pipelined & resumable)
   let selectedLocalPath = '';
   try {
-    const { save } = await import('@tauri-apps/plugin-dialog');
-    const pathResult = await save({
-      defaultPath: file.name,
-    });
+    const pathResult = await tauriBridge.fsPickSaveFile(file.name, undefined, 'Simpan File Remote', false, true);
     if (pathResult) {
       selectedLocalPath = pathResult;
     } else {
       return; // User cancelled save dialog
     }
-  } catch (dialogErr) {
-    // Fallback if plugin-dialog is not active
+  } catch {
+    // Fallback only if native dialog is unavailable (non-Tauri browser preview)
     selectedLocalPath = '';
   }
 
@@ -650,17 +639,17 @@ async function downloadFile(file: RemoteFileItem) {
 
   try {
     if (selectedLocalPath) {
-      // Use streaming chunked download directly to local disk (resumable)
+      queueStore.updateStatus(transferId, 'transferring');
       await tauriBridge.sftpDownloadStream(props.sessionId, transferId, file.path, selectedLocalPath, 0);
+      queueStore.updateStatus(transferId, 'completed');
     } else {
-      // Browser in-memory fallback
+      // Browser in-memory fallback (capped at 50 MB on backend)
       const base64Content = await tauriBridge.sftpDownloadBinary(props.sessionId, file.path);
       const byteCharacters = atob(base64Content);
-      const byteNumbers = new Array(byteCharacters.length);
+      const byteArray = new Uint8Array(byteCharacters.length);
       for (let i = 0; i < byteCharacters.length; i++) {
-        byteNumbers[i] = byteCharacters.charCodeAt(i);
+        byteArray[i] = byteCharacters.charCodeAt(i);
       }
-      const byteArray = new Uint8Array(byteNumbers);
       const blob = new Blob([byteArray], { type: 'application/octet-stream' });
 
       const link = document.createElement('a');
@@ -671,28 +660,82 @@ async function downloadFile(file: RemoteFileItem) {
       document.body.removeChild(link);
       URL.revokeObjectURL(link.href);
 
-      const item = queueStore.transfers.find(t => t.id === transferId);
-      if (item) {
-        item.bytesTransferred = file.size;
-        item.percentage = 100;
-        item.status = 'completed';
-      }
+      queueStore.updateStatus(transferId, 'completed');
     }
   } catch (err: any) {
-    const item = queueStore.transfers.find(t => t.id === transferId);
-    if (item) {
-      item.status = 'error';
-      item.errorMessage = String(err);
-    }
+    queueStore.updateStatus(transferId, 'error', String(err));
   }
 }
 
-function triggerUploadDialog() {
-  fileInputRef.value?.click();
+async function triggerUploadDialog() {
+  try {
+    const paths = await tauriBridge.fsPickFiles(undefined, 'Pilih File untuk Upload SFTP');
+    if (paths.length === 0) return;
+    await uploadNativeFilePaths(paths);
+    return;
+  } catch {
+    fileInputRef.value?.click();
+  }
 }
 
-function triggerFolderUploadDialog() {
-  folderInputRef.value?.click();
+async function triggerFolderUploadDialog() {
+  try {
+    const folderPath = await tauriBridge.fsPickFolder(undefined, 'Pilih Folder untuk Upload SFTP');
+    if (!folderPath) return;
+    await uploadNativeFolderPath(folderPath);
+    return;
+  } catch {
+    folderInputRef.value?.click();
+  }
+}
+
+async function uploadNativeFilePaths(paths: string[]) {
+  if (paths.length === 0) return;
+  uploading.value = true;
+  queueStore.isTrayExpanded = true;
+  const basePath = currentPath.value === '.' ? '' : currentPath.value.replace(/\/$/, '') + '/';
+
+  const executing = new Set<Promise<void>>();
+  for (const localPath of paths) {
+    await queueStore.waitForSlot(executing, queueStore.maxConcurrent);
+    const fileName = localPath.split(/[/\\]/).pop() || localPath;
+    const remotePath = `${basePath}${fileName}`;
+    const transferId = queueStore.addUpload(props.sessionId, remotePath, fileName, 0, localPath);
+    queueStore.updateStatus(transferId, 'transferring');
+    const p = tauriBridge
+      .sftpUploadStream(props.sessionId, transferId, localPath, remotePath, 0)
+      .then(() => {
+        queueStore.updateStatus(transferId, 'completed');
+      })
+      .catch((err: any) => {
+        queueStore.updateStatus(transferId, 'error', String(err));
+      })
+      .finally(() => {
+        executing.delete(p);
+      });
+    executing.add(p);
+  }
+  await Promise.all(executing);
+  uploading.value = false;
+  await fetchFiles();
+}
+
+async function uploadNativeFolderPath(localFolder: string) {
+  uploading.value = true;
+  queueStore.isTrayExpanded = true;
+  const folderName = localFolder.split(/[/\\]/).filter(Boolean).pop() || 'folder';
+  const basePath = currentPath.value === '.' ? '' : currentPath.value.replace(/\/$/, '') + '/';
+  const transferId = queueStore.addUpload(props.sessionId, `${basePath}${folderName}`, `📁 ${folderName}`, 0, localFolder);
+  queueStore.updateStatus(transferId, 'transferring');
+  try {
+    await tauriBridge.sftpUploadFolder(props.sessionId, localFolder, currentPath.value, queueStore.maxConcurrent, transferId);
+    queueStore.updateStatus(transferId, 'completed');
+  } catch (err: any) {
+    queueStore.updateStatus(transferId, 'error', String(err));
+  } finally {
+    uploading.value = false;
+    await fetchFiles();
+  }
 }
 
 async function handleFileUpload(event: Event) {
@@ -790,56 +833,51 @@ async function uploadStructuredFiles(fileItems: { file: File; relativePath: stri
 
   const basePath = currentPath.value === '.' ? '' : currentPath.value.replace(/\/$/, '') + '/';
 
-  // Process uploads with a concurrency pool of 3 simultaneous file transfers
-  const concurrency = 3;
-  let index = 0;
+  // Process uploads using native streaming when OS path is available,
+  // or raw-binary chunked streaming (no base64, no full-file RAM) for browser File objects.
+  const CHUNK_SIZE = 256 * 1024;
+  const executing = new Set<Promise<void>>();
 
-  async function worker() {
-    while (index < fileItems.length) {
-      const currentIdx = index++;
-      const item = fileItems[currentIdx];
-      if (!item) continue;
+  for (const item of fileItems) {
+    await queueStore.waitForSlot(executing, queueStore.maxConcurrent);
+    const fullRemotePath = `${basePath}${item.relativePath}`;
+    const osPath: string | undefined = (item.file as any).path;
+    const transferId = queueStore.addUpload(props.sessionId, fullRemotePath, item.file.name, item.file.size, osPath || '');
+    queueStore.updateStatus(transferId, 'transferring');
 
-      const fullRemotePath = `${basePath}${item.relativePath}`;
-
-      const transferId = queueStore.addUpload(props.sessionId, fullRemotePath, item.file.name, item.file.size);
-      const qItem = queueStore.transfers.find(t => t.id === transferId);
-      if (qItem) qItem.status = 'transferring';
-
+    const p = (async () => {
       try {
-        const base64 = await fileToBase64(item.file);
-        await tauriBridge.sftpUploadBinary(props.sessionId, fullRemotePath, base64);
-        if (qItem) {
-          qItem.bytesTransferred = item.file.size;
-          qItem.percentage = 100;
-          qItem.status = 'completed';
+        if (osPath) {
+          await tauriBridge.sftpUploadStream(props.sessionId, transferId, osPath, fullRemotePath, 0);
+        } else {
+          await tauriBridge.sftpUploadStreamOpen(props.sessionId, transferId, fullRemotePath, item.file.size);
+          let offset = 0;
+          try {
+            while (offset < item.file.size) {
+              const end = Math.min(offset + CHUNK_SIZE, item.file.size);
+              const ab = await item.file.slice(offset, end).arrayBuffer();
+              await tauriBridge.sftpUploadStreamChunk(transferId, offset, new Uint8Array(ab));
+              offset = end;
+            }
+            await tauriBridge.sftpUploadStreamFinish(transferId);
+          } catch (chunkErr) {
+            await tauriBridge.sftpUploadStreamAbort(transferId).catch(() => {});
+            throw chunkErr;
+          }
         }
+        queueStore.updateStatus(transferId, 'completed');
       } catch (err: any) {
-        if (qItem) {
-          qItem.status = 'error';
-          qItem.errorMessage = String(err);
-        }
+        queueStore.updateStatus(transferId, 'error', String(err));
       }
-    }
+    })().finally(() => {
+      executing.delete(p);
+    });
+    executing.add(p);
   }
 
-  const workers = Array.from({ length: Math.min(concurrency, fileItems.length) }, () => worker());
-  await Promise.all(workers);
+  await Promise.all(executing);
 
   uploading.value = false;
   await fetchFiles();
-}
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = () => {
-      const result = reader.result as string;
-      const base64 = result.substring(result.indexOf(',') + 1);
-      resolve(base64);
-    };
-    reader.onerror = error => reject(error);
-  });
 }
 </script>

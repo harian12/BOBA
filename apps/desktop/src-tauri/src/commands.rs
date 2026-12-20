@@ -557,6 +557,73 @@ pub async fn sftp_upload_stream(
 }
 
 #[tauri::command]
+pub async fn sftp_upload_stream_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    transfer_id: String,
+    remote_path: String,
+    total_bytes: u64,
+) -> Result<(), String> {
+    state
+        .ssh_manager
+        .upload_stream_open(app, session_id, transfer_id, remote_path, total_bytes)
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_upload_stream_chunk(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<u64, String> {
+    let transfer_id = request
+        .headers()
+        .get("x-transfer-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Header x-transfer-id tidak ditemukan.".to_string())?;
+    let offset = request
+        .headers()
+        .get("x-offset")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "Header x-offset tidak ditemukan.".to_string())?
+        .parse::<u64>()
+        .map_err(|_| "Header x-offset tidak valid.".to_string())?;
+    let data = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Payload chunk harus berupa binary raw bytes.".to_string());
+        }
+    };
+    state
+        .ssh_manager
+        .upload_stream_chunk(app, transfer_id, offset, data)
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_upload_stream_finish(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<(), String> {
+    state
+        .ssh_manager
+        .upload_stream_finish(app, transfer_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_upload_stream_abort(
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<(), String> {
+    state.ssh_manager.upload_stream_abort(&transfer_id).await;
+    Ok(())
+}
+
+#[tauri::command]
 pub fn sftp_cancel_transfer(
     state: State<'_, AppState>,
     transfer_id: String,
@@ -870,11 +937,50 @@ pub async fn fs_pick_folder(
 }
 
 #[tauri::command]
+pub async fn fs_pick_files(
+    default_path: Option<String>,
+    title: Option<String>,
+) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(ref t) = title {
+            dlg = dlg.set_title(t);
+        }
+        if let Some(ref dir) = default_path {
+            let p = std::path::Path::new(dir);
+            if p.exists() {
+                dlg = dlg.set_directory(p);
+            } else if let Some(parent) = p.parent().filter(|pp| pp.exists()) {
+                dlg = dlg.set_directory(parent);
+            }
+        }
+        Ok(dlg
+            .pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn fs_is_dir(path: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        Ok(std::fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn fs_pick_save_file(
     default_dir: Option<String>,
     default_name: String,
     title: Option<String>,
     compress_gzip: Option<bool>,
+    any_file: Option<bool>,
 ) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || {
         let mut dlg = rfd::FileDialog::new().set_file_name(&default_name);
@@ -887,10 +993,12 @@ pub async fn fs_pick_save_file(
                 dlg = dlg.set_directory(p);
             }
         }
-        if compress_gzip == Some(true) {
-            dlg = dlg.add_filter("Gzipped SQL Dump", &["gz", "sql"]);
-        } else {
-            dlg = dlg.add_filter("SQL Script", &["sql"]);
+        if any_file != Some(true) {
+            if compress_gzip == Some(true) {
+                dlg = dlg.add_filter("Gzipped SQL Dump", &["gz", "sql"]);
+            } else {
+                dlg = dlg.add_filter("SQL Script", &["sql"]);
+            }
         }
         Ok(dlg.save_file().map(|p| p.to_string_lossy().to_string()))
     })

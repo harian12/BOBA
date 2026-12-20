@@ -4685,11 +4685,10 @@ async function uploadRightLocalToLeftRemote(item: LocalFileItem) {
   try {
     const activeId = await ensureLeftConnected();
     let isDirectory = item.is_dir;
-    if (!isDirectory) {
+    if (!isDirectory && item.size === 0) {
       try {
-        const checkLocal = await tauriBridge.fsListLocalDir(item.path);
-        if (Array.isArray(checkLocal)) isDirectory = true;
-      } catch (_) {
+        isDirectory = await tauriBridge.fsIsDir(item.path);
+      } catch {
         isDirectory = false;
       }
     }
@@ -4882,17 +4881,12 @@ async function uploadLocalItem(item: LocalFileItem) {
 
   try {
     const activeId = await ensureConnected();
-    // Auto deteksi folder bila upload berasal dari drag-drop explorer (item.size == 0)
+    // Auto deteksi folder bila upload berasal dari drag-drop explorer (size == 0)
     let isDirectory = item.is_dir;
-    if (!isDirectory) {
+    if (!isDirectory && item.size === 0) {
       try {
-        const checkLocal = await tauriBridge.fsListLocalDir(item.path);
-        // Bila bisa di-list sebagai dir, maka ini folder
-        if (Array.isArray(checkLocal)) {
-          isDirectory = true;
-        }
-      } catch (_) {
-        // Bukan folder, berarti file biasa
+        isDirectory = await tauriBridge.fsIsDir(item.path);
+      } catch {
         isDirectory = false;
       }
     }

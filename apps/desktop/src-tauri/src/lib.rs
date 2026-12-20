@@ -4,6 +4,7 @@ pub mod dbms;
 pub mod dbms_dump;
 pub mod dbms_import;
 pub mod ppk;
+pub mod sftp_transfer;
 pub mod ssh_session;
 pub mod sync;
 pub mod vault;
@@ -73,6 +74,10 @@ pub fn run() {
             commands::sftp_duplicate_path,
             commands::sftp_download_stream,
             commands::sftp_upload_stream,
+            commands::sftp_upload_stream_open,
+            commands::sftp_upload_stream_chunk,
+            commands::sftp_upload_stream_finish,
+            commands::sftp_upload_stream_abort,
             commands::sftp_download_folder,
             commands::sftp_upload_folder,
             commands::sftp_transfer_remote_to_remote,
@@ -87,6 +92,8 @@ pub fn run() {
             commands::fs_get_app_data_dir,
             commands::fs_get_download_dir,
             commands::fs_pick_folder,
+            commands::fs_pick_files,
+            commands::fs_is_dir,
             commands::fs_pick_save_file,
             commands::fs_reveal_in_explorer,
             commands::fs_read_text_file,

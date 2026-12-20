@@ -18,17 +18,30 @@ export const tauriBridge = {
     });
   },
 
+  async fsPickFiles(defaultPath?: string, title?: string): Promise<string[]> {
+    return await invoke('fs_pick_files', {
+      defaultPath: defaultPath || null,
+      title: title || null,
+    });
+  },
+
+  async fsIsDir(path: string): Promise<boolean> {
+    return await invoke('fs_is_dir', { path });
+  },
+
   async fsPickSaveFile(
     defaultName: string,
     defaultDir?: string,
     title?: string,
-    compressGzip?: boolean
+    compressGzip?: boolean,
+    anyFile?: boolean
   ): Promise<string | null> {
     return await invoke('fs_pick_save_file', {
       defaultDir: defaultDir || null,
       defaultName,
       title: title || null,
       compressGzip: compressGzip ?? false,
+      anyFile: anyFile ?? false,
     });
   },
 
@@ -347,6 +360,27 @@ export const tauriBridge = {
 
   async sftpUploadStream(sessionId: string, transferId: string, localPath: string, remotePath: string, resumeFrom?: number): Promise<void> {
     return await invoke('sftp_upload_stream', { sessionId, transferId, localPath, remotePath, resumeFrom: resumeFrom ?? null });
+  },
+
+  async sftpUploadStreamOpen(sessionId: string, transferId: string, remotePath: string, totalBytes: number): Promise<void> {
+    return await invoke('sftp_upload_stream_open', { sessionId, transferId, remotePath, totalBytes });
+  },
+
+  async sftpUploadStreamChunk(transferId: string, offset: number, chunk: Uint8Array): Promise<number> {
+    return await invoke('sftp_upload_stream_chunk', chunk, {
+      headers: {
+        'x-transfer-id': transferId,
+        'x-offset': String(offset),
+      },
+    });
+  },
+
+  async sftpUploadStreamFinish(transferId: string): Promise<void> {
+    return await invoke('sftp_upload_stream_finish', { transferId });
+  },
+
+  async sftpUploadStreamAbort(transferId: string): Promise<void> {
+    return await invoke('sftp_upload_stream_abort', { transferId });
   },
 
   async sftpDownloadFolder(sessionId: string, remoteFolder: string, localFolder: string, concurrency?: number, transferId?: string): Promise<void> {
