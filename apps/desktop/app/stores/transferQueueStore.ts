@@ -42,6 +42,10 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
   const isRetryingAll = ref(false);
   const concurrencyChangeResolvers: Set<() => void> = new Set();
 
+  function shQuote(value: string): string {
+    return `'${value.replace(/'/g, `'\\''`)}'`;
+  }
+
   function getRemoteParentDir(remotePath: string): string {
     const clean = remotePath.replace(/\/+$/, '');
     const lastSlash = clean.lastIndexOf('/');
@@ -381,7 +385,7 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
         await tauriBridge.sftpCancelTransfer(transferId).catch(() => {});
       } else if (item.direction === 'compress' && item.remotePath) {
         // Hapus file parsial jika ada di remote
-        const cleanCmd = `rm -f "${item.remotePath}"`;
+        const cleanCmd = `rm -f ${shQuote(item.remotePath)}`;
         tauriBridge.sshExecCommand(item.sessionId, cleanCmd).catch(() => {});
       }
       // Langsung hapus item dari antrean agar tidak nyangkut di list UI

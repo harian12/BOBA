@@ -21,22 +21,63 @@ pub const SFTP_REQUEST_TIMEOUT_SECS: u64 = 60;
 pub const SFTP_BROWSE_MAX_CONCURRENT_WRITES: usize = 16;
 pub const SFTP_WRITE_PIPELINE_DEPTH: usize = 16;
 pub const SFTP_SINGLE_PIPELINE_DEPTH: usize = 16;
+pub const SFTP_TARGET_SINGLE_INFLIGHT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB target for single file
+pub const SFTP_TARGET_FOLDER_INFLIGHT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB total across folder workers
 pub const SFTP_TRANSFER_POOL_SIZE: usize = 4;
 pub const LOCAL_IO_BUF_CAPACITY: usize = 1024 * 1024; // 1 MiB BufReader/BufWriter
 pub const SFTP_BINARY_MAX_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB safety cap for base64 fallback
 pub const DEFAULT_TRANSFER_CONCURRENCY: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TarSupport {
+    pub supported: bool,
+    pub no_same_owner: bool,
+}
 
 /// POSIX single-quote escaping safe for arbitrary filenames and paths.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub fn is_transient_sftp_error(err_str: &str) -> bool {
-    err_str.contains("handle limit reached")
-        || err_str.contains("Limit exceeded")
-        || err_str.contains("session closed")
+pub fn is_handle_limit_error(err_str: &str) -> bool {
+    err_str.contains("handle limit reached") || err_str.contains("Limit exceeded")
+}
+
+pub fn is_channel_broken_error(err_str: &str) -> bool {
+    err_str.contains("session closed")
         || err_str.contains("channel closed")
         || err_str.contains("Timeout")
+}
+
+pub fn is_transient_sftp_error(err_str: &str) -> bool {
+    is_handle_limit_error(err_str) || is_channel_broken_error(err_str)
+}
+
+/// Resolve `(dst_parent, dst_root)` for remote-to-remote folder transfer using exact
+/// path-segment matching (avoiding substring bugs like `"myapp".ends_with("app")`).
+///
+/// Frontend callers pass the full destination folder path (e.g. `"/var/www/app"`),
+/// whereas direct callers may pass the parent directory (e.g. `"/var/www"`).
+pub fn resolve_remote_folder_target(dst_arg: &str, folder_name: &str) -> (String, String) {
+    let trimmed = dst_arg.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return (".".to_string(), folder_name.to_string());
+    }
+    if trimmed == "/" {
+        return ("/".to_string(), format!("/{}", folder_name));
+    }
+    let clean = trimmed.trim_end_matches('/');
+    let last_seg = clean.rsplit('/').next().unwrap_or(clean);
+    if last_seg == folder_name {
+        let parent = match clean.rfind('/') {
+            Some(0) => "/".to_string(),
+            Some(idx) => clean[..idx].to_string(),
+            None => ".".to_string(),
+        };
+        (parent, clean.to_string())
+    } else {
+        (clean.to_string(), format!("{}/{}", clean, folder_name))
+    }
 }
 
 pub fn is_script_or_exec_name(path: &str) -> bool {
@@ -62,6 +103,25 @@ pub fn pipeline_depth_for(is_child_of_folder: bool, concurrency: usize) -> usize
         SFTP_SINGLE_PIPELINE_DEPTH
     } else {
         (32 / concurrency.max(1)).clamp(4, 10)
+    }
+}
+
+/// Scales pipeline depth based on negotiated chunk size so servers without
+/// `limits@openssh.com` (32 KiB write / 64 KiB read fallback) still fill the SSH window.
+pub fn pipeline_depth_for_chunk(
+    is_child_of_folder: bool,
+    concurrency: usize,
+    chunk_len: usize,
+) -> usize {
+    let safe_chunk = chunk_len.max(1024);
+    if !is_child_of_folder {
+        (SFTP_TARGET_SINGLE_INFLIGHT_BYTES / safe_chunk)
+            .clamp(SFTP_SINGLE_PIPELINE_DEPTH, 64)
+    } else {
+        let per_file_bytes = SFTP_TARGET_FOLDER_INFLIGHT_BYTES / concurrency.max(1);
+        let scaled = per_file_bytes / safe_chunk;
+        let baseline = pipeline_depth_for(true, concurrency);
+        scaled.max(baseline).clamp(4, 24)
     }
 }
 
@@ -371,6 +431,10 @@ impl SftpTransferClient {
         })
     }
 
+    pub fn has_server_read_len(&self) -> bool {
+        self.server_read_len.is_some()
+    }
+
     pub fn effective_read_len(&self) -> usize {
         compute_read_len(self.max_packet_len, self.server_read_len)
     }
@@ -488,21 +552,18 @@ pub fn compute_write_len(
 }
 
 /// Reads up to `target_len` bytes from `reader`, returning `Ok(vec)` with length
-/// 0 at EOF (reduces partial SFTP write packets when reading from local disk).
+/// 0 at EOF. Uses `read_buf` into uninitialized capacity to avoid zero-filling every chunk.
 pub async fn read_chunk_fill<R: AsyncRead + Unpin>(
     reader: &mut R,
     target_len: usize,
 ) -> std::io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; target_len];
-    let mut filled = 0usize;
-    while filled < target_len {
-        let n = reader.read(&mut buf[filled..]).await?;
+    let mut buf = Vec::with_capacity(target_len);
+    while buf.len() < target_len {
+        let n = reader.read_buf(&mut buf).await?;
         if n == 0 {
             break;
         }
-        filled += n;
     }
-    buf.truncate(filled);
     Ok(buf)
 }
 
@@ -551,6 +612,60 @@ mod tests {
         assert_eq!(pipeline_depth_for(true, 1), 10);
         assert_eq!(pipeline_depth_for(true, 5), 6);
         assert_eq!(pipeline_depth_for(true, 20), 4);
+    }
+
+    #[test]
+    fn test_pipeline_depth_for_chunk_scales_on_fallback() {
+        // 256 KiB chunk stays at 16 for single file (4 MiB in-flight)
+        assert_eq!(pipeline_depth_for_chunk(false, 5, 256 * 1024), 16);
+        // 32 KiB fallback scales up to 64 (2 MiB in-flight instead of 512 KiB)
+        assert_eq!(pipeline_depth_for_chunk(false, 5, 32 * 1024), 64);
+        // Folder child with 32 KiB fallback & concurrency 5 gets 12 (vs 6)
+        assert_eq!(pipeline_depth_for_chunk(true, 5, 32 * 1024), 12);
+        // Folder child with 256 KiB & concurrency 5 preserves baseline 6
+        assert_eq!(pipeline_depth_for_chunk(true, 5, 256 * 1024), 6);
+    }
+
+    #[test]
+    fn test_resolve_remote_folder_target_exact_segment() {
+        // Full destination path (how frontend calls sftpTransferRemoteToRemote)
+        assert_eq!(
+            resolve_remote_folder_target("/var/www/app", "app"),
+            ("/var/www".to_string(), "/var/www/app".to_string())
+        );
+        // Substring suffix must NOT collide ("myapp" != "app")
+        assert_eq!(
+            resolve_remote_folder_target("/var/www/myapp", "app"),
+            ("/var/www/myapp".to_string(), "/var/www/myapp/app".to_string())
+        );
+        // Parent directory without folder suffix
+        assert_eq!(
+            resolve_remote_folder_target("/var/www/", "app"),
+            ("/var/www".to_string(), "/var/www/app".to_string())
+        );
+        // Root and relative destinations
+        assert_eq!(
+            resolve_remote_folder_target("/", "app"),
+            ("/".to_string(), "/app".to_string())
+        );
+        assert_eq!(
+            resolve_remote_folder_target("/app", "app"),
+            ("/".to_string(), "/app".to_string())
+        );
+        assert_eq!(
+            resolve_remote_folder_target(".", "app"),
+            (".".to_string(), "app".to_string())
+        );
+    }
+
+    #[test]
+    fn test_error_classification_separates_handle_limit() {
+        assert!(is_handle_limit_error("handle limit reached"));
+        assert!(!is_channel_broken_error("handle limit reached"));
+        assert!(is_channel_broken_error("session closed"));
+        assert!(!is_handle_limit_error("session closed"));
+        assert!(is_transient_sftp_error("handle limit reached"));
+        assert!(is_transient_sftp_error("Timeout"));
     }
 
     #[test]

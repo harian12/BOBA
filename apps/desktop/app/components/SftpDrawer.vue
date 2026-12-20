@@ -834,8 +834,8 @@ async function uploadStructuredFiles(fileItems: { file: File; relativePath: stri
   const basePath = currentPath.value === '.' ? '' : currentPath.value.replace(/\/$/, '') + '/';
 
   // Process uploads using native streaming when OS path is available,
-  // or raw-binary chunked streaming (no base64, no full-file RAM) for browser File objects.
-  const CHUNK_SIZE = 256 * 1024;
+  // or raw-binary 2 MiB double-buffered chunked streaming (no base64, no full-file RAM) for browser File objects.
+  const CHUNK_SIZE = 2 * 1024 * 1024;
   const executing = new Set<Promise<void>>();
 
   for (const item of fileItems) {
@@ -853,9 +853,18 @@ async function uploadStructuredFiles(fileItems: { file: File; relativePath: stri
           await tauriBridge.sftpUploadStreamOpen(props.sessionId, transferId, fullRemotePath, item.file.size);
           let offset = 0;
           try {
-            while (offset < item.file.size) {
+            let nextChunkPromise: Promise<ArrayBuffer> | null =
+              item.file.size > 0
+                ? item.file.slice(0, Math.min(CHUNK_SIZE, item.file.size)).arrayBuffer()
+                : null;
+            while (offset < item.file.size && nextChunkPromise) {
               const end = Math.min(offset + CHUNK_SIZE, item.file.size);
-              const ab = await item.file.slice(offset, end).arrayBuffer();
+              const ab = await nextChunkPromise;
+              // Pre-read the next chunk concurrently while the current chunk transfers over IPC/SFTP
+              nextChunkPromise =
+                end < item.file.size
+                  ? item.file.slice(end, Math.min(end + CHUNK_SIZE, item.file.size)).arrayBuffer()
+                  : null;
               await tauriBridge.sftpUploadStreamChunk(transferId, offset, new Uint8Array(ab));
               offset = end;
             }

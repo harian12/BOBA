@@ -16,10 +16,11 @@ use tokio::sync::{mpsc, Mutex as TokioMutex};
 use base64::Engine;
 
 use crate::sftp_transfer::{
-    is_script_or_exec_name, is_transient_sftp_error, pipeline_depth_for, read_chunk_fill,
-    sftp_client_config, sh_quote, ActiveUploadStream, ConcurrencyGate, DirEnsureCache,
-    SftpTransferClient, SpeedMeter, TransferGuard, DEFAULT_TRANSFER_CONCURRENCY,
-    LOCAL_IO_BUF_CAPACITY, SFTP_BINARY_MAX_BYTES, SFTP_TRANSFER_POOL_SIZE,
+    is_channel_broken_error, is_handle_limit_error, is_script_or_exec_name,
+    pipeline_depth_for_chunk, read_chunk_fill, resolve_remote_folder_target, sftp_client_config,
+    sh_quote, ActiveUploadStream, ConcurrencyGate, DirEnsureCache, SftpTransferClient, SpeedMeter,
+    TarSupport, TransferGuard, DEFAULT_TRANSFER_CONCURRENCY, LOCAL_IO_BUF_CAPACITY,
+    SFTP_BINARY_MAX_BYTES, SFTP_TRANSFER_POOL_SIZE, SFTP_WRITE_PIPELINE_DEPTH,
     SSH_CHANNEL_WINDOW_SIZE, SSH_MAX_PACKET_SIZE,
 };
 
@@ -311,6 +312,8 @@ pub struct ActiveSession {
     pub transfer_pool_max_reached: bool,
     /// Per-session dynamic transfer concurrency gate (prevents FE×BE folder stacking explosion)
     pub transfer_gate: Arc<ConcurrencyGate>,
+    /// Cached remote `tar` availability & `--no-same-owner` capability (reset when toggling sudo)
+    pub tar_support: Option<TarSupport>,
     pub sftp_sudo: bool,
     pub sftp_sudo_command: Option<String>,
     pub host: String,
@@ -598,6 +601,7 @@ impl SshManager {
             transfer_pool_init_lock: Arc::new(TokioMutex::new(())),
             transfer_pool_max_reached: false,
             transfer_gate: ConcurrencyGate::new(self.get_concurrency()),
+            tar_support: None,
             sftp_sudo: is_sudo,
             sftp_sudo_command,
             host: host.clone(),
@@ -1628,6 +1632,25 @@ echo "---END---"
         }
     }
 
+    /// Pick another alive transfer client without marking `busy` as dead (used when a
+    /// healthy channel temporarily hits its `open_handles` limit).
+    pub async fn get_alt_transfer_client(
+        &self,
+        session_id: &str,
+        busy: &Arc<SftpTransferClient>,
+    ) -> Result<Arc<SftpTransferClient>, String> {
+        {
+            let mut sessions = self.sessions.lock();
+            if let Some(s) = sessions.get_mut(session_id) {
+                s.transfer_pool.retain(|c| c.is_alive());
+                if let Some(alt) = s.transfer_pool.iter().find(|c| !Arc::ptr_eq(c, busy)) {
+                    return Ok(alt.clone());
+                }
+            }
+        }
+        self.get_transfer_client(session_id).await
+    }
+
     /// Dynamically elevate or demote an active SFTP session to/from Sudo (Root) mode
     pub async fn sftp_set_sudo(
         &self,
@@ -1669,6 +1692,7 @@ echo "---END---"
                 s.sftp = Some(arc_sftp);
                 s.transfer_pool.clear();
                 s.transfer_pool_max_reached = false;
+                s.tar_support = None;
                 s.sftp_sudo = enable;
                 if custom_command.is_some() {
                     s.sftp_sudo_command = custom_command;
@@ -1867,7 +1891,7 @@ echo "---END---"
                 // If directory is not empty or fails via standard SFTP rmdir, fallback to shell rm -rf
                 let is_sudo = self.sftp_get_sudo_status(session_id);
                 let sudo_pfx = if is_sudo { "sudo " } else { "" };
-                let cmd = format!("{}rm -rf \"{}\"", sudo_pfx, path);
+                let cmd = format!("{}rm -rf {}", sudo_pfx, sh_quote(path));
                 let output = self.exec_command(session_id, &cmd).await.map_err(|e2| {
                     format!("Failed to remove directory '{}': {} (fallback shell: {})", path, e, e2)
                 })?;
@@ -1879,7 +1903,7 @@ echo "---END---"
             if let Err(e) = sftp.remove_file(path).await {
                 let is_sudo = self.sftp_get_sudo_status(session_id);
                 let sudo_pfx = if is_sudo { "sudo " } else { "" };
-                let cmd = format!("{}rm -f \"{}\"", sudo_pfx, path);
+                let cmd = format!("{}rm -f {}", sudo_pfx, sh_quote(path));
                 let output = self.exec_command(session_id, &cmd).await.map_err(|e2| {
                     format!("Failed to remove file '{}': {} (fallback shell: {})", path, e, e2)
                 })?;
@@ -2031,7 +2055,7 @@ echo "---END---"
             // Fallback: Use shell mv for cross-device links or if sudo permissions are active
             let is_sudo = self.sftp_get_sudo_status(session_id);
             let sudo_pfx = if is_sudo { "sudo " } else { "" };
-            let cmd = format!("{}mv \"{}\" \"{}\"", sudo_pfx, old_path, new_path);
+            let cmd = format!("{}mv {} {}", sudo_pfx, sh_quote(old_path), sh_quote(new_path));
             let output = self.exec_command(session_id, &cmd).await.map_err(|e2| {
                 format!("Gagal memindahkan '{}' ke '{}': {} (fallback shell: {})", old_path, new_path, e, e2)
             })?;
@@ -2046,7 +2070,7 @@ echo "---END---"
     pub async fn duplicate_path(&self, session_id: &str, path: &str, new_path: &str) -> Result<(), String> {
         let is_sudo = self.sftp_get_sudo_status(session_id);
         let sudo_pfx = if is_sudo { "sudo " } else { "" };
-        let cmd = format!("{}cp -a \"{}\" \"{}\"", sudo_pfx, path, new_path);
+        let cmd = format!("{}cp -a {} {}", sudo_pfx, sh_quote(path), sh_quote(new_path));
         let output = self.exec_command(session_id, &cmd).await?;
         if output.contains("cp: cannot") || output.contains("cp: failed") {
             return Err(output);
@@ -2183,9 +2207,14 @@ echo "---END---"
             Ok(st) => st,
             Err(e) => {
                 let err_str = e.to_string();
-                if is_transient_sftp_error(&err_str) {
-                    self.invalidate_transfer_client(&session_id, &client);
-                    match self.get_transfer_client(&session_id).await {
+                if is_channel_broken_error(&err_str) || is_handle_limit_error(&err_str) {
+                    let retry_client = if is_handle_limit_error(&err_str) {
+                        self.get_alt_transfer_client(&session_id, &client).await
+                    } else {
+                        self.invalidate_transfer_client(&session_id, &client);
+                        self.get_transfer_client(&session_id).await
+                    };
+                    match retry_client {
                         Ok(new_c) => {
                             client = new_c;
                             match client.stat(&remote_path).await {
@@ -2244,10 +2273,15 @@ echo "---END---"
             Ok(h) => h,
             Err(e) => {
                 let err_str = e.to_string();
-                if is_transient_sftp_error(&err_str) {
-                    crate::commands::log_msg(&format!("Transient SFTP error in download ({}). Reconnecting transfer channel for '{}'...", err_str, session_id));
-                    self.invalidate_transfer_client(&session_id, &client);
-                    match self.get_transfer_client(&session_id).await {
+                if is_channel_broken_error(&err_str) || is_handle_limit_error(&err_str) {
+                    crate::commands::log_msg(&format!("Transient SFTP error in download ({}). Retrying transfer channel for '{}'...", err_str, session_id));
+                    let retry_client = if is_handle_limit_error(&err_str) {
+                        self.get_alt_transfer_client(&session_id, &client).await
+                    } else {
+                        self.invalidate_transfer_client(&session_id, &client);
+                        self.get_transfer_client(&session_id).await
+                    };
+                    match retry_client {
                         Ok(new_c) => {
                             client = new_c;
                             match client.open_read(&remote_path).await {
@@ -2255,7 +2289,7 @@ echo "---END---"
                                 Err(e2) => {
                                     let err_msg = format!("Failed to open remote file '{}': {}", remote_path, e2);
                                     crate::commands::log_msg(&err_msg);
-                                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", initial_offset, total_bytes, 0.0, "error", Some(err_msg.clone()));
                                     return Err(err_msg);
                                 }
                             }
@@ -2263,14 +2297,14 @@ echo "---END---"
                         Err(e2) => {
                             let err_msg = format!("Failed to reconnect SFTP after transient error: {}", e2);
                             crate::commands::log_msg(&err_msg);
-                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", initial_offset, total_bytes, 0.0, "error", Some(err_msg.clone()));
                             return Err(err_msg);
                         }
                     }
                 } else {
                     let err_msg = format!("Failed to open remote file '{}': {}", remote_path, e);
                     crate::commands::log_msg(&err_msg);
-                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", initial_offset, total_bytes, 0.0, "error", Some(err_msg.clone()));
                     return Err(err_msg);
                 }
             }
@@ -2288,13 +2322,13 @@ echo "---END---"
                 .await
                 .map_err(|e| {
                     let msg = format!("Failed to open local destination file for resume: {}", e);
-                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path.clone()), "download", 0, total_bytes, 0.0, "error", Some(msg.clone()));
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path.clone()), "download", initial_offset, total_bytes, 0.0, "error", Some(msg.clone()));
                     msg
                 })?;
             if let Err(e) = f.seek(std::io::SeekFrom::Start(initial_offset)).await {
                 client.close_handle(remote_handle).await;
                 let msg = format!("Failed to seek local file: {}", e);
-                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(msg.clone()));
+                Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", initial_offset, total_bytes, 0.0, "error", Some(msg.clone()));
                 return Err(msg);
             }
             f
@@ -2304,7 +2338,7 @@ echo "---END---"
                 Err(e) => {
                     client.close_handle(remote_handle).await;
                     let msg = format!("Failed to create local destination file: {}", e);
-                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", 0, total_bytes, 0.0, "error", Some(msg.clone()));
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", initial_offset, total_bytes, 0.0, "error", Some(msg.clone()));
                     return Err(msg);
                 }
             }
@@ -2315,15 +2349,16 @@ echo "---END---"
         let mut speed_meter = SpeedMeter::new(initial_offset);
         let mut last_emit = Instant::now();
         let mut chunk_len = client.effective_read_len();
-        let depth = pipeline_depth_for(is_child_of_folder, self.get_concurrency());
+        let mut depth = pipeline_depth_for_chunk(is_child_of_folder, self.get_concurrency(), chunk_len);
+        let mut probed_read_len = client.has_server_read_len();
 
         if total_bytes == 0 {
             // Sequential probe for zero/unknown-size files (e.g. empty or virtual /proc files)
             let mut offset = 0u64;
             loop {
                 if is_cancelled() {
+                    let _ = writer.flush().await;
                     drop(writer);
-                    let _ = tokio::fs::remove_file(&local_path).await;
                     client.close_handle(remote_handle).await;
                     if !is_child_of_folder {
                         Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
@@ -2352,7 +2387,7 @@ echo "---END---"
                         break;
                     }
                     Err(e) => {
-                        if is_transient_sftp_error(&e.to_string()) {
+                        if is_channel_broken_error(&e.to_string()) {
                             self.invalidate_transfer_client(&session_id, &client);
                         }
                         client.close_handle(remote_handle).await;
@@ -2363,15 +2398,17 @@ echo "---END---"
                 }
             }
         } else {
-            // Pipelined sliding-window SFTP READ loop (keeps `depth` reads in flight concurrently)
+            // Pipelined sliding-window SFTP READ loop (keeps `depth` reads in flight concurrently).
+            // When `limits@openssh.com` is absent, issue 1 probe read first to detect the server's
+            // real read cap and avoid a burst of serial `read_exact_tail` round-trips at startup.
             let mut next_offset = initial_offset;
             let mut in_flight = FuturesOrdered::new();
 
             loop {
                 if is_cancelled() {
                     drop(in_flight);
+                    let _ = writer.flush().await;
                     drop(writer);
-                    let _ = tokio::fs::remove_file(&local_path).await;
                     client.close_handle(remote_handle).await;
                     if !is_child_of_folder {
                         Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "download", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
@@ -2379,7 +2416,8 @@ echo "---END---"
                     return Err("Transfer cancelled by user".into());
                 }
 
-                while next_offset < total_bytes && in_flight.len() < depth {
+                let target_in_flight = if probed_read_len { depth } else { 1 };
+                while next_offset < total_bytes && in_flight.len() < target_in_flight {
                     let req_len = (total_bytes - next_offset).min(chunk_len as u64) as u32;
                     let off = next_offset;
                     next_offset += req_len as u64;
@@ -2416,6 +2454,8 @@ echo "---END---"
                         // Handle short read from older/non-limits SFTP servers while keeping strict offset order
                         if got < req_len as usize {
                             chunk_len = chunk_len.min(got.max(1024));
+                            depth = pipeline_depth_for_chunk(is_child_of_folder, self.get_concurrency(), chunk_len);
+                            probed_read_len = true;
                             match client
                                 .read_exact_tail(&remote_handle, off + got as u64, req_len as usize - got, chunk_len)
                                 .await
@@ -2442,7 +2482,7 @@ echo "---END---"
                                 }
                                 Err(e) => {
                                     drop(in_flight);
-                                    if is_transient_sftp_error(&e.to_string()) {
+                                    if is_channel_broken_error(&e.to_string()) {
                                         self.invalidate_transfer_client(&session_id, &client);
                                     }
                                     client.close_handle(remote_handle).await;
@@ -2451,6 +2491,8 @@ echo "---END---"
                                     return Err(err_msg);
                                 }
                             }
+                        } else if !probed_read_len {
+                            probed_read_len = true;
                         }
 
                         if !is_child_of_folder && last_emit.elapsed().as_millis() >= 200 {
@@ -2470,7 +2512,7 @@ echo "---END---"
                     }
                     Err(e) => {
                         drop(in_flight);
-                        if is_transient_sftp_error(&e.to_string()) {
+                        if is_channel_broken_error(&e.to_string()) {
                             self.invalidate_transfer_client(&session_id, &client);
                         }
                         client.close_handle(remote_handle).await;
@@ -2679,10 +2721,15 @@ echo "---END---"
             Ok(h) => h,
             Err(e) => {
                 let err_str = e.to_string();
-                if is_transient_sftp_error(&err_str) {
-                    crate::commands::log_msg(&format!("Transient SFTP error on upload ({}). Reconnecting transfer channel for '{}'...", err_str, session_id));
-                    self.invalidate_transfer_client(&session_id, &client);
-                    match self.get_transfer_client(&session_id).await {
+                if is_channel_broken_error(&err_str) || is_handle_limit_error(&err_str) {
+                    crate::commands::log_msg(&format!("Transient SFTP error on upload ({}). Retrying transfer channel for '{}'...", err_str, session_id));
+                    let retry_client = if is_handle_limit_error(&err_str) {
+                        self.get_alt_transfer_client(&session_id, &client).await
+                    } else {
+                        self.invalidate_transfer_client(&session_id, &client);
+                        self.get_transfer_client(&session_id).await
+                    };
+                    match retry_client {
                         Ok(new_c) => {
                             client = new_c;
                             let retry = if initial_offset > 0 {
@@ -2693,9 +2740,9 @@ echo "---END---"
                             match retry {
                                 Ok(h) => h,
                                 Err(e2) => {
-                                    let err_msg = format!("Failed to open remote file '{}' after reconnect: {}", remote_path, e2);
+                                    let err_msg = format!("Failed to open remote file '{}' after retry: {}", remote_path, e2);
                                     crate::commands::log_msg(&err_msg);
-                                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", initial_offset, total_bytes, 0.0, "error", Some(err_msg.clone()));
                                     return Err(err_msg);
                                 }
                             }
@@ -2703,14 +2750,14 @@ echo "---END---"
                         Err(e2) => {
                             let err_msg = format!("Failed to reinit SFTP: {}", e2);
                             crate::commands::log_msg(&err_msg);
-                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                            Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", initial_offset, total_bytes, 0.0, "error", Some(err_msg.clone()));
                             return Err(err_msg);
                         }
                     }
                 } else {
                     let err_msg = format!("Failed to create destination remote file '{}': {}", remote_path, e);
                     crate::commands::log_msg(&err_msg);
-                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                    Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", initial_offset, total_bytes, 0.0, "error", Some(err_msg.clone()));
                     return Err(err_msg);
                 }
             }
@@ -2718,7 +2765,7 @@ echo "---END---"
 
         let mut reader = BufReader::with_capacity(LOCAL_IO_BUF_CAPACITY, local_file);
         let write_len = client.effective_write_len(remote_handle.len());
-        let depth = pipeline_depth_for(is_child_of_folder, self.get_concurrency());
+        let depth = pipeline_depth_for_chunk(is_child_of_folder, self.get_concurrency(), write_len);
         let mut write_offset = initial_offset;
         let mut transferred = initial_offset;
         let mut speed_meter = SpeedMeter::new(initial_offset);
@@ -2765,7 +2812,7 @@ echo "---END---"
                 if let Some((acked, res)) = in_flight.next().await {
                     if let Err(e) = res {
                         drop(in_flight);
-                        if is_transient_sftp_error(&e.to_string()) {
+                        if is_channel_broken_error(&e.to_string()) {
                             self.invalidate_transfer_client(&session_id, &client);
                         }
                         client.close_handle(remote_handle).await;
@@ -2796,11 +2843,7 @@ echo "---END---"
         if cancelled_mid {
             drop(in_flight);
             client.close_handle(remote_handle).await;
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                client.raw.remove(&remote_path),
-            )
-            .await;
+            // Preserve partial remote file so cancelled uploads can be resumed and existing files are never wiped.
             if !is_child_of_folder {
                 Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
             }
@@ -2811,11 +2854,6 @@ echo "---END---"
             if is_cancelled() {
                 drop(in_flight);
                 client.close_handle(remote_handle).await;
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    client.raw.remove(&remote_path),
-                )
-                .await;
                 if !is_child_of_folder {
                     Self::emit_progress(&app, &transfer_id, &session_id, &file_name, &remote_path, Some(local_path), "upload", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
                 }
@@ -2823,7 +2861,7 @@ echo "---END---"
             }
             if let Err(e) = res {
                 drop(in_flight);
-                if is_transient_sftp_error(&e.to_string()) {
+                if is_channel_broken_error(&e.to_string()) {
                     self.invalidate_transfer_client(&session_id, &client);
                 }
                 client.close_handle(remote_handle).await;
@@ -2834,6 +2872,15 @@ echo "---END---"
             transferred += acked;
             if let Some(ref fx) = folder_transferred_bytes {
                 fx.fetch_add(acked, Ordering::Relaxed);
+            }
+            if !is_child_of_folder && last_emit.elapsed().as_millis() >= 200 {
+                let speed_bps = speed_meter.sample(transferred);
+                Self::emit_progress(
+                    &app, &transfer_id, &session_id, &file_name, &remote_path,
+                    Some(local_path.clone()), "upload", transferred, total_bytes,
+                    speed_bps, "transferring", None,
+                );
+                last_emit = Instant::now();
             }
         }
 
@@ -2962,31 +3009,75 @@ echo "---END---"
 
         let mut meter = stream.write_lock.lock().await;
         let max_w = stream.client.effective_write_len(stream.handle.len());
-        let mut cursor = 0usize;
         let mut in_flight = FuturesOrdered::new();
+        let depth = pipeline_depth_for_chunk(false, self.get_concurrency(), max_w).max(SFTP_WRITE_PIPELINE_DEPTH);
 
-        while cursor < data.len() {
-            let end = (cursor + max_w).min(data.len());
-            let slice = data[cursor..end].to_vec();
-            let off = offset + cursor as u64;
-            let len = slice.len() as u64;
-            let raw = stream.client.raw.clone();
-            let h = stream.handle.clone();
-            in_flight.push_back(async move {
-                let res = raw.write(h, off, slice).await;
-                (len, res)
-            });
-            cursor = end;
-            while in_flight.len() >= 8 {
-                if let Some((acked, res)) = in_flight.next().await {
-                    res.map_err(|e| format!("Gagal menulis chunk ke remote: {}", e))?;
-                    stream.bytes_written.fetch_add(acked, Ordering::Relaxed);
+        if data.len() <= max_w {
+            let len = data.len() as u64;
+            if len > 0 {
+                let raw = stream.client.raw.clone();
+                let h = stream.handle.clone();
+                if let Err(e) = raw.write(h, offset, data).await {
+                    if is_channel_broken_error(&e.to_string()) {
+                        self.invalidate_transfer_client(&stream.session_id, &stream.client);
+                    }
+                    return Err(format!("Gagal menulis chunk ke remote: {}", e));
+                }
+                stream.bytes_written.fetch_add(len, Ordering::Relaxed);
+            }
+        } else {
+            let mut cursor = 0usize;
+            while cursor < data.len() {
+                if stream.cancel_flag.load(Ordering::SeqCst)
+                    || self.cancel_epoch.load(Ordering::SeqCst) != stream.start_epoch
+                {
+                    drop(in_flight);
+                    drop(meter);
+                    self.upload_stream_abort(&transfer_id).await;
+                    return Err("Transfer cancelled by user".into());
+                }
+                let end = (cursor + max_w).min(data.len());
+                let slice = data[cursor..end].to_vec();
+                let off = offset + cursor as u64;
+                let len = slice.len() as u64;
+                let raw = stream.client.raw.clone();
+                let h = stream.handle.clone();
+                in_flight.push_back(async move {
+                    let res = raw.write(h, off, slice).await;
+                    (len, res)
+                });
+                cursor = end;
+                while in_flight.len() >= depth {
+                    if stream.cancel_flag.load(Ordering::SeqCst)
+                        || self.cancel_epoch.load(Ordering::SeqCst) != stream.start_epoch
+                    {
+                        drop(in_flight);
+                        drop(meter);
+                        self.upload_stream_abort(&transfer_id).await;
+                        return Err("Transfer cancelled by user".into());
+                    }
+                    if let Some((acked, res)) = in_flight.next().await {
+                        if let Err(e) = res {
+                            drop(in_flight);
+                            if is_channel_broken_error(&e.to_string()) {
+                                self.invalidate_transfer_client(&stream.session_id, &stream.client);
+                            }
+                            return Err(format!("Gagal menulis chunk ke remote: {}", e));
+                        }
+                        stream.bytes_written.fetch_add(acked, Ordering::Relaxed);
+                    }
                 }
             }
-        }
-        while let Some((acked, res)) = in_flight.next().await {
-            res.map_err(|e| format!("Gagal menulis chunk ke remote: {}", e))?;
-            stream.bytes_written.fetch_add(acked, Ordering::Relaxed);
+            while let Some((acked, res)) = in_flight.next().await {
+                if let Err(e) = res {
+                    drop(in_flight);
+                    if is_channel_broken_error(&e.to_string()) {
+                        self.invalidate_transfer_client(&stream.session_id, &stream.client);
+                    }
+                    return Err(format!("Gagal menulis chunk ke remote: {}", e));
+                }
+                stream.bytes_written.fetch_add(acked, Ordering::Relaxed);
+            }
         }
 
         let written = stream.bytes_written.load(Ordering::Relaxed);
@@ -3242,11 +3333,14 @@ echo "---END---"
             Ok(Ok(h)) => h,
             Ok(Err(e)) => {
                 let err_str = e.to_string();
-                if is_transient_sftp_error(&err_str) {
-                    self.invalidate_transfer_client(&src_session_id, &src_client);
-                    src_client = self
-                        .get_transfer_client(&src_session_id)
-                        .await
+                if is_channel_broken_error(&err_str) || is_handle_limit_error(&err_str) {
+                    let retry_src = if is_handle_limit_error(&err_str) {
+                        self.get_alt_transfer_client(&src_session_id, &src_client).await
+                    } else {
+                        self.invalidate_transfer_client(&src_session_id, &src_client);
+                        self.get_transfer_client(&src_session_id).await
+                    };
+                    src_client = retry_src
                         .map_err(|e2| format!("Failed to reinit SFTP on src: {}", e2))?;
                     match tokio::time::timeout(std::time::Duration::from_secs(20), src_client.open_read(&src_path)).await {
                         Ok(Ok(h)) => h,
@@ -3324,9 +3418,14 @@ echo "---END---"
             Ok(Ok(h)) => h,
             Ok(Err(e)) => {
                 let err_str = e.to_string();
-                if is_transient_sftp_error(&err_str) {
-                    self.invalidate_transfer_client(&dst_session_id, &dst_client);
-                    dst_client = match self.get_transfer_client(&dst_session_id).await {
+                if is_channel_broken_error(&err_str) || is_handle_limit_error(&err_str) {
+                    let retry_dst = if is_handle_limit_error(&err_str) {
+                        self.get_alt_transfer_client(&dst_session_id, &dst_client).await
+                    } else {
+                        self.invalidate_transfer_client(&dst_session_id, &dst_client);
+                        self.get_transfer_client(&dst_session_id).await
+                    };
+                    dst_client = match retry_dst {
                         Ok(c) => c,
                         Err(e2) => {
                             src_client.close_handle(src_handle).await;
@@ -3403,8 +3502,12 @@ echo "---END---"
             return Ok(());
         }
 
-        let depth = pipeline_depth_for(is_child_of_folder, self.get_concurrency());
-        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(depth.max(8));
+        let conc = self.get_concurrency();
+        let src_read_len_init = src_client.effective_read_len();
+        let dst_write_len = dst_client.effective_write_len(dst_handle.len());
+        let read_depth_init = pipeline_depth_for_chunk(is_child_of_folder, conc, src_read_len_init);
+        let write_depth = pipeline_depth_for_chunk(is_child_of_folder, conc, dst_write_len);
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(read_depth_init.max(write_depth).max(8));
 
         // Reader task: pipelined reads from src server into bounded RAM channel
         let r_client = src_client.clone();
@@ -3413,7 +3516,9 @@ echo "---END---"
         let r_parent_cancel = parent_cancel.clone();
         let r_epoch = self.cancel_epoch.clone();
         let reader_task = tokio::spawn(async move {
-            let mut chunk_len = r_client.effective_read_len();
+            let mut chunk_len = src_read_len_init;
+            let mut read_depth = read_depth_init;
+            let mut probed_read_len = r_client.has_server_read_len();
             let mut next_offset = 0u64;
             let mut in_flight = FuturesOrdered::new();
 
@@ -3425,7 +3530,8 @@ echo "---END---"
                     return Err("Transfer cancelled by user".to_string());
                 }
 
-                while next_offset < total_bytes && in_flight.len() < depth {
+                let target_in_flight = if probed_read_len { read_depth } else { 1 };
+                while next_offset < total_bytes && in_flight.len() < target_in_flight {
                     let req_len = (total_bytes - next_offset).min(chunk_len as u64) as u32;
                     let off = next_offset;
                     next_offset += req_len as u64;
@@ -3452,6 +3558,8 @@ echo "---END---"
                         }
                         if got < req_len as usize {
                             chunk_len = chunk_len.min(got.max(1024));
+                            read_depth = pipeline_depth_for_chunk(is_child_of_folder, conc, chunk_len);
+                            probed_read_len = true;
                             let (tail, hit_eof) = r_client
                                 .read_exact_tail(&r_handle, off + got as u64, req_len as usize - got, chunk_len)
                                 .await
@@ -3462,6 +3570,8 @@ echo "---END---"
                             if hit_eof {
                                 break;
                             }
+                        } else if !probed_read_len {
+                            probed_read_len = true;
                         }
                     }
                     Err(russh_sftp::client::error::Error::Status(s))
@@ -3470,7 +3580,7 @@ echo "---END---"
                         break;
                     }
                     Err(e) => {
-                        if is_transient_sftp_error(&e.to_string()) {
+                        if is_channel_broken_error(&e.to_string()) {
                             r_client.mark_dead();
                         }
                         return Err(format!("Error reading source remote file: {}", e));
@@ -3491,8 +3601,7 @@ echo "---END---"
             (len, res)
         }
 
-        // Writer loop: repacks chunks to dst server's write_len and pipelines WRITEs
-        let dst_write_len = dst_client.effective_write_len(dst_handle.len());
+        // Writer loop: repacks chunks to dst server's write_len (zero-copy fast-path when aligned)
         let mut pending_buf: Vec<u8> = Vec::with_capacity(dst_write_len * 2);
         let mut write_offset = 0u64;
         let mut transferred = 0u64;
@@ -3510,10 +3619,23 @@ echo "---END---"
 
             match chunk_rx.recv().await {
                 Some(data) => {
-                    pending_buf.extend_from_slice(&data);
-                    while pending_buf.len() >= dst_write_len {
-                        let rest = pending_buf.split_off(dst_write_len);
-                        let chunk = std::mem::replace(&mut pending_buf, rest);
+                    let mut direct_chunk: Option<Vec<u8>> = None;
+                    if pending_buf.is_empty() && data.len() == dst_write_len {
+                        direct_chunk = Some(data);
+                    } else {
+                        pending_buf.extend_from_slice(&data);
+                    }
+
+                    loop {
+                        let chunk = if let Some(c) = direct_chunk.take() {
+                            c
+                        } else if pending_buf.len() >= dst_write_len {
+                            let rest = pending_buf.split_off(dst_write_len);
+                            std::mem::replace(&mut pending_buf, rest)
+                        } else {
+                            break;
+                        };
+
                         let len = chunk.len() as u64;
                         let off = write_offset;
                         write_offset += len;
@@ -3524,14 +3646,14 @@ echo "---END---"
                             chunk,
                         ));
 
-                        while in_flight.len() >= depth {
+                        while in_flight.len() >= write_depth {
                             if is_cancelled() {
                                 cancelled_mid = true;
                                 break;
                             }
                             if let Some((acked, res)) = in_flight.next().await {
                                 if let Err(e) = res {
-                                    if is_transient_sftp_error(&e.to_string()) {
+                                    if is_channel_broken_error(&e.to_string()) {
                                         self.invalidate_transfer_client(&dst_session_id, &dst_client);
                                     }
                                     write_error = Some(format!("Error writing destination remote file: {}", e));
@@ -3583,7 +3705,6 @@ echo "---END---"
             let _ = reader_task.await;
             dst_client.close_handle(dst_handle).await;
             src_client.close_handle(src_handle).await;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_client.raw.remove(&dst_path)).await;
             if !is_child_of_folder {
                 Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", transferred, total_bytes, 0.0, "cancelled", Some("Transfer cancelled by user".into()));
             }
@@ -3593,7 +3714,7 @@ echo "---END---"
         if write_error.is_none() {
             while let Some((acked, res)) = in_flight.next().await {
                 if let Err(e) = res {
-                    if is_transient_sftp_error(&e.to_string()) {
+                    if is_channel_broken_error(&e.to_string()) {
                         self.invalidate_transfer_client(&dst_session_id, &dst_client);
                     }
                     write_error = Some(format!("Error writing destination remote file: {}", e));
@@ -3602,6 +3723,15 @@ echo "---END---"
                 transferred += acked;
                 if let Some(ref fx) = folder_transferred_bytes {
                     fx.fetch_add(acked, Ordering::Relaxed);
+                }
+                if !is_child_of_folder && last_emit.elapsed().as_millis() >= 200 {
+                    let speed_bps = speed_meter.sample(transferred);
+                    Self::emit_progress(
+                        &app, &transfer_id, &src_session_id, &file_name,
+                        &src_path, Some(dst_path.clone()), "remote-to-remote",
+                        transferred, total_bytes, speed_bps, "transferring", None,
+                    );
+                    last_emit = Instant::now();
                 }
             }
         } else {
@@ -3658,38 +3788,78 @@ echo "---END---"
         Ok(())
     }
 
-    async fn remote_supports_tar(&self, session_id: &str) -> bool {
+    async fn remote_tar_support(&self, session_id: &str) -> TarSupport {
+        if let Some(cached) = self.sessions.lock().get(session_id).and_then(|s| s.tar_support) {
+            return cached;
+        }
         let is_sudo = self.sftp_get_sudo_status(session_id);
         let probe = if is_sudo {
-            "command -v tar >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1 && echo BOBA_TAR_OK"
+            "command -v tar >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1 && (tar --help 2>&1 | grep -q -- no-same-owner && echo BOBA_TAR_NSO || echo BOBA_TAR_OK)"
         } else {
-            "command -v tar >/dev/null 2>&1 && echo BOBA_TAR_OK"
+            "command -v tar >/dev/null 2>&1 && (tar --help 2>&1 | grep -q -- no-same-owner && echo BOBA_TAR_NSO || echo BOBA_TAR_OK)"
         };
-        match tokio::time::timeout(
+        let support = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.exec_command(session_id, probe),
         )
         .await
         {
-            Ok(Ok(out)) => out.contains("BOBA_TAR_OK"),
-            _ => false,
+            Ok(Ok(out)) if out.contains("BOBA_TAR_NSO") => TarSupport {
+                supported: true,
+                no_same_owner: true,
+            },
+            Ok(Ok(out)) if out.contains("BOBA_TAR_OK") => TarSupport {
+                supported: true,
+                no_same_owner: false,
+            },
+            _ => TarSupport {
+                supported: false,
+                no_same_owner: false,
+            },
+        };
+        if let Some(s) = self.sessions.lock().get_mut(session_id) {
+            s.tar_support = Some(support);
         }
+        support
     }
 
     async fn local_tar_bin() -> Option<&'static str> {
-        let candidate = if cfg!(target_os = "windows") { "tar.exe" } else { "tar" };
-        let mut cmd = tokio::process::Command::new(candidate);
-        cmd.arg("--version")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(target_os = "windows")]
+        static TAR_BIN: tokio::sync::OnceCell<Option<&'static str>> =
+            tokio::sync::OnceCell::const_new();
+        *TAR_BIN
+            .get_or_init(|| async {
+                let candidate = if cfg!(target_os = "windows") { "tar.exe" } else { "tar" };
+                let mut cmd = tokio::process::Command::new(candidate);
+                cmd.arg("--version")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                }
+                match tokio::time::timeout(std::time::Duration::from_secs(3), cmd.status()).await {
+                    Ok(Ok(st)) if st.success() => Some(candidate),
+                    _ => None,
+                }
+            })
+            .await
+    }
+
+    async fn cancel_and_drain_workers(
+        cancel_flag: &AtomicBool,
+        join_set: &mut tokio::task::JoinSet<()>,
+    ) {
+        cancel_flag.store(true, Ordering::SeqCst);
+        let drain_fut = async {
+            while join_set.join_next().await.is_some() {}
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(2), drain_fut)
+            .await
+            .is_err()
         {
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        match tokio::time::timeout(std::time::Duration::from_secs(3), cmd.status()).await {
-            Ok(Ok(st)) if st.success() => Some(candidate),
-            _ => None,
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
         }
     }
 
@@ -3725,6 +3895,8 @@ echo "---END---"
         folder_name: &str,
         target_remote_root: &str,
         cancel_flag: &Arc<AtomicBool>,
+        folder_notify: &Arc<tokio::sync::Notify>,
+        global_notify: &Arc<tokio::sync::Notify>,
         start_epoch: u64,
     ) -> Result<bool, String> {
         let base_local = std::path::PathBuf::from(local_folder);
@@ -3734,15 +3906,22 @@ echo "---END---"
         let Some(tar_bin) = Self::local_tar_bin().await else {
             return Ok(false);
         };
-        if !self.remote_supports_tar(session_id).await {
+        let tar_support = self.remote_tar_support(session_id).await;
+        if !tar_support.supported {
             return Ok(false);
         }
 
         let is_sudo = self.sftp_get_sudo_status(session_id);
         let sudo_pfx = if is_sudo { "sudo -n " } else { "" };
+        let nso_flag = if is_sudo && tar_support.no_same_owner {
+            "--no-same-owner "
+        } else {
+            ""
+        };
         let remote_cmd = format!(
-            "{}tar -xf - -C {}",
+            "{}tar {}-xf - -C {}",
             sudo_pfx,
+            nso_flag,
             sh_quote(remote_parent)
         );
 
@@ -3823,10 +4002,36 @@ echo "---END---"
                 let _ = child.kill().await;
                 break;
             }
-            match child_stdout.read(&mut buf).await {
+            let read_res = tokio::select! {
+                _ = folder_notify.notified() => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                _ = global_notify.notified() => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                r = child_stdout.read(&mut buf) => r,
+            };
+            match read_res {
                 Ok(0) => break,
                 Ok(n) => {
-                    if let Err(e) = remote_writer.write_all(&buf[..n]).await {
+                    let write_res = tokio::select! {
+                        _ = folder_notify.notified() => {
+                            cancelled = true;
+                            let _ = child.kill().await;
+                            break;
+                        }
+                        _ = global_notify.notified() => {
+                            cancelled = true;
+                            let _ = child.kill().await;
+                            break;
+                        }
+                        w = remote_writer.write_all(&buf[..n]) => w,
+                    };
+                    if let Err(e) = write_res {
                         write_err = Some(e.to_string());
                         let _ = child.kill().await;
                         break;
@@ -3859,15 +4064,22 @@ echo "---END---"
             }
         }
 
-        let _ = remote_writer.shutdown().await;
-        let local_status = child.wait().await.ok();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), remote_writer.shutdown()).await;
+        let local_status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         let mut local_err = String::new();
         if let Some(ref mut err_io) = child_stderr {
             let mut b = Vec::new();
-            let _ = err_io.read_to_end(&mut b).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_io.read_to_end(&mut b)).await;
             local_err = String::from_utf8_lossy(&b).trim().to_string();
         }
-        let (remote_exit, remote_err) = remote_reader_task.await.unwrap_or((None, String::new()));
+        let (remote_exit, remote_err) = tokio::time::timeout(std::time::Duration::from_secs(5), remote_reader_task)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or((None, String::new()));
 
         if cancelled {
             return Err("Transfer cancelled by user".into());
@@ -3924,6 +4136,8 @@ echo "---END---"
         folder_name: &str,
         local_root: &str,
         cancel_flag: &Arc<AtomicBool>,
+        folder_notify: &Arc<tokio::sync::Notify>,
+        global_notify: &Arc<tokio::sync::Notify>,
         start_epoch: u64,
     ) -> Result<bool, String> {
         let Some((remote_parent, remote_name)) = Self::split_remote_parent_and_name(remote_folder) else {
@@ -3932,7 +4146,7 @@ echo "---END---"
         let Some(tar_bin) = Self::local_tar_bin().await else {
             return Ok(false);
         };
-        if !self.remote_supports_tar(session_id).await {
+        if !self.remote_tar_support(session_id).await.supported {
             return Ok(false);
         }
 
@@ -3996,7 +4210,7 @@ echo "---END---"
         let mut cancelled = false;
         let mut write_err: Option<String> = None;
 
-        while let Some(msg) = channel.wait().await {
+        loop {
             if cancel_flag.load(Ordering::SeqCst)
                 || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
             {
@@ -4004,6 +4218,22 @@ echo "---END---"
                 let _ = child.kill().await;
                 break;
             }
+            let next_msg = tokio::select! {
+                _ = folder_notify.notified() => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                _ = global_notify.notified() => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                m = channel.wait() => m,
+            };
+            let Some(msg) = next_msg else {
+                break;
+            };
             match msg {
                 ChannelMsg::Data { data } => {
                     if let Err(e) = local_writer.write_all(&data).await {
@@ -4044,11 +4274,14 @@ echo "---END---"
 
         let _ = local_writer.flush().await;
         drop(local_writer);
-        let local_status = child.wait().await.ok();
+        let local_status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         let mut local_err = String::new();
         if let Some(ref mut err_io) = child_stderr {
             let mut b = Vec::new();
-            let _ = err_io.read_to_end(&mut b).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_io.read_to_end(&mut b)).await;
             local_err = String::from_utf8_lossy(&b).trim().to_string();
         }
         let remote_err = String::from_utf8_lossy(&remote_stderr).trim().to_string();
@@ -4105,41 +4338,52 @@ echo "---END---"
         dst_session_id: &str,
         transfer_id: &str,
         src_folder: &str,
-        dst_parent_folder: &str,
+        dst_parent: &str,
         dst_root: &str,
         folder_name: &str,
         cancel_flag: &Arc<AtomicBool>,
+        folder_notify: &Arc<tokio::sync::Notify>,
+        global_notify: &Arc<tokio::sync::Notify>,
         start_epoch: u64,
     ) -> Result<bool, String> {
         let Some((src_parent, src_name)) = Self::split_remote_parent_and_name(src_folder) else {
             return Ok(false);
         };
-        let expected_root = if dst_parent_folder == "." || dst_parent_folder.is_empty() {
+        let expected_root = if dst_parent == "." || dst_parent.is_empty() {
             src_name.clone()
+        } else if dst_parent == "/" {
+            format!("/{}", src_name)
         } else {
-            format!("{}/{}", dst_parent_folder.trim_end_matches('/'), src_name)
+            format!("{}/{}", dst_parent.trim_end_matches('/'), src_name)
         };
         if expected_root != dst_root {
             return Ok(false);
         }
-        if !self.remote_supports_tar(src_session_id).await
-            || !self.remote_supports_tar(dst_session_id).await
-        {
+        let src_tar = self.remote_tar_support(src_session_id).await;
+        let dst_tar = self.remote_tar_support(dst_session_id).await;
+        if !src_tar.supported || !dst_tar.supported {
             return Ok(false);
         }
 
         let src_sudo = if self.sftp_get_sudo_status(src_session_id) { "sudo -n " } else { "" };
-        let dst_sudo = if self.sftp_get_sudo_status(dst_session_id) { "sudo -n " } else { "" };
+        let dst_is_sudo = self.sftp_get_sudo_status(dst_session_id);
+        let dst_sudo = if dst_is_sudo { "sudo -n " } else { "" };
+        let dst_nso = if dst_is_sudo && dst_tar.no_same_owner {
+            "--no-same-owner "
+        } else {
+            ""
+        };
         let src_cmd = format!(
             "{}tar -cf - -C {} {}",
             src_sudo,
             sh_quote(&src_parent),
             sh_quote(&src_name)
         );
-        let dst_target_parent = if dst_parent_folder.is_empty() { "." } else { dst_parent_folder };
+        let dst_target_parent = if dst_parent.is_empty() { "." } else { dst_parent };
         let dst_cmd = format!(
-            "{}tar -xf - -C {}",
+            "{}tar {}-xf - -C {}",
             dst_sudo,
+            dst_nso,
             sh_quote(dst_target_parent)
         );
 
@@ -4197,15 +4441,25 @@ echo "---END---"
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
         let cancel_r = cancel_flag.clone();
+        let folder_notify_r = folder_notify.clone();
+        let global_notify_r = global_notify.clone();
         let epoch_r = self.cancel_epoch.clone();
         let src_reader_task = tokio::spawn(async move {
             let mut exit_status: Option<u32> = None;
             let mut stderr_buf = Vec::new();
             let mut batch = Vec::with_capacity(256 * 1024);
-            while let Some(msg) = src_channel.wait().await {
+            loop {
                 if cancel_r.load(Ordering::SeqCst) || epoch_r.load(Ordering::SeqCst) != start_epoch {
                     break;
                 }
+                let next_msg = tokio::select! {
+                    _ = folder_notify_r.notified() => break,
+                    _ = global_notify_r.notified() => break,
+                    m = src_channel.wait() => m,
+                };
+                let Some(msg) = next_msg else {
+                    break;
+                };
                 match msg {
                     ChannelMsg::Data { data } => {
                         batch.extend_from_slice(&data);
@@ -4226,7 +4480,7 @@ echo "---END---"
                     _ => {}
                 }
             }
-            if !batch.is_empty() {
+            if !batch.is_empty() && !cancel_r.load(Ordering::SeqCst) {
                 let _ = tx.send(batch).await;
             }
             (exit_status, String::from_utf8_lossy(&stderr_buf).trim().to_string())
@@ -4238,14 +4492,39 @@ echo "---END---"
         let mut cancelled = false;
         let mut write_err: Option<String> = None;
 
-        while let Some(chunk) = rx.recv().await {
+        loop {
             if cancel_flag.load(Ordering::SeqCst)
                 || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch
             {
                 cancelled = true;
                 break;
             }
-            if let Err(e) = dst_writer.write_all(&chunk).await {
+            let recv_opt = tokio::select! {
+                _ = folder_notify.notified() => {
+                    cancelled = true;
+                    break;
+                }
+                _ = global_notify.notified() => {
+                    cancelled = true;
+                    break;
+                }
+                r = rx.recv() => r,
+            };
+            let Some(chunk) = recv_opt else {
+                break;
+            };
+            let write_res = tokio::select! {
+                _ = folder_notify.notified() => {
+                    cancelled = true;
+                    break;
+                }
+                _ = global_notify.notified() => {
+                    cancelled = true;
+                    break;
+                }
+                w = dst_writer.write_all(&chunk) => w,
+            };
+            if let Err(e) = write_res {
                 write_err = Some(e.to_string());
                 break;
             }
@@ -4258,7 +4537,7 @@ echo "---END---"
                     src_session_id,
                     &format!("📁 {} (tar stream)", folder_name),
                     src_folder,
-                    Some(dst_parent_folder.to_string()),
+                    Some(dst_parent.to_string()),
                     "remote-to-remote",
                     sent_bytes,
                     0,
@@ -4270,9 +4549,17 @@ echo "---END---"
             }
         }
         drop(rx);
-        let _ = dst_writer.shutdown().await;
-        let (src_exit, src_err) = src_reader_task.await.unwrap_or((None, String::new()));
-        let (dst_exit, dst_err) = dst_reader_task.await.unwrap_or((None, String::new()));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_writer.shutdown()).await;
+        let (src_exit, src_err) = tokio::time::timeout(std::time::Duration::from_secs(5), src_reader_task)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or((None, String::new()));
+        let (dst_exit, dst_err) = tokio::time::timeout(std::time::Duration::from_secs(5), dst_reader_task)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or((None, String::new()));
 
         if cancelled {
             return Err("Transfer cancelled by user".into());
@@ -4284,7 +4571,7 @@ echo "---END---"
                 src_session_id,
                 &format!("📁 {} (tar stream selesai)", folder_name),
                 src_folder,
-                Some(dst_parent_folder.to_string()),
+                Some(dst_parent.to_string()),
                 "remote-to-remote",
                 sent_bytes,
                 sent_bytes,
@@ -4336,26 +4623,23 @@ echo "---END---"
         let src_sftp = self.get_or_init_sftp(&src_session_id).await?;
         let dst_sftp = self.get_or_init_sftp(&dst_session_id).await?;
 
-        let folder_name = src_folder
-            .trim_end_matches('/')
-            .split('/')
-            .last()
+        let src_folder_norm = if src_folder == "/" {
+            "/".to_string()
+        } else {
+            src_folder.trim_end_matches('/').to_string()
+        };
+        let folder_name = src_folder_norm
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
             .unwrap_or("folder");
 
-        let dst_root = if dst_parent_folder == "." || dst_parent_folder.is_empty() {
-            folder_name.to_string()
-        } else if dst_parent_folder.trim_end_matches('/').ends_with(folder_name) {
-            dst_parent_folder.clone()
-        } else {
-            format!("{}/{}", dst_parent_folder.trim_end_matches('/'), folder_name)
-        };
+        let (dst_parent, dst_root) = resolve_remote_folder_target(&dst_parent_folder, folder_name);
+        let _ = concurrency;
+        let global_notify = self.cancel_notify.clone();
 
-        // Ensure target root (or parent for tar) exists
-        self.ensure_dir_exists(&dst_session_id, &dst_sftp, &dst_root).await?;
-
-        if let Some(c) = concurrency {
-            self.set_concurrency(c);
-        }
+        // Ensure destination parent exists before attempting tar extraction
+        self.ensure_dir_exists(&dst_session_id, &dst_sftp, &dst_parent).await?;
 
         // Fast-path: single-stream tar pipe when both servers have `tar` (massive win for small files)
         if let Ok(true) = self
@@ -4364,11 +4648,13 @@ echo "---END---"
                 &src_session_id,
                 &dst_session_id,
                 &transfer_id,
-                &src_folder,
-                &dst_parent_folder,
+                &src_folder_norm,
+                &dst_parent,
                 &dst_root,
                 folder_name,
                 &cancel_flag,
+                &folder_notify,
+                &global_notify,
                 start_epoch,
             )
             .await
@@ -4378,10 +4664,14 @@ echo "---END---"
             return Err("Transfer cancelled by user".into());
         }
 
+        // Create target root folder for SFTP fallback
+        self.ensure_dir_exists(&dst_session_id, &dst_sftp, &dst_root).await?;
+
         let dir_cache = Arc::new(DirEnsureCache::new());
         dir_cache.mark_done(&dst_root);
 
-        let session_gate = self.get_session_gate(&dst_session_id);
+        let src_gate = self.get_session_gate(&src_session_id);
+        let dst_gate = self.get_session_gate(&dst_session_id);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String, String, u64, Option<u32>)>(500);
 
         let total_files = Arc::new(AtomicU64::new(0));
@@ -4457,7 +4747,7 @@ echo "---END---"
         let scanner_this = self.clone();
         let scanner_src_sftp = src_sftp.clone();
         let scanner_dst_sftp = dst_sftp.clone();
-        let scanner_src_folder = src_folder.clone();
+        let scanner_src_folder = src_folder_norm.clone();
         let scanner_dst_root = dst_root.clone();
         let scanner_dir_cache = dir_cache.clone();
         let total_files_scan = total_files.clone();
@@ -4539,6 +4829,7 @@ echo "---END---"
                                 let total_files_task = total_files_scan.clone();
                                 let total_bytes_task = total_bytes_scan.clone();
 
+                                while scan_join_set.try_join_next().is_some() {}
                                 scan_join_set.spawn(async move {
                                     let _permit = permit;
                                     if cancel_task.load(Ordering::SeqCst) || epoch_task.load(Ordering::SeqCst) != start_epoch {
@@ -4642,14 +4933,14 @@ echo "---END---"
         });
 
         let mut join_set = tokio::task::JoinSet::new();
-        let global_notify = self.cancel_notify.clone();
 
         loop {
+            while join_set.try_join_next().is_some() {}
             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
                 ticker_stop.notify_one();
                 progress_ticker.abort();
                 scan_handle.abort();
-                join_set.abort_all();
+                Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                 return Err("Transfer cancelled by user".into());
             }
 
@@ -4658,26 +4949,52 @@ echo "---END---"
                     ticker_stop.notify_one();
                     progress_ticker.abort();
                     scan_handle.abort();
-                    join_set.abort_all();
+                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
                     ticker_stop.notify_one();
                     progress_ticker.abort();
                     scan_handle.abort();
-                    join_set.abort_all();
+                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                     return Err("Transfer cancelled by user".into());
                 }
                 recv_res = rx.recv() => {
                     match recv_res {
                         Some((src_file_path, dst_file_path, file_transfer_id, size, perms)) => {
                             let is_canc = || cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch;
-                            let Some(permit) = session_gate.acquire_cancellable(is_canc, &folder_notify, &global_notify).await else {
-                                ticker_stop.notify_one();
-                                progress_ticker.abort();
-                                scan_handle.abort();
-                                join_set.abort_all();
-                                return Err("Transfer cancelled by user".into());
+                            // Acquire both session gates in canonical order to prevent AB-BA deadlocks
+                            let (_permit_a, _permit_b) = if src_session_id == dst_session_id {
+                                let Some(p) = dst_gate.acquire_cancellable(is_canc, &folder_notify, &global_notify).await else {
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
+                                    scan_handle.abort();
+                                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
+                                    return Err("Transfer cancelled by user".into());
+                                };
+                                (p, None)
+                            } else {
+                                let (first, second) = if src_session_id < dst_session_id {
+                                    (&src_gate, &dst_gate)
+                                } else {
+                                    (&dst_gate, &src_gate)
+                                };
+                                let Some(p1) = first.acquire_cancellable(is_canc, &folder_notify, &global_notify).await else {
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
+                                    scan_handle.abort();
+                                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
+                                    return Err("Transfer cancelled by user".into());
+                                };
+                                let Some(p2) = second.acquire_cancellable(is_canc, &folder_notify, &global_notify).await else {
+                                    drop(p1);
+                                    ticker_stop.notify_one();
+                                    progress_ticker.abort();
+                                    scan_handle.abort();
+                                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
+                                    return Err("Transfer cancelled by user".into());
+                                };
+                                (p1, Some(p2))
                             };
 
                             let this = self.clone();
@@ -4693,7 +5010,8 @@ echo "---END---"
                             let transferred_bytes_c = transferred_bytes.clone();
 
                             join_set.spawn(async move {
-                                let _permit = permit;
+                                let _pa = _permit_a;
+                                let _pb = _permit_b;
                                 if cancel_c.load(Ordering::SeqCst) || this.cancel_epoch.load(Ordering::SeqCst) != epoch_c {
                                     return;
                                 }
@@ -4825,10 +5143,8 @@ echo "---END---"
         };
 
         self.ensure_dir_exists(&session_id, &sftp, remote_parent).await?;
-
-        if let Some(c) = concurrency {
-            self.set_concurrency(c);
-        }
+        let _ = concurrency;
+        let global_notify = self.cancel_notify.clone();
 
         // Fast-path: single-stream tar upload when both local and remote support `tar`
         if let Ok(true) = self
@@ -4841,10 +5157,13 @@ echo "---END---"
                 &folder_name,
                 &target_remote_root,
                 &cancel_flag,
+                &folder_notify,
+                &global_notify,
                 start_epoch,
             )
             .await
         {
+            let _ = self.ensure_web_readable_permissions(&session_id, &target_remote_root).await;
             return Ok(());
         } else if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
             return Err("Transfer cancelled by user".into());
@@ -5004,6 +5323,7 @@ echo "---END---"
                                 let total_files_task = total_files_scan.clone();
                                 let total_bytes_task = total_bytes_scan.clone();
 
+                                while scan_join_set.try_join_next().is_some() {}
                                 scan_join_set.spawn(async move {
                                     let _permit = permit;
                                     if cancel_task.load(Ordering::SeqCst) || epoch_task.load(Ordering::SeqCst) != start_epoch {
@@ -5095,14 +5415,14 @@ echo "---END---"
         });
 
         let mut join_set = tokio::task::JoinSet::new();
-        let global_notify = self.cancel_notify.clone();
 
         loop {
+            while join_set.try_join_next().is_some() {}
             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
                 ticker_stop.notify_one();
                 progress_ticker.abort();
                 scan_handle.abort();
-                join_set.abort_all();
+                Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                 return Err("Transfer cancelled by user".into());
             }
 
@@ -5111,14 +5431,14 @@ echo "---END---"
                     ticker_stop.notify_one();
                     progress_ticker.abort();
                     scan_handle.abort();
-                    join_set.abort_all();
+                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
                     ticker_stop.notify_one();
                     progress_ticker.abort();
                     scan_handle.abort();
-                    join_set.abort_all();
+                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                     return Err("Transfer cancelled by user".into());
                 }
                 recv_res = rx.recv() => {
@@ -5129,7 +5449,7 @@ echo "---END---"
                                 ticker_stop.notify_one();
                                 progress_ticker.abort();
                                 scan_handle.abort();
-                                join_set.abort_all();
+                                Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                                 return Err("Transfer cancelled by user".into());
                             };
 
@@ -5255,14 +5575,18 @@ echo "---END---"
         );
 
         let sftp = self.get_or_init_sftp(&session_id).await?;
-        if let Some(c) = concurrency {
-            self.set_concurrency(c);
-        }
+        let _ = concurrency;
+        let global_notify = self.cancel_notify.clone();
 
-        let folder_name = remote_folder
-            .trim_end_matches('/')
-            .split('/')
-            .last()
+        let remote_folder_norm = if remote_folder == "/" {
+            "/".to_string()
+        } else {
+            remote_folder.trim_end_matches('/').to_string()
+        };
+        let folder_name = remote_folder_norm
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
             .unwrap_or("folder")
             .to_string();
 
@@ -5277,11 +5601,13 @@ echo "---END---"
                 &app,
                 &session_id,
                 &transfer_id,
-                &remote_folder,
+                &remote_folder_norm,
                 &local_parent_dir,
                 &folder_name,
                 &local_root.to_string_lossy(),
                 &cancel_flag,
+                &folder_notify,
+                &global_notify,
                 start_epoch,
             )
             .await
@@ -5298,7 +5624,7 @@ echo "---END---"
         let local_dirs = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<std::path::PathBuf>::new()));
         local_dirs.lock().unwrap().insert(local_root.clone());
         let visited_remote_dirs = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
-        visited_remote_dirs.lock().unwrap().insert(remote_folder.clone());
+        visited_remote_dirs.lock().unwrap().insert(remote_folder_norm.clone());
 
         let total_files = Arc::new(AtomicU64::new(0));
         let done_files = Arc::new(AtomicU64::new(0));
@@ -5371,7 +5697,7 @@ echo "---END---"
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String, String)>(500);
 
         let scanner_sftp = sftp.clone();
-        let scanner_remote_folder = remote_folder.clone();
+        let scanner_remote_folder = remote_folder_norm.clone();
         let scanner_local_root = local_root.clone();
         let scanner_local_dirs = local_dirs.clone();
         let scanner_visited_remote_dirs = visited_remote_dirs.clone();
@@ -5450,6 +5776,7 @@ echo "---END---"
                                 let total_files_task = total_files_scan.clone();
                                 let total_bytes_task = total_bytes_scan.clone();
 
+                                while scan_join_set.try_join_next().is_some() {}
                                 scan_join_set.spawn(async move {
                                     let _permit = permit;
                                     if cancel_task.load(Ordering::SeqCst) || epoch_task.load(Ordering::SeqCst) != start_epoch {
@@ -5523,7 +5850,13 @@ echo "---END---"
                                             };
                                             let is_new_remote = {
                                                 let mut vr = visited_remote_dirs_c.lock().unwrap();
-                                                vr.insert(visit_key) && vr.insert(full_remote.clone())
+                                                if !vr.insert(visit_key.clone()) {
+                                                    false
+                                                } else if is_symlink && visit_key != full_remote {
+                                                    vr.insert(full_remote.clone())
+                                                } else {
+                                                    true
+                                                }
                                             };
                                             if !is_new_remote {
                                                 continue;
@@ -5572,14 +5905,14 @@ echo "---END---"
         });
 
         let mut join_set = tokio::task::JoinSet::new();
-        let global_notify = self.cancel_notify.clone();
 
         loop {
+            while join_set.try_join_next().is_some() {}
             if cancel_flag.load(Ordering::SeqCst) || self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
                 ticker_stop.notify_one();
                 progress_ticker.abort();
                 scan_handle.abort();
-                join_set.abort_all();
+                Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                 return Err("Transfer cancelled by user".into());
             }
 
@@ -5588,14 +5921,14 @@ echo "---END---"
                     ticker_stop.notify_one();
                     progress_ticker.abort();
                     scan_handle.abort();
-                    join_set.abort_all();
+                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                     return Err("Transfer cancelled by user".into());
                 }
                 _ = global_notify.notified() => {
                     ticker_stop.notify_one();
                     progress_ticker.abort();
                     scan_handle.abort();
-                    join_set.abort_all();
+                    Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                     return Err("Transfer cancelled by user".into());
                 }
                 recv_res = rx.recv() => {
@@ -5606,7 +5939,7 @@ echo "---END---"
                                 ticker_stop.notify_one();
                                 progress_ticker.abort();
                                 scan_handle.abort();
-                                join_set.abort_all();
+                                Self::cancel_and_drain_workers(&cancel_flag, &mut join_set).await;
                                 return Err("Transfer cancelled by user".into());
                             };
 

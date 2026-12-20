@@ -4516,10 +4516,12 @@ async function transferSelectedLeft() {
   const executing = new Set<Promise<void>>();
   for (const it of items) {
     await queueStore.waitForSlot(executing, 20);
-    const p = transferItemLeftToRight(it).finally(() => { executing.delete(p); });
+    const p = transferItemLeftToRight(it, true).finally(() => { executing.delete(p); });
     executing.add(p);
   }
   await Promise.all(executing);
+  if (rightPaneTarget.value === 'local') await fetchRightLocalFiles();
+  else await fetchRemoteFiles();
 }
 
 async function transferSelectedRight() {
@@ -4530,46 +4532,48 @@ async function transferSelectedRight() {
   const executing = new Set<Promise<void>>();
   for (const it of items) {
     await queueStore.waitForSlot(executing, 20);
-    const p = transferItemRightToLeft(it).finally(() => { executing.delete(p); });
+    const p = transferItemRightToLeft(it, true).finally(() => { executing.delete(p); });
     executing.add(p);
   }
   await Promise.all(executing);
+  if (leftPaneTarget.value === 'local') await fetchLocalFiles();
+  else await fetchLeftRemoteFiles();
 }
 
 // Transfer Operations (Upload & Download Stream for File & Folder, plus Server-to-Server)
-async function transferItemLeftToRight(item: LocalFileItem | RemoteFileItem) {
+async function transferItemLeftToRight(item: LocalFileItem | RemoteFileItem, skipRefresh = false) {
   if (leftPaneTarget.value === 'local') {
     if (rightPaneTarget.value === 'local') {
       await copyLocalToLocal(item as LocalFileItem, rightLocalPathInput.value, false);
     } else {
       // Local to Right Pane
-      await uploadLocalItem(item as LocalFileItem);
+      await uploadLocalItem(item as LocalFileItem, skipRefresh);
     }
   } else {
     // Left Pane is Remote Session
     if (rightPaneTarget.value === 'local') {
-      await downloadLeftRemoteToRightLocal(item as RemoteFileItem);
+      await downloadLeftRemoteToRightLocal(item as RemoteFileItem, skipRefresh);
     } else {
       // Remote Session -> Remote Session (Server to Server Pipe)
-      await transferRemoteToRemote(item as RemoteFileItem);
+      await transferRemoteToRemote(item as RemoteFileItem, skipRefresh);
     }
   }
 }
 
-async function transferItemRightToLeft(item: LocalFileItem | RemoteFileItem) {
+async function transferItemRightToLeft(item: LocalFileItem | RemoteFileItem, skipRefresh = false) {
   if (rightPaneTarget.value === 'local') {
     if (leftPaneTarget.value === 'local') {
       await copyLocalToLocal(item as LocalFileItem, localPathInput.value, true);
     } else {
-      await uploadRightLocalToLeftRemote(item as LocalFileItem);
+      await uploadRightLocalToLeftRemote(item as LocalFileItem, skipRefresh);
     }
   } else {
     if (leftPaneTarget.value === 'local') {
       // Right Pane Remote -> Local Machine
-      await downloadRemoteItem(item as RemoteFileItem);
+      await downloadRemoteItem(item as RemoteFileItem, skipRefresh);
     } else {
       // Right Pane Remote -> Left Pane Remote (Inter-Server Pipe)
-      await transferRemoteRightToLeft(item as RemoteFileItem);
+      await transferRemoteRightToLeft(item as RemoteFileItem, skipRefresh);
     }
   }
 }
@@ -4592,7 +4596,7 @@ async function copyLocalToLocal(srcItem: LocalFileItem, destDir: string, isDestL
   }
 }
 
-async function downloadLeftRemoteToRightLocal(file: RemoteFileItem) {
+async function downloadLeftRemoteToRightLocal(file: RemoteFileItem, skipRefresh = false) {
   const destDir = rightLocalPathInput.value || localDrives.value[0]?.path || 'C:\\';
   const sep = destDir.endsWith('\\') || destDir.endsWith('/') ? '' : '\\';
   const targetLocalPath = `${destDir}${sep}${file.name}`;
@@ -4655,7 +4659,7 @@ async function downloadLeftRemoteToRightLocal(file: RemoteFileItem) {
         throw e;
       }
     }
-    await fetchRightLocalFiles();
+    if (!skipRefresh) await fetchRightLocalFiles();
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Download Failed',
@@ -4665,7 +4669,7 @@ async function downloadLeftRemoteToRightLocal(file: RemoteFileItem) {
   }
 }
 
-async function uploadRightLocalToLeftRemote(item: LocalFileItem) {
+async function uploadRightLocalToLeftRemote(item: LocalFileItem, skipRefresh = false) {
   const sep = leftRemotePathInput.value.endsWith('/') ? '' : '/';
   const targetRemotePath = `${leftRemotePathInput.value === '.' ? '' : leftRemotePathInput.value}${sep}${item.name}`;
 
@@ -4736,7 +4740,7 @@ async function uploadRightLocalToLeftRemote(item: LocalFileItem) {
         throw uploadErr;
       }
     }
-    await fetchLeftRemoteFiles();
+    if (!skipRefresh) await fetchLeftRemoteFiles();
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Upload Failed',
@@ -4746,7 +4750,7 @@ async function uploadRightLocalToLeftRemote(item: LocalFileItem) {
   }
 }
 
-async function transferRemoteRightToLeft(item: RemoteFileItem) {
+async function transferRemoteRightToLeft(item: RemoteFileItem, skipRefresh = false) {
   const sep = leftRemotePathInput.value.endsWith('/') ? '' : '/';
   const targetRemotePath = `${leftRemotePathInput.value === '.' ? '' : leftRemotePathInput.value}${sep}${item.name}`;
 
@@ -4794,7 +4798,7 @@ async function transferRemoteRightToLeft(item: RemoteFileItem) {
       throw e;
     }
 
-    await fetchLeftRemoteFiles();
+    if (!skipRefresh) await fetchLeftRemoteFiles();
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Inter-Server Transfer Failed',
@@ -4804,7 +4808,7 @@ async function transferRemoteRightToLeft(item: RemoteFileItem) {
   }
 }
 
-async function transferRemoteToRemote(item: RemoteFileItem) {
+async function transferRemoteToRemote(item: RemoteFileItem, skipRefresh = false) {
   const sep = remotePathInput.value.endsWith('/') ? '' : '/';
   const targetRemotePath = `${remotePathInput.value === '.' ? '' : remotePathInput.value}${sep}${item.name}`;
 
@@ -4852,7 +4856,7 @@ async function transferRemoteToRemote(item: RemoteFileItem) {
       throw e;
     }
 
-    await fetchRemoteFiles();
+    if (!skipRefresh) await fetchRemoteFiles();
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Inter-Server Transfer Failed',
@@ -4861,7 +4865,7 @@ async function transferRemoteToRemote(item: RemoteFileItem) {
     });
   }
 }
-async function uploadLocalItem(item: LocalFileItem) {
+async function uploadLocalItem(item: LocalFileItem, skipRefresh = false) {
   const sep = remotePathInput.value.endsWith('/') ? '' : '/';
   const targetRemotePath = `${remotePathInput.value === '.' ? '' : remotePathInput.value}${sep}${item.name}`;
 
@@ -4937,7 +4941,7 @@ async function uploadLocalItem(item: LocalFileItem) {
         throw uploadErr;
       }
     }
-    await fetchRemoteFiles();
+    if (!skipRefresh) await fetchRemoteFiles();
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Upload Failed',
@@ -4947,7 +4951,7 @@ async function uploadLocalItem(item: LocalFileItem) {
   }
 }
 
-async function downloadRemoteItem(file: RemoteFileItem) {
+async function downloadRemoteItem(file: RemoteFileItem, skipRefresh = false) {
   const sep = localPathInput.value.endsWith('\\') || localPathInput.value.endsWith('/') ? '' : '\\';
   const targetLocalPath = `${localPathInput.value}${sep}${file.name}`;
 
@@ -5013,7 +5017,7 @@ async function downloadRemoteItem(file: RemoteFileItem) {
         throw downloadErr;
       }
     }
-    await fetchLocalFiles();
+    if (!skipRefresh) await fetchLocalFiles();
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Download Failed',
