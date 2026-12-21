@@ -20,11 +20,10 @@ use tokio::sync::mpsc;
 
 const READ_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STATEMENT_BYTES: usize = 256 * 1024 * 1024;
-const CHANNEL_STATEMENTS: usize = 64;
+const CHANNEL_STATEMENTS: usize = 32;
 const BATCH_MAX_STATEMENTS: usize = 500;
 const BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DYNAMIC_BATCH_BYTES: usize = 16 * 1024 * 1024;
-const BATCH_STATEMENT_MAX_BYTES: usize = 1024 * 1024;
 const COMMIT_EVERY_STATEMENTS: u64 = 200;
 const COMMIT_EVERY_BYTES: usize = 32 * 1024 * 1024;
 const BULK_COMMIT_EVERY_STATEMENTS: u64 = 500;
@@ -229,6 +228,13 @@ impl Splitter {
 
     /// Feeds a byte. Returns true when the byte terminated a statement.
     fn feed(&mut self, b: u8) -> bool {
+        if matches!(self.st, St::Normal)
+            && !self.has_content
+            && self.cand == 0
+            && b.is_ascii_whitespace()
+        {
+            return false;
+        }
         self.buf.push(b);
         match self.st {
             St::Normal => self.normal(b),
@@ -371,14 +377,45 @@ impl Splitter {
         if bytes.last() == Some(&b';') {
             bytes.pop();
         }
-        let s = String::from_utf8_lossy(&bytes);
-        let t = s.trim().trim_start_matches('\u{feff}').trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t.to_string())
+        // Fast zero-copy path for valid UTF-8 statements (saves a multi-MB clone per INSERT).
+        let mut start = 0usize;
+        let mut end = bytes.len();
+        while start < end && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        if bytes[start..end].starts_with(&[0xEF, 0xBB, 0xBF]) {
+            start += 3;
+            while start < end && bytes[start].is_ascii_whitespace() {
+                start += 1;
+            }
+        }
+        while end > start && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if start >= end {
+            return None;
+        }
+        bytes.truncate(end);
+        if start > 0 {
+            bytes.drain(..start);
+        }
+        match String::from_utf8(bytes) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let s = String::from_utf8_lossy(e.as_bytes());
+                let t = s.trim().trim_start_matches('\u{feff}').trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
         }
     }
+}
+
+#[inline]
+fn is_normal_special(b: u8) -> bool {
+    matches!(
+        b,
+        b';' | b'\'' | b'"' | b'`' | b'-' | b'/' | b'#' | b'$'
+    )
 }
 
 /// Splits `reader` into statements. `on_stmt(sql, end_offset)` returns false to stop.
@@ -401,7 +438,88 @@ pub fn split_stream<R: BufRead>(
             break;
         }
         let n = chunk.len();
-        for (i, &b) in chunk.iter().enumerate() {
+        let mut i = 0usize;
+        while i < n {
+            // Fast SIMD / bulk-copy paths for long quoted strings, comments, and normal runs.
+            let rest = &chunk[i..];
+            let jumped = match sp.st {
+                St::Single if !sp.esc => {
+                    let hit = if dialect == Dialect::MySql {
+                        memchr::memchr2(b'\'', b'\\', rest)
+                    } else {
+                        memchr::memchr(b'\'', rest)
+                    };
+                    let copy_len = hit.unwrap_or(rest.len());
+                    if copy_len > 0 {
+                        sp.buf.extend_from_slice(&rest[..copy_len]);
+                        i += copy_len;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                St::Double if !sp.esc => {
+                    let hit = if dialect == Dialect::MySql {
+                        memchr::memchr2(b'"', b'\\', rest)
+                    } else {
+                        memchr::memchr(b'"', rest)
+                    };
+                    let copy_len = hit.unwrap_or(rest.len());
+                    if copy_len > 0 {
+                        sp.buf.extend_from_slice(&rest[..copy_len]);
+                        i += copy_len;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                St::Backtick => {
+                    let copy_len = memchr::memchr(b'`', rest).unwrap_or(rest.len());
+                    if copy_len > 0 {
+                        sp.buf.extend_from_slice(&rest[..copy_len]);
+                        i += copy_len;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                St::LineComment => {
+                    let copy_len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+                    if copy_len > 0 {
+                        sp.buf.extend_from_slice(&rest[..copy_len]);
+                        i += copy_len;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                St::Normal if sp.cand == 0 && sp.has_content && !(sp.at_file_start && sp.buf.len() < 3) => {
+                    let mut k = 0usize;
+                    while k < rest.len() && !is_normal_special(rest[k]) {
+                        k += 1;
+                    }
+                    if k > 0 {
+                        sp.buf.extend_from_slice(&rest[..k]);
+                        i += k;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if jumped {
+                if sp.buf.len() > MAX_STATEMENT_BYTES {
+                    return Err(format!(
+                        "Statement terlalu besar (> {} MB) di sekitar offset {}",
+                        MAX_STATEMENT_BYTES / 1024 / 1024,
+                        offset + i as u64
+                    ));
+                }
+                continue;
+            }
+
+            let b = chunk[i];
             if sp.feed(b) {
                 if let Some(s) = sp.take() {
                     if !on_stmt(s, offset + i as u64 + 1) {
@@ -415,6 +533,7 @@ pub fn split_stream<R: BufRead>(
                     offset + i as u64
                 ));
             }
+            i += 1;
         }
         offset += n as u64;
         reader.consume(n);
@@ -662,8 +781,8 @@ fn first_keyword(sql: &str) -> String {
         .to_ascii_uppercase()
 }
 
-fn is_batchable_insert(sql: &str) -> bool {
-    sql.len() <= BATCH_STATEMENT_MAX_BYTES && matches!(first_keyword(sql).as_str(), "INSERT" | "REPLACE")
+fn is_insert_like(sql: &str) -> bool {
+    matches!(first_keyword(sql).as_str(), "INSERT" | "REPLACE")
 }
 
 fn is_tx_control(kw: &str) -> bool {
@@ -1711,23 +1830,39 @@ fn handle_parallel_done(
             free_workers.push_back(worker_id);
             Ok(())
         }
-        ParallelWorkerDone::Err { err } => {
+        ParallelWorkerDone::Err { mut err } => {
             *in_flight = in_flight.saturating_sub(1);
+            // Always report the latest contiguous committed offset so reconnect never rewinds behind it.
+            match &mut err {
+                Outcome::SqlError { offset, .. }
+                | Outcome::ConnError { offset, .. }
+                | Outcome::Fatal { offset, .. }
+                | Outcome::Stopped { offset, .. } => {
+                    if watermark.committed_off > *offset {
+                        *offset = watermark.committed_off;
+                    }
+                }
+                Outcome::Completed => {}
+            }
             Err(err)
         }
     }
 }
 
-fn build_parallel_sql_batch(batch: &[Stmt]) -> String {
-    let joined_len: usize = batch.iter().map(|s| s.sql.len() + 2).sum();
-    let mut joined = String::with_capacity(joined_len + 16);
-    joined.push_str("BEGIN;\n");
-    for s in batch {
-        joined.push_str(&s.sql);
-        joined.push_str(";\n");
+fn fill_parallel_sql_batch<'a>(batch: &'a [Stmt], buf: &'a mut String) -> &'a str {
+    if batch.len() == 1 {
+        return &batch[0].sql;
     }
-    joined.push_str("COMMIT;\n");
-    joined
+    let joined_len: usize = batch.iter().map(|s| s.sql.len() + 2).sum();
+    buf.clear();
+    buf.reserve(joined_len + 16);
+    buf.push_str("BEGIN;\n");
+    for s in batch {
+        buf.push_str(&s.sql);
+        buf.push_str(";\n");
+    }
+    buf.push_str("COMMIT;\n");
+    buf.as_str()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1761,6 +1896,7 @@ async fn drive_sql_parallel(
         let err_log = err_log.clone();
         let committed_off_shared = committed_off_shared.clone();
         worker_futures.push(async move {
+            let mut batch_buf = String::new();
             while let Some(cmd) = cmd_rx.recv().await {
                 let cur_off = committed_off_shared.load(Ordering::Relaxed);
                 match cmd {
@@ -1800,8 +1936,8 @@ async fn drive_sql_parallel(
                         batch,
                         end_offset,
                     } => {
-                        let joined = build_parallel_sql_batch(&batch);
-                        match exec_on_worker(&mut conn, &joined, stop, cur_off).await {
+                        let joined = fill_parallel_sql_batch(&batch, &mut batch_buf);
+                        match exec_on_worker(&mut conn, joined, stop, cur_off).await {
                             Ok(Ok(n)) => {
                                 prog.rows.fetch_add(n, Ordering::Relaxed);
                                 prog.stmts.fetch_add(batch.len() as u64, Ordering::Relaxed);
@@ -1882,6 +2018,7 @@ async fn drive_sql_parallel(
 
     let coord = async move {
         let mut carry: Option<ReaderMsg> = None;
+        let mut table_locked = false;
         loop {
             while let Ok(done) = done_rx.try_recv() {
                 handle_parallel_done(
@@ -1974,14 +2111,14 @@ async fn drive_sql_parallel(
                     });
                 }
                 ReaderMsg::Stmt(first) => {
-                    if is_batchable_insert(&first.sql) {
+                    if !table_locked && is_insert_like(&first.sql) {
                         let mut batch: Vec<Stmt> = Vec::new();
                         let mut bytes = first.sql.len();
                         let mut end_offset = first.end_offset;
                         batch.push(first);
                         while batch.len() < BATCH_MAX_STATEMENTS && bytes < batch_max_bytes {
                             match rx.try_recv() {
-                                Ok(ReaderMsg::Stmt(s)) if is_batchable_insert(&s.sql) => {
+                                Ok(ReaderMsg::Stmt(s)) if is_insert_like(&s.sql) => {
                                     let next_len = s.sql.len() + 2;
                                     if bytes + next_len > batch_max_bytes {
                                         carry = Some(ReaderMsg::Stmt(s));
@@ -2060,6 +2197,11 @@ async fn drive_sql_parallel(
                             }
                         }
                         let kw = first_keyword(&first.sql);
+                        if kw == "LOCK" {
+                            table_locked = true;
+                        } else if kw == "UNLOCK" {
+                            table_locked = false;
+                        }
                         if matches!(
                             kw.as_str(),
                             "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "END"
@@ -2412,12 +2554,12 @@ async fn drive(ex: &mut Exec<'_>, rx: &mut mpsc::Receiver<ReaderMsg>) -> Result<
             }
             ReaderMsg::Stmt(first) => {
                 let mut batch: Vec<Stmt> = Vec::new();
-                if is_batchable_insert(&first.sql) {
+                if is_insert_like(&first.sql) {
                     let mut bytes = first.sql.len();
                     batch.push(first);
                     while batch.len() < BATCH_MAX_STATEMENTS && bytes < ex.batch_max_bytes {
                         match rx.try_recv() {
-                            Ok(ReaderMsg::Stmt(s)) if is_batchable_insert(&s.sql) => {
+                            Ok(ReaderMsg::Stmt(s)) if is_insert_like(&s.sql) => {
                                 let next_len = s.sql.len() + 2;
                                 if bytes + next_len > ex.batch_max_bytes {
                                     carry = Some(ReaderMsg::Stmt(s));
@@ -4250,14 +4392,31 @@ mod tests {
 
     #[test]
     fn build_parallel_sql_batch_wraps_transaction() {
+        let mut buf = String::new();
+        let single = vec![Stmt {
+            sql: "INSERT INTO t VALUES (1)".into(),
+            end_offset: 25,
+        }];
+        assert_eq!(fill_parallel_sql_batch(&single, &mut buf), "INSERT INTO t VALUES (1)");
         let batch = vec![
             Stmt { sql: "INSERT INTO t VALUES (1)".into(), end_offset: 25 },
             Stmt { sql: "INSERT INTO t VALUES (2)".into(), end_offset: 50 },
         ];
-        let sql = build_parallel_sql_batch(&batch);
         assert_eq!(
-            sql,
+            fill_parallel_sql_batch(&batch, &mut buf),
             "BEGIN;\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\nCOMMIT;\n"
         );
+    }
+
+    #[test]
+    fn large_insert_statements_are_parallel_eligible() {
+        let mut big = String::from("INSERT INTO t VALUES ('");
+        big.push_str(&"a".repeat(2 * 1024 * 1024));
+        big.push_str("')");
+        assert!(is_insert_like(&big));
+        assert!(!is_insert_like("CREATE TABLE t (id INT)"));
+        assert!(!is_insert_like("UPDATE t SET a=1"));
+        assert!(!is_insert_like("/* comment */ SET @x=1"));
+        assert!(is_insert_like("/* comment */ INSERT INTO t VALUES (1)"));
     }
 }
