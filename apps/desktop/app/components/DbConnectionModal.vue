@@ -382,11 +382,10 @@ const sqliteFileInputRef = ref<HTMLInputElement | null>(null);
 
 async function browseSqliteFile() {
   try {
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({
-      multiple: false,
-      directory: false,
-      filters: [
+    const selected = await tauriBridge.fsPickFiles(
+      undefined,
+      'Pilih File Database SQLite',
+      [
         {
           name: 'SQLite Database',
           extensions: ['db', 'sqlite', 'sqlite3', 'db3', 's3db'],
@@ -396,19 +395,21 @@ async function browseSqliteFile() {
           extensions: ['*'],
         },
       ],
-    });
+      false
+    );
 
-    if (selected && typeof selected === 'string') {
-      form.value.sqlite_path = selected;
+    const file = selected[0];
+    if (file) {
+      form.value.sqlite_path = file;
       if (!form.value.name) {
-        const parts = selected.replace(/\\/g, '/').split('/');
+        const parts = file.replace(/\\/g, '/').split('/');
         const fileName = parts[parts.length - 1] || 'SQLite DB';
         form.value.name = fileName;
       }
-      return;
     }
+    return;
   } catch {
-    // Fallback if plugin-dialog is not active
+    // Fallback if native dialog is unavailable
   }
 
   sqliteFileInputRef.value?.click();

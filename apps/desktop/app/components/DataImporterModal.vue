@@ -486,14 +486,15 @@ function formatBytes(n: number): string {
 async function browseSqlFile() {
   if (importBusy.value) return;
   try {
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({
-      multiple: false,
-      directory: false,
-      filters: [{ name: 'SQL Script', extensions: ['sql', 'gz'] }],
-    });
-    if (typeof selected === 'string' && selected) {
-      sqlFilePath.value = selected;
+    const selected = await tauriBridge.fsPickFiles(
+      undefined,
+      'Pilih File Script SQL',
+      [{ name: 'SQL Script', extensions: ['sql', 'gz'] }],
+      false
+    );
+    const file = selected[0];
+    if (file) {
+      sqlFilePath.value = file;
       resetProgress();
     }
   } catch (err: any) {
@@ -504,16 +505,17 @@ async function browseSqlFile() {
 async function browseCsvFile() {
   if (importBusy.value) return;
   try {
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({
-      multiple: false,
-      directory: false,
-      filters: [{ name: 'CSV Data', extensions: ['csv', 'txt', 'gz'] }],
-    });
-    if (typeof selected === 'string' && selected) {
-      csvFilePath.value = selected;
+    const selected = await tauriBridge.fsPickFiles(
+      undefined,
+      'Pilih File CSV',
+      [{ name: 'CSV Data', extensions: ['csv', 'txt', 'gz'] }],
+      false
+    );
+    const file = selected[0];
+    if (file) {
+      csvFilePath.value = file;
       resetProgress();
-      await loadCsvPreview(selected);
+      await loadCsvPreview(file);
     }
   } catch (err: any) {
     dialogStore.showToast(`Gagal membuka dialog file: ${err?.message || err}`, 'error', 3000);

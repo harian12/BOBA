@@ -936,10 +936,18 @@ pub async fn fs_pick_folder(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct FileDialogFilter {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
 #[tauri::command]
 pub async fn fs_pick_files(
     default_path: Option<String>,
     title: Option<String>,
+    filters: Option<Vec<FileDialogFilter>>,
+    multiple: Option<bool>,
 ) -> Result<Vec<String>, String> {
     tokio::task::spawn_blocking(move || {
         let mut dlg = rfd::FileDialog::new();
@@ -953,6 +961,20 @@ pub async fn fs_pick_files(
             } else if let Some(parent) = p.parent().filter(|pp| pp.exists()) {
                 dlg = dlg.set_directory(parent);
             }
+        }
+        if let Some(ref filter_list) = filters {
+            for f in filter_list {
+                let exts: Vec<&str> = f.extensions.iter().map(|s| s.as_str()).collect();
+                if !exts.is_empty() {
+                    dlg = dlg.add_filter(&f.name, &exts);
+                }
+            }
+        }
+        if multiple == Some(false) {
+            return Ok(dlg
+                .pick_file()
+                .map(|p| vec![p.to_string_lossy().to_string()])
+                .unwrap_or_default());
         }
         Ok(dlg
             .pick_files()

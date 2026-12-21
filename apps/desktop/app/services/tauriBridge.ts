@@ -18,10 +18,17 @@ export const tauriBridge = {
     });
   },
 
-  async fsPickFiles(defaultPath?: string, title?: string): Promise<string[]> {
+  async fsPickFiles(
+    defaultPath?: string,
+    title?: string,
+    filters?: { name: string; extensions: string[] }[],
+    multiple?: boolean
+  ): Promise<string[]> {
     return await invoke('fs_pick_files', {
       defaultPath: defaultPath || null,
       title: title || null,
+      filters: filters && filters.length > 0 ? filters : null,
+      multiple: multiple ?? true,
     });
   },
 
