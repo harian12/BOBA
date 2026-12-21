@@ -228,9 +228,22 @@
         </label>
         <label class="col-span-2 flex items-start space-x-2 text-[11px] text-slate-300 bg-boba-950/60 border border-boba-800 rounded-lg p-2.5 cursor-pointer">
           <input v-model="bulkLoad" :disabled="importBusy" type="checkbox" class="mt-0.5" />
-          <div class="space-y-0.5">
+          <div class="space-y-0.5 flex-1">
             <span class="font-semibold text-sky-300">Mode Bulk Load (lebih cepat untuk data besar)</span>
             <p class="text-[10px] text-slate-400 leading-relaxed">{{ bulkLoadHint }}</p>
+            <div v-if="bulkLoad && canUseParallel" class="pt-1.5 flex items-center justify-between gap-2 border-t border-boba-800/60 mt-1.5" @click.stop>
+              <span class="text-[10px] text-slate-300 font-medium">Koneksi Paralel (worker):</span>
+              <select
+                v-model.number="parallelWorkers"
+                :disabled="importBusy"
+                class="bg-boba-900 border border-boba-700 rounded px-2 py-0.5 text-[11px] text-slate-100 focus:outline-none disabled:opacity-50"
+              >
+                <option :value="1">1 koneksi (default)</option>
+                <option :value="2">2 koneksi paralel</option>
+                <option :value="3">3 koneksi paralel</option>
+                <option :value="4">4 koneksi paralel</option>
+              </select>
+            </div>
           </div>
         </label>
       </div>
@@ -377,10 +390,19 @@ const targetTableName = ref('');
 const onErrorMode = ref<'stop' | 'skip'>('stop');
 const disableFk = ref(true);
 const bulkLoad = ref(true);
+const parallelWorkers = ref(1);
 
 const isPostgres = computed(() => {
   const e = (props.dbConfig?.engine || '').toLowerCase();
   return e === 'postgres' || e === 'postgresql';
+});
+
+const isSqlite = computed(() => (props.dbConfig?.engine || '').toLowerCase() === 'sqlite');
+
+const canUseParallel = computed(() => {
+  if (isSqlite.value) return false;
+  if (isPostgres.value && importMode.value === 'csv') return false;
+  return true;
 });
 
 const bulkLoadHint = computed(() => {
@@ -391,7 +413,7 @@ const bulkLoadHint = computed(() => {
   if (e === 'sqlite') {
     return 'SQLite mengaktifkan PRAGMA synchronous=NORMAL, cache_size 64 MB, temp_store=MEMORY, dan transaksi commit 64 MB.';
   }
-  return 'MySQL/MariaDB memakai batch 4 MB (hingga 10.000 baris/INSERT) dan commit per 64 MB. (Driver sqlx saat ini belum mendukung protokol LOAD DATA LOCAL INFILE.)';
+  return 'MySQL/MariaDB memakai batch dinamis sesuai @@max_allowed_packet (hingga 16 MB, hingga 10.000 baris/INSERT), skip SAVEPOINT di mode Berhenti, dan commit per 128 MB. (Driver sqlx saat ini belum mendukung protokol LOAD DATA LOCAL INFILE.)';
 });
 
 const importProgress = ref<DbImportProgressEvent | null>(null);
@@ -620,6 +642,7 @@ async function startImport(resume: boolean) {
       csvBatchRows: isCsv ? csvBatchRows.value : undefined,
       csvEmptyAsNull: isCsv ? csvEmptyAsNull.value : undefined,
       bulkLoad: bulkLoad.value,
+      parallelWorkers: bulkLoad.value && canUseParallel.value ? parallelWorkers.value : 1,
     });
   } catch (err: any) {
     importStarting.value = false;

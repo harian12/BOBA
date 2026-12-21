@@ -23,11 +23,12 @@ const MAX_STATEMENT_BYTES: usize = 256 * 1024 * 1024;
 const CHANNEL_STATEMENTS: usize = 64;
 const BATCH_MAX_STATEMENTS: usize = 500;
 const BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DYNAMIC_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const BATCH_STATEMENT_MAX_BYTES: usize = 1024 * 1024;
 const COMMIT_EVERY_STATEMENTS: u64 = 200;
 const COMMIT_EVERY_BYTES: usize = 32 * 1024 * 1024;
 const BULK_COMMIT_EVERY_STATEMENTS: u64 = 500;
-const BULK_COMMIT_EVERY_BYTES: usize = 64 * 1024 * 1024;
+const BULK_COMMIT_EVERY_BYTES: usize = 128 * 1024 * 1024;
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -91,6 +92,9 @@ pub struct DbImportRequest {
     /// Enable bulk load mode (PG native COPY FROM STDIN for CSV, larger batches/commits, SQLite speed PRAGMAs).
     #[serde(default)]
     pub bulk_load: Option<bool>,
+    /// Number of parallel worker connections (1..=4) for bulk SQL/CSV imports on MySQL/MariaDB or PostgreSQL.
+    #[serde(default)]
+    pub parallel_workers: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -883,6 +887,7 @@ struct Exec<'a> {
     commit_every_stmts: u64,
     commit_every_bytes: usize,
     commit_every_batches: u64,
+    batch_max_bytes: usize,
     committed_off: u64,
     committed_snap: Snapshot,
     error_log_lines: u64,
@@ -1120,8 +1125,12 @@ impl<'a> Exec<'a> {
             joined.push_str(";\n");
         }
         self.begin().await?;
-        let sp_ok = self.try_savepoint("boba_batch").await?;
-        if !sp_ok {
+        let sp_ok = if self.skip_errors {
+            self.try_savepoint("boba_batch").await?
+        } else {
+            false
+        };
+        if self.skip_errors && !sp_ok {
             self.commit().await?;
             self.begin().await?;
         }
@@ -1140,7 +1149,22 @@ impl<'a> Exec<'a> {
                 }
                 Ok(())
             }
-            Err(_) => {
+            Err(e) => {
+                if !self.skip_errors {
+                    let first_idx = self.prog.stmts.load(Ordering::Relaxed)
+                        + self.prog.failed.load(Ordering::Relaxed)
+                        + 1;
+                    let first_sql = batch.first().map(|s| s.sql.as_str()).unwrap_or("");
+                    let msg = format!(
+                        "Batch mulai statement #{} ({} statement) gagal: {} | {}",
+                        first_idx,
+                        batch.len(),
+                        e,
+                        preview(first_sql)
+                    );
+                    self.rollback_quiet().await;
+                    return Err(Outcome::SqlError { msg, offset: self.committed_off });
+                }
                 // Roll back only this batch, then replay one by one to isolate offending statements.
                 if sp_ok {
                     self.rollback_to_savepoint("boba_batch").await?;
@@ -1256,6 +1280,39 @@ impl<'a> Exec<'a> {
     }
 }
 
+async fn query_mysql_max_packet(conn: &mut Conn) -> Option<usize> {
+    let c = match conn {
+        Conn::My(c) => c,
+        _ => return None,
+    };
+    let res = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        sqlx::query_scalar::<_, u64>("SELECT CAST(@@max_allowed_packet AS UNSIGNED)")
+            .fetch_one(c),
+    )
+    .await;
+    match res {
+        Ok(Ok(v)) if v > 0 => Some(v.min(usize::MAX as u64) as usize),
+        _ => None,
+    }
+}
+
+fn effective_batch_max_bytes(base: usize, max_packet: Option<usize>, bulk_load: bool) -> usize {
+    match max_packet {
+        Some(mp) if mp > 0 => {
+            // Leave headroom for MySQL packet framing and multi-statement wrapper.
+            let safe = (mp.saturating_mul(3) / 4).min(MAX_DYNAMIC_BATCH_BYTES);
+            let target = if bulk_load {
+                safe
+            } else {
+                safe.min(base)
+            };
+            target.max(1024 * 1024)
+        }
+        _ => base,
+    }
+}
+
 async fn attempt_once(
     resolver: &ConfigResolver,
     req: &DbImportRequest,
@@ -1279,7 +1336,7 @@ async fn attempt_once(
             offset: resume,
         };
     }
-    let conn = match connect(&cfg, &req.selected_db).await {
+    let mut conn = match connect(&cfg, &req.selected_db).await {
         Ok(c) => c,
         Err(e) => return Outcome::ConnError { msg: e, offset: resume },
     };
@@ -1288,6 +1345,22 @@ async fn attempt_once(
     let skip_errors = req.on_error.as_deref() == Some("skip");
     let bulk_load = req.bulk_load.unwrap_or(false);
     let use_pg_copy = is_csv && bulk_load && dialect == Dialect::Postgres;
+    let requested_workers = req.parallel_workers.unwrap_or(1).clamp(1, 4) as usize;
+    let use_parallel =
+        requested_workers > 1 && bulk_load && dialect != Dialect::Sqlite && !use_pg_copy;
+
+    let max_packet = if dialect == Dialect::MySql {
+        query_mysql_max_packet(&mut conn).await
+    } else {
+        None
+    };
+    let sql_batch_max_bytes = effective_batch_max_bytes(BATCH_MAX_BYTES, max_packet, bulk_load);
+    let csv_base_bytes = if bulk_load {
+        CSV_BULK_BATCH_MAX_BYTES
+    } else {
+        CSV_BATCH_MAX_BYTES
+    };
+    let csv_batch_max_bytes = effective_batch_max_bytes(csv_base_bytes, max_packet, bulk_load);
 
     prog.file_pos.store(0, Ordering::Relaxed);
     let mut sql_rx = None;
@@ -1300,6 +1373,7 @@ async fn attempt_once(
             dialect,
             skip_errors,
             bulk_load,
+            csv_batch_max_bytes,
             use_pg_copy,
             prog.file_pos.clone(),
         ) {
@@ -1346,6 +1420,7 @@ async fn attempt_once(
         commit_every_stmts,
         commit_every_bytes,
         commit_every_batches,
+        batch_max_bytes: sql_batch_max_bytes,
         committed_off: resume,
         committed_snap: prog.committed_snapshot(),
         error_log_lines: 0,
@@ -1376,6 +1451,77 @@ async fn attempt_once(
         }
     }
 
+    if use_parallel {
+        let mut extra_conns: Vec<Conn> = Vec::with_capacity(requested_workers - 1);
+        for _ in 1..requested_workers {
+            if stop.load(Ordering::SeqCst) != STOP_NONE {
+                break;
+            }
+            match connect(&cfg, &req.selected_db).await {
+                Ok(mut c) => {
+                    if req.disable_fk_checks {
+                        let init = match dialect {
+                            Dialect::MySql => "SET FOREIGN_KEY_CHECKS=0, UNIQUE_CHECKS=0",
+                            Dialect::Postgres => "SET session_replication_role = replica",
+                            Dialect::Sqlite => "PRAGMA foreign_keys = OFF",
+                        };
+                        if tokio::time::timeout(CONNECT_TIMEOUT, c.exec(init))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_none()
+                        {
+                            break;
+                        }
+                    }
+                    extra_conns.push(c);
+                }
+                Err(_) => {
+                    // Server may have limited max_connections; proceed with workers we opened.
+                    break;
+                }
+            }
+        }
+        if !extra_conns.is_empty() {
+            let mut conns = Vec::with_capacity(1 + extra_conns.len());
+            conns.push(ex.conn);
+            conns.extend(extra_conns);
+            let res = if let Some(mut rx) = csv_rx {
+                drive_csv_parallel(
+                    conns,
+                    dialect,
+                    stop,
+                    prog,
+                    skip_errors,
+                    resume,
+                    &mut rx,
+                )
+                .await
+            } else if let Some(mut rx) = sql_rx {
+                drive_sql_parallel(
+                    conns,
+                    dialect,
+                    stop,
+                    prog,
+                    skip_errors,
+                    resume,
+                    sql_batch_max_bytes,
+                    &mut rx,
+                )
+                .await
+            } else {
+                Err(Outcome::Fatal {
+                    msg: "Reader import tidak tersedia".to_string(),
+                    offset: resume,
+                })
+            };
+            return match res {
+                Ok(()) => Outcome::Completed,
+                Err(o) => o,
+            };
+        }
+    }
+
     let drive_res = if let Some(mut rx) = csv_rx {
         drive_csv(&mut ex, &mut rx, pg_copy_meta.as_ref()).await
     } else if let Some(mut rx) = sql_rx {
@@ -1394,6 +1540,827 @@ async fn attempt_once(
             o
         }
     }
+}
+
+struct Watermark {
+    next_seq: u64,
+    next_commit_seq: u64,
+    committed_off: u64,
+    done: std::collections::BTreeMap<u64, u64>,
+}
+
+impl Watermark {
+    fn new(start_offset: u64) -> Self {
+        Self {
+            next_seq: 0,
+            next_commit_seq: 0,
+            committed_off: start_offset,
+            done: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq += 1;
+        s
+    }
+
+    /// Marks `seq` as durably committed at `end_offset`. Returns `Some(new_offset)`
+    /// when the contiguous committed watermark advances.
+    fn mark_done(&mut self, seq: u64, end_offset: u64) -> Option<u64> {
+        self.done.insert(seq, end_offset);
+        let mut advanced = false;
+        while let Some(off) = self.done.remove(&self.next_commit_seq) {
+            if off > self.committed_off {
+                self.committed_off = off;
+                advanced = true;
+            }
+            self.next_commit_seq += 1;
+        }
+        if advanced {
+            Some(self.committed_off)
+        } else {
+            None
+        }
+    }
+
+    fn advance_barrier(&mut self, end_offset: u64) {
+        self.done.clear();
+        self.next_commit_seq = self.next_seq;
+        if end_offset > self.committed_off {
+            self.committed_off = end_offset;
+        }
+    }
+}
+
+struct SharedErrorLog {
+    path: String,
+    lines: u64,
+}
+
+impl SharedErrorLog {
+    fn write(&mut self, idx: u64, sql: &str, err: &str) {
+        if self.lines >= MAX_ERROR_LOG_LINES {
+            return;
+        }
+        self.lines += 1;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let _ = writeln!(
+                f,
+                "#{} | {} | {}",
+                idx,
+                err.replace(['\r', '\n'], " "),
+                preview(sql)
+            );
+        }
+    }
+}
+
+async fn exec_on_worker(
+    conn: &mut Conn,
+    sql: &str,
+    stop: &AtomicU8,
+    fallback_off: u64,
+) -> Result<Result<u64, sqlx::Error>, Outcome> {
+    let started = Instant::now();
+    let fut = conn.exec(sql);
+    tokio::pin!(fut);
+    loop {
+        if stop.load(Ordering::SeqCst) != STOP_NONE {
+            return Err(Outcome::Stopped {
+                cancel: stop.load(Ordering::SeqCst) == STOP_CANCEL,
+                offset: fallback_off,
+            });
+        }
+        if started.elapsed() >= STATEMENT_TIMEOUT {
+            return Err(Outcome::ConnError {
+                msg: format!(
+                    "Timeout {} detik saat menjalankan statement | {}",
+                    STATEMENT_TIMEOUT.as_secs(),
+                    preview(sql)
+                ),
+                offset: fallback_off,
+            });
+        }
+        match tokio::time::timeout(STOP_POLL, &mut fut).await {
+            Ok(Ok(n)) => return Ok(Ok(n)),
+            Ok(Err(e)) => {
+                if is_conn_error(&e) {
+                    return Err(Outcome::ConnError {
+                        msg: format!("{} | {}", e, preview(sql)),
+                        offset: fallback_off,
+                    });
+                }
+                return Ok(Err(e));
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+enum ParallelWorkerCmd {
+    SqlBatch {
+        seq: u64,
+        batch: Vec<Stmt>,
+        end_offset: u64,
+    },
+    CsvBatch {
+        seq: u64,
+        batch: CsvBatch,
+    },
+    Single {
+        sql: String,
+    },
+}
+
+enum ParallelWorkerDone {
+    Ok { worker_id: usize, seq: u64, end_offset: u64 },
+    BarrierOk { worker_id: usize },
+    Err { err: Outcome },
+}
+
+fn handle_parallel_done(
+    done: ParallelWorkerDone,
+    watermark: &mut Watermark,
+    committed_off_shared: &AtomicU64,
+    free_workers: &mut std::collections::VecDeque<usize>,
+    in_flight: &mut usize,
+    prog: &Progress,
+) -> Result<(), Outcome> {
+    match done {
+        ParallelWorkerDone::Ok {
+            worker_id,
+            seq,
+            end_offset,
+        } => {
+            *in_flight = in_flight.saturating_sub(1);
+            free_workers.push_back(worker_id);
+            if let Some(new_off) = watermark.mark_done(seq, end_offset) {
+                committed_off_shared.store(new_off, Ordering::Relaxed);
+                prog.mark_committed(new_off, prog.snapshot());
+            }
+            prog.emit_tick(watermark.committed_off, 0, false);
+            Ok(())
+        }
+        ParallelWorkerDone::BarrierOk { worker_id } => {
+            *in_flight = in_flight.saturating_sub(1);
+            free_workers.push_back(worker_id);
+            Ok(())
+        }
+        ParallelWorkerDone::Err { err } => {
+            *in_flight = in_flight.saturating_sub(1);
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_sql_parallel(
+    conns: Vec<Conn>,
+    _dialect: Dialect,
+    stop: &AtomicU8,
+    prog: &Progress,
+    skip_errors: bool,
+    resume: u64,
+    batch_max_bytes: usize,
+    rx: &mut mpsc::Receiver<ReaderMsg>,
+) -> Result<(), Outcome> {
+    let worker_count = conns.len();
+    let mut watermark = Watermark::new(resume);
+    let committed_off_shared = Arc::new(AtomicU64::new(resume));
+    let err_log = Arc::new(Mutex::new(SharedErrorLog {
+        path: prog.error_log.clone(),
+        lines: 0,
+    }));
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<ParallelWorkerDone>();
+    let mut worker_txs = Vec::with_capacity(worker_count);
+    let mut free_workers: std::collections::VecDeque<usize> = (0..worker_count).collect();
+    let mut in_flight: usize = 0;
+
+    let mut worker_futures = Vec::with_capacity(worker_count);
+    for (worker_id, mut conn) in conns.into_iter().enumerate() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ParallelWorkerCmd>(2);
+        worker_txs.push(cmd_tx);
+        let done_tx = done_tx.clone();
+        let err_log = err_log.clone();
+        let committed_off_shared = committed_off_shared.clone();
+        worker_futures.push(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let cur_off = committed_off_shared.load(Ordering::Relaxed);
+                match cmd {
+                    ParallelWorkerCmd::Single { sql } => {
+                        match exec_on_worker(&mut conn, &sql, stop, cur_off).await {
+                            Ok(Ok(n)) => {
+                                prog.rows.fetch_add(n, Ordering::Relaxed);
+                                prog.stmts.fetch_add(1, Ordering::Relaxed);
+                                let _ = done_tx.send(ParallelWorkerDone::BarrierOk { worker_id });
+                            }
+                            Ok(Err(e)) => {
+                                if skip_errors {
+                                    let idx = prog.stmts.load(Ordering::Relaxed)
+                                        + prog.failed.load(Ordering::Relaxed)
+                                        + 1;
+                                    prog.failed.fetch_add(1, Ordering::Relaxed);
+                                    err_log.lock().write(idx, &sql, &e.to_string());
+                                    let _ = done_tx.send(ParallelWorkerDone::BarrierOk { worker_id });
+                                } else {
+                                    let _ = done_tx.send(ParallelWorkerDone::Err {
+                                        err: Outcome::SqlError {
+                                            msg: format!("{} | {}", e, preview(&sql)),
+                                            offset: cur_off,
+                                        },
+                                    });
+                                    break;
+                                }
+                            }
+                            Err(o) => {
+                                let _ = done_tx.send(ParallelWorkerDone::Err { err: o });
+                                break;
+                            }
+                        }
+                    }
+                    ParallelWorkerCmd::SqlBatch {
+                        seq,
+                        batch,
+                        end_offset,
+                    } => {
+                        let joined_len: usize = batch.iter().map(|s| s.sql.len() + 2).sum();
+                        let mut joined = String::with_capacity(joined_len);
+                        for s in &batch {
+                            joined.push_str(&s.sql);
+                            joined.push_str(";\n");
+                        }
+                        match exec_on_worker(&mut conn, &joined, stop, cur_off).await {
+                            Ok(Ok(n)) => {
+                                prog.rows.fetch_add(n, Ordering::Relaxed);
+                                prog.stmts.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                                let _ = done_tx.send(ParallelWorkerDone::Ok {
+                                    worker_id,
+                                    seq,
+                                    end_offset,
+                                });
+                            }
+                            Ok(Err(e)) => {
+                                if !skip_errors {
+                                    let first_idx = prog.stmts.load(Ordering::Relaxed)
+                                        + prog.failed.load(Ordering::Relaxed)
+                                        + 1;
+                                    let first_sql =
+                                        batch.first().map(|s| s.sql.as_str()).unwrap_or("");
+                                    let _ = done_tx.send(ParallelWorkerDone::Err {
+                                        err: Outcome::SqlError {
+                                            msg: format!(
+                                                "Batch paralel mulai statement #{} ({} statement) gagal: {} | {}",
+                                                first_idx,
+                                                batch.len(),
+                                                e,
+                                                preview(first_sql)
+                                            ),
+                                            offset: cur_off,
+                                        },
+                                    });
+                                    break;
+                                }
+                                let mut fatal = None;
+                                for s in &batch {
+                                    match exec_on_worker(&mut conn, &s.sql, stop, cur_off).await {
+                                        Ok(Ok(n)) => {
+                                            prog.rows.fetch_add(n, Ordering::Relaxed);
+                                            prog.stmts.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Ok(Err(se)) => {
+                                            let idx = prog.stmts.load(Ordering::Relaxed)
+                                                + prog.failed.load(Ordering::Relaxed)
+                                                + 1;
+                                            prog.failed.fetch_add(1, Ordering::Relaxed);
+                                            err_log.lock().write(idx, &s.sql, &se.to_string());
+                                        }
+                                        Err(o) => {
+                                            fatal = Some(o);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(o) = fatal {
+                                    let _ = done_tx.send(ParallelWorkerDone::Err { err: o });
+                                    break;
+                                }
+                                let _ = done_tx.send(ParallelWorkerDone::Ok {
+                                    worker_id,
+                                    seq,
+                                    end_offset,
+                                });
+                            }
+                            Err(o) => {
+                                let _ = done_tx.send(ParallelWorkerDone::Err { err: o });
+                                break;
+                            }
+                        }
+                    }
+                    ParallelWorkerCmd::CsvBatch { .. } => {}
+                }
+            }
+        });
+    }
+    drop(done_tx);
+
+    let coord = async move {
+        let mut carry: Option<ReaderMsg> = None;
+        loop {
+            while let Ok(done) = done_rx.try_recv() {
+                handle_parallel_done(
+                    done,
+                    &mut watermark,
+                    &committed_off_shared,
+                    &mut free_workers,
+                    &mut in_flight,
+                    prog,
+                )?;
+            }
+
+            let sig = stop.load(Ordering::SeqCst);
+            if sig != STOP_NONE {
+                while in_flight > 0 {
+                    match done_rx.recv().await {
+                        Some(done) => {
+                            let _ = handle_parallel_done(
+                                done,
+                                &mut watermark,
+                                &committed_off_shared,
+                                &mut free_workers,
+                                &mut in_flight,
+                                prog,
+                            );
+                        }
+                        None => break,
+                    }
+                }
+                return Err(Outcome::Stopped {
+                    cancel: sig == STOP_CANCEL,
+                    offset: watermark.committed_off,
+                });
+            }
+
+            let msg = match carry.take() {
+                Some(m) => m,
+                None => match tokio::time::timeout(STOP_POLL, rx.recv()).await {
+                    Ok(Some(m)) => m,
+                    Ok(None) => {
+                        return Err(Outcome::Fatal {
+                            msg: "Pembaca file berhenti tiba-tiba".to_string(),
+                            offset: watermark.committed_off,
+                        });
+                    }
+                    Err(_) => {
+                        prog.emit_tick(watermark.committed_off, 0, false);
+                        continue;
+                    }
+                },
+            };
+
+            match msg {
+                ReaderMsg::Eof => {
+                    while in_flight > 0 {
+                        match done_rx.recv().await {
+                            Some(done) => {
+                                handle_parallel_done(
+                                    done,
+                                    &mut watermark,
+                                    &committed_off_shared,
+                                    &mut free_workers,
+                                    &mut in_flight,
+                                    prog,
+                                )?;
+                            }
+                            None => break,
+                        }
+                    }
+                    return Ok(());
+                }
+                ReaderMsg::Err(e) => {
+                    while in_flight > 0 {
+                        if let Some(done) = done_rx.recv().await {
+                            let _ = handle_parallel_done(
+                                done,
+                                &mut watermark,
+                                &committed_off_shared,
+                                &mut free_workers,
+                                &mut in_flight,
+                                prog,
+                            );
+                        } else {
+                            break;
+                        }
+                    }
+                    return Err(Outcome::Fatal {
+                        msg: e,
+                        offset: watermark.committed_off,
+                    });
+                }
+                ReaderMsg::Stmt(first) => {
+                    if is_batchable_insert(&first.sql) {
+                        let mut batch: Vec<Stmt> = Vec::new();
+                        let mut bytes = first.sql.len();
+                        let mut end_offset = first.end_offset;
+                        batch.push(first);
+                        while batch.len() < BATCH_MAX_STATEMENTS && bytes < batch_max_bytes {
+                            match rx.try_recv() {
+                                Ok(ReaderMsg::Stmt(s)) if is_batchable_insert(&s.sql) => {
+                                    let next_len = s.sql.len() + 2;
+                                    if bytes + next_len > batch_max_bytes {
+                                        carry = Some(ReaderMsg::Stmt(s));
+                                        break;
+                                    }
+                                    bytes += next_len;
+                                    end_offset = s.end_offset;
+                                    batch.push(s);
+                                }
+                                Ok(other) => {
+                                    carry = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+
+                        while free_workers.is_empty() {
+                            if stop.load(Ordering::SeqCst) != STOP_NONE {
+                                break;
+                            }
+                            match tokio::time::timeout(STOP_POLL, done_rx.recv()).await {
+                                Ok(Some(done)) => {
+                                    handle_parallel_done(
+                                        done,
+                                        &mut watermark,
+                                        &committed_off_shared,
+                                        &mut free_workers,
+                                        &mut in_flight,
+                                        prog,
+                                    )?;
+                                }
+                                Ok(None) => {
+                                    return Err(Outcome::Fatal {
+                                        msg: "Worker paralel berhenti tiba-tiba".to_string(),
+                                        offset: watermark.committed_off,
+                                    });
+                                }
+                                Err(_) => prog.emit_tick(watermark.committed_off, 0, false),
+                            }
+                        }
+
+                        if let Some(wid) = free_workers.pop_front() {
+                            let seq = watermark.alloc_seq();
+                            in_flight += 1;
+                            if worker_txs[wid]
+                                .send(ParallelWorkerCmd::SqlBatch {
+                                    seq,
+                                    batch,
+                                    end_offset,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Err(Outcome::ConnError {
+                                    msg: "Koneksi worker paralel terputus".to_string(),
+                                    offset: watermark.committed_off,
+                                });
+                            }
+                        }
+                    } else {
+                        // Barrier: wait for all in-flight batches to commit before running non-INSERT SQL.
+                        while in_flight > 0 {
+                            match done_rx.recv().await {
+                                Some(done) => {
+                                    handle_parallel_done(
+                                        done,
+                                        &mut watermark,
+                                        &committed_off_shared,
+                                        &mut free_workers,
+                                        &mut in_flight,
+                                        prog,
+                                    )?;
+                                }
+                                None => break,
+                            }
+                        }
+                        let kw = first_keyword(&first.sql);
+                        if matches!(
+                            kw.as_str(),
+                            "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "END"
+                        ) {
+                            watermark.advance_barrier(first.end_offset);
+                            committed_off_shared.store(watermark.committed_off, Ordering::Relaxed);
+                            prog.mark_committed(watermark.committed_off, prog.snapshot());
+                            continue;
+                        }
+                        let targets: Vec<usize> = if matches!(kw.as_str(), "SET" | "USE") {
+                            (0..worker_count).collect()
+                        } else {
+                            vec![0]
+                        };
+                        for wid in targets {
+                            if let Some(pos) = free_workers.iter().position(|&id| id == wid) {
+                                free_workers.remove(pos);
+                            }
+                            in_flight += 1;
+                            if worker_txs[wid]
+                                .send(ParallelWorkerCmd::Single {
+                                    sql: first.sql.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Err(Outcome::ConnError {
+                                    msg: "Koneksi worker paralel terputus".to_string(),
+                                    offset: watermark.committed_off,
+                                });
+                            }
+                        }
+                        while in_flight > 0 {
+                            match done_rx.recv().await {
+                                Some(done) => {
+                                    handle_parallel_done(
+                                        done,
+                                        &mut watermark,
+                                        &committed_off_shared,
+                                        &mut free_workers,
+                                        &mut in_flight,
+                                        prog,
+                                    )?;
+                                }
+                                None => break,
+                            }
+                        }
+                        watermark.advance_barrier(first.end_offset);
+                        committed_off_shared.store(watermark.committed_off, Ordering::Relaxed);
+                        prog.mark_committed(watermark.committed_off, prog.snapshot());
+                        prog.emit_tick(watermark.committed_off, 0, false);
+                    }
+                }
+            }
+        }
+    };
+
+    let (coord_res, _) = tokio::join!(
+        coord,
+        futures_util::future::join_all(worker_futures)
+    );
+    coord_res
+}
+
+async fn drive_csv_parallel(
+    conns: Vec<Conn>,
+    _dialect: Dialect,
+    stop: &AtomicU8,
+    prog: &Progress,
+    skip_errors: bool,
+    resume: u64,
+    rx: &mut mpsc::Receiver<CsvReaderMsg>,
+) -> Result<(), Outcome> {
+    let worker_count = conns.len();
+    let mut watermark = Watermark::new(resume);
+    let committed_off_shared = Arc::new(AtomicU64::new(resume));
+    let err_log = Arc::new(Mutex::new(SharedErrorLog {
+        path: prog.error_log.clone(),
+        lines: 0,
+    }));
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<ParallelWorkerDone>();
+    let mut worker_txs = Vec::with_capacity(worker_count);
+    let mut free_workers: std::collections::VecDeque<usize> = (0..worker_count).collect();
+    let mut in_flight: usize = 0;
+
+    let mut worker_futures = Vec::with_capacity(worker_count);
+    for (worker_id, mut conn) in conns.into_iter().enumerate() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ParallelWorkerCmd>(2);
+        worker_txs.push(cmd_tx);
+        let done_tx = done_tx.clone();
+        let err_log = err_log.clone();
+        let committed_off_shared = committed_off_shared.clone();
+        worker_futures.push(async move {
+            let mut one_sql = String::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                let cur_off = committed_off_shared.load(Ordering::Relaxed);
+                if let ParallelWorkerCmd::CsvBatch { seq, batch } = cmd {
+                    match exec_on_worker(&mut conn, &batch.sql, stop, cur_off).await {
+                        Ok(Ok(n)) => {
+                            let affected = if n > 0 { n } else { batch.row_count };
+                            prog.rows.fetch_add(affected, Ordering::Relaxed);
+                            prog.stmts.fetch_add(1, Ordering::Relaxed);
+                            let _ = done_tx.send(ParallelWorkerDone::Ok {
+                                worker_id,
+                                seq,
+                                end_offset: batch.end_offset,
+                            });
+                        }
+                        Ok(Err(e)) => {
+                            if skip_errors && !batch.row_ranges.is_empty() {
+                                let mut fatal = None;
+                                for &(row_num, tup_start, tup_end) in &batch.row_ranges {
+                                    one_sql.clear();
+                                    one_sql.push_str(&batch.insert_prefix);
+                                    one_sql.push_str(&batch.sql[tup_start..tup_end]);
+                                    match exec_on_worker(&mut conn, &one_sql, stop, cur_off).await {
+                                        Ok(Ok(n)) => {
+                                            prog.rows.fetch_add(if n > 0 { n } else { 1 }, Ordering::Relaxed);
+                                            prog.stmts.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Ok(Err(re)) => {
+                                            prog.failed.fetch_add(1, Ordering::Relaxed);
+                                            err_log.lock().write(row_num, &one_sql, &re.to_string());
+                                        }
+                                        Err(o) => {
+                                            fatal = Some(o);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(o) = fatal {
+                                    let _ = done_tx.send(ParallelWorkerDone::Err { err: o });
+                                    break;
+                                }
+                                let _ = done_tx.send(ParallelWorkerDone::Ok {
+                                    worker_id,
+                                    seq,
+                                    end_offset: batch.end_offset,
+                                });
+                            } else {
+                                let _ = done_tx.send(ParallelWorkerDone::Err {
+                                    err: Outcome::SqlError {
+                                        msg: format!(
+                                            "Batch CSV paralel ({} baris) gagal: {} | {}",
+                                            batch.row_count,
+                                            e,
+                                            preview(&batch.sql)
+                                        ),
+                                        offset: cur_off,
+                                    },
+                                });
+                                break;
+                            }
+                        }
+                        Err(o) => {
+                            let _ = done_tx.send(ParallelWorkerDone::Err { err: o });
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(done_tx);
+
+    let coord = async move {
+        loop {
+            while let Ok(done) = done_rx.try_recv() {
+                handle_parallel_done(
+                    done,
+                    &mut watermark,
+                    &committed_off_shared,
+                    &mut free_workers,
+                    &mut in_flight,
+                    prog,
+                )?;
+            }
+
+            let sig = stop.load(Ordering::SeqCst);
+            if sig != STOP_NONE {
+                while in_flight > 0 {
+                    match done_rx.recv().await {
+                        Some(done) => {
+                            let _ = handle_parallel_done(
+                                done,
+                                &mut watermark,
+                                &committed_off_shared,
+                                &mut free_workers,
+                                &mut in_flight,
+                                prog,
+                            );
+                        }
+                        None => break,
+                    }
+                }
+                return Err(Outcome::Stopped {
+                    cancel: sig == STOP_CANCEL,
+                    offset: watermark.committed_off,
+                });
+            }
+
+            let msg = match tokio::time::timeout(STOP_POLL, rx.recv()).await {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return Err(Outcome::Fatal {
+                        msg: "Pembaca CSV berhenti tiba-tiba".to_string(),
+                        offset: watermark.committed_off,
+                    });
+                }
+                Err(_) => {
+                    prog.emit_tick(watermark.committed_off, 0, false);
+                    continue;
+                }
+            };
+
+            match msg {
+                CsvReaderMsg::Eof => {
+                    while in_flight > 0 {
+                        match done_rx.recv().await {
+                            Some(done) => {
+                                handle_parallel_done(
+                                    done,
+                                    &mut watermark,
+                                    &committed_off_shared,
+                                    &mut free_workers,
+                                    &mut in_flight,
+                                    prog,
+                                )?;
+                            }
+                            None => break,
+                        }
+                    }
+                    return Ok(());
+                }
+                CsvReaderMsg::Err(e) => {
+                    while in_flight > 0 {
+                        if let Some(done) = done_rx.recv().await {
+                            let _ = handle_parallel_done(
+                                done,
+                                &mut watermark,
+                                &committed_off_shared,
+                                &mut free_workers,
+                                &mut in_flight,
+                                prog,
+                            );
+                        } else {
+                            break;
+                        }
+                    }
+                    return Err(Outcome::Fatal {
+                        msg: e,
+                        offset: watermark.committed_off,
+                    });
+                }
+                CsvReaderMsg::SkippedRow { row_num, err, snippet } => {
+                    prog.failed.fetch_add(1, Ordering::Relaxed);
+                    err_log.lock().write(row_num, &snippet, &err);
+                }
+                CsvReaderMsg::PgCopy(_) => {
+                    return Err(Outcome::Fatal {
+                        msg: "Mode COPY PostgreSQL tidak memakai worker paralel".to_string(),
+                        offset: watermark.committed_off,
+                    });
+                }
+                CsvReaderMsg::Batch(batch) => {
+                    while free_workers.is_empty() {
+                        if stop.load(Ordering::SeqCst) != STOP_NONE {
+                            break;
+                        }
+                        match tokio::time::timeout(STOP_POLL, done_rx.recv()).await {
+                            Ok(Some(done)) => {
+                                handle_parallel_done(
+                                    done,
+                                    &mut watermark,
+                                    &committed_off_shared,
+                                    &mut free_workers,
+                                    &mut in_flight,
+                                    prog,
+                                )?;
+                            }
+                            Ok(None) => {
+                                return Err(Outcome::Fatal {
+                                    msg: "Worker paralel CSV berhenti tiba-tiba".to_string(),
+                                    offset: watermark.committed_off,
+                                });
+                            }
+                            Err(_) => prog.emit_tick(watermark.committed_off, 0, false),
+                        }
+                    }
+                    if let Some(wid) = free_workers.pop_front() {
+                        let seq = watermark.alloc_seq();
+                        in_flight += 1;
+                        if worker_txs[wid]
+                            .send(ParallelWorkerCmd::CsvBatch { seq, batch })
+                            .await
+                            .is_err()
+                        {
+                            return Err(Outcome::ConnError {
+                                msg: "Koneksi worker paralel CSV terputus".to_string(),
+                                offset: watermark.committed_off,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let (coord_res, _) = tokio::join!(
+        coord,
+        futures_util::future::join_all(worker_futures)
+    );
+    coord_res
 }
 
 async fn drive(ex: &mut Exec<'_>, rx: &mut mpsc::Receiver<ReaderMsg>) -> Result<(), Outcome> {
@@ -1436,11 +2403,11 @@ async fn drive(ex: &mut Exec<'_>, rx: &mut mpsc::Receiver<ReaderMsg>) -> Result<
                 if is_batchable_insert(&first.sql) {
                     let mut bytes = first.sql.len();
                     batch.push(first);
-                    while batch.len() < BATCH_MAX_STATEMENTS && bytes < BATCH_MAX_BYTES {
+                    while batch.len() < BATCH_MAX_STATEMENTS && bytes < ex.batch_max_bytes {
                         match rx.try_recv() {
                             Ok(ReaderMsg::Stmt(s)) if is_batchable_insert(&s.sql) => {
                                 let next_len = s.sql.len() + 2;
-                                if bytes + next_len > BATCH_MAX_BYTES {
+                                if bytes + next_len > ex.batch_max_bytes {
                                     carry = Some(ReaderMsg::Stmt(s));
                                     break;
                                 }
@@ -2227,6 +3194,7 @@ fn spawn_csv_reader(
     dialect: Dialect,
     skip_errors: bool,
     bulk_load: bool,
+    batch_max_bytes: usize,
     use_pg_copy: bool,
     pos: Arc<AtomicU64>,
 ) -> Result<(mpsc::Receiver<CsvReaderMsg>, Option<PgCopyMeta>), String> {
@@ -2248,11 +3216,6 @@ fn spawn_csv_reader(
         .csv_batch_rows
         .unwrap_or(default_rows)
         .clamp(100, 10_000);
-    let batch_max_bytes = if bulk_load {
-        CSV_BULK_BATCH_MAX_BYTES
-    } else {
-        CSV_BATCH_MAX_BYTES
-    };
     let empty_as_null = req.csv_empty_as_null.unwrap_or(true);
     let path = req.file_path.clone();
 
@@ -2868,6 +3831,7 @@ mod tests {
             csv_batch_rows: None,
             csv_empty_as_null: None,
             bulk_load: None,
+            parallel_workers: None,
         };
         run_import(resolver, req, stop, cb).await;
         let v = events.lock().clone();
@@ -3007,6 +3971,7 @@ mod tests {
             csv_batch_rows: Some(100),
             csv_empty_as_null: Some(true),
             bulk_load: None,
+            parallel_workers: None,
         };
         run_import(resolver, req, Arc::new(AtomicU8::new(STOP_NONE)), cb).await;
         let last = events.lock().last().cloned().unwrap();
@@ -3151,6 +4116,7 @@ mod tests {
             csv_batch_rows: None,
             csv_empty_as_null: None,
             bulk_load: Some(true),
+            parallel_workers: None,
         };
         run_import(resolver, req, Arc::new(AtomicU8::new(STOP_NONE)), cb).await;
         let last = events.lock().last().cloned().unwrap();
@@ -3226,6 +4192,7 @@ mod tests {
             csv_batch_rows: Some(100),
             csv_empty_as_null: Some(true),
             bulk_load: Some(true),
+            parallel_workers: None,
         };
         run_import(resolver, req, Arc::new(AtomicU8::new(STOP_NONE)), cb).await;
         let last = events.lock().last().cloned().unwrap();
@@ -3237,5 +4204,35 @@ mod tests {
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(format!("{}.import-errors.log", file.to_string_lossy()));
+    }
+
+    #[test]
+    fn effective_batch_max_bytes_scales_safely_with_max_packet() {
+        let mb = 1024 * 1024;
+        assert_eq!(effective_batch_max_bytes(4 * mb, None, true), 4 * mb);
+        assert_eq!(effective_batch_max_bytes(4 * mb, Some(4 * mb), true), 3 * mb);
+        assert_eq!(effective_batch_max_bytes(4 * mb, Some(16 * mb), true), 12 * mb);
+        assert_eq!(effective_batch_max_bytes(4 * mb, Some(64 * mb), true), 16 * mb);
+        assert_eq!(effective_batch_max_bytes(4 * mb, Some(64 * mb), false), 4 * mb);
+        assert_eq!(effective_batch_max_bytes(2 * mb, Some(4 * mb), false), 2 * mb);
+        assert_eq!(effective_batch_max_bytes(4 * mb, Some(512 * 1024), true), mb);
+    }
+
+    #[test]
+    fn watermark_advances_only_on_contiguous_completion() {
+        let mut wm = Watermark::new(100);
+        let s0 = wm.alloc_seq();
+        let s1 = wm.alloc_seq();
+        let s2 = wm.alloc_seq();
+        assert_eq!(wm.mark_done(s1, 300), None);
+        assert_eq!(wm.committed_off, 100);
+        assert_eq!(wm.mark_done(s2, 500), None);
+        assert_eq!(wm.committed_off, 100);
+        assert_eq!(wm.mark_done(s0, 200), Some(500));
+        assert_eq!(wm.committed_off, 500);
+        wm.advance_barrier(650);
+        assert_eq!(wm.committed_off, 650);
+        let s3 = wm.alloc_seq();
+        assert_eq!(wm.mark_done(s3, 800), Some(800));
     }
 }

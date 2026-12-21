@@ -210,6 +210,7 @@ export interface DbImportRequest {
   csvBatchRows?: number;
   csvEmptyAsNull?: boolean;
   bulkLoad?: boolean;
+  parallelWorkers?: number;
 }
 
 export interface CsvImportPreview {
