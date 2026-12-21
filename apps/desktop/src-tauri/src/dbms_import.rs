@@ -1718,6 +1718,18 @@ fn handle_parallel_done(
     }
 }
 
+fn build_parallel_sql_batch(batch: &[Stmt]) -> String {
+    let joined_len: usize = batch.iter().map(|s| s.sql.len() + 2).sum();
+    let mut joined = String::with_capacity(joined_len + 16);
+    joined.push_str("BEGIN;\n");
+    for s in batch {
+        joined.push_str(&s.sql);
+        joined.push_str(";\n");
+    }
+    joined.push_str("COMMIT;\n");
+    joined
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_sql_parallel(
     conns: Vec<Conn>,
@@ -1788,12 +1800,7 @@ async fn drive_sql_parallel(
                         batch,
                         end_offset,
                     } => {
-                        let joined_len: usize = batch.iter().map(|s| s.sql.len() + 2).sum();
-                        let mut joined = String::with_capacity(joined_len);
-                        for s in &batch {
-                            joined.push_str(&s.sql);
-                            joined.push_str(";\n");
-                        }
+                        let joined = build_parallel_sql_batch(&batch);
                         match exec_on_worker(&mut conn, &joined, stop, cur_off).await {
                             Ok(Ok(n)) => {
                                 prog.rows.fetch_add(n, Ordering::Relaxed);
@@ -1805,6 +1812,11 @@ async fn drive_sql_parallel(
                                 });
                             }
                             Ok(Err(e)) => {
+                                let _ = tokio::time::timeout(
+                                    CONNECT_TIMEOUT,
+                                    conn.exec("ROLLBACK"),
+                                )
+                                .await;
                                 if !skip_errors {
                                     let first_idx = prog.stmts.load(Ordering::Relaxed)
                                         + prog.failed.load(Ordering::Relaxed)
@@ -4234,5 +4246,18 @@ mod tests {
         assert_eq!(wm.committed_off, 650);
         let s3 = wm.alloc_seq();
         assert_eq!(wm.mark_done(s3, 800), Some(800));
+    }
+
+    #[test]
+    fn build_parallel_sql_batch_wraps_transaction() {
+        let batch = vec![
+            Stmt { sql: "INSERT INTO t VALUES (1)".into(), end_offset: 25 },
+            Stmt { sql: "INSERT INTO t VALUES (2)".into(), end_offset: 50 },
+        ];
+        let sql = build_parallel_sql_batch(&batch);
+        assert_eq!(
+            sql,
+            "BEGIN;\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\nCOMMIT;\n"
+        );
     }
 }
