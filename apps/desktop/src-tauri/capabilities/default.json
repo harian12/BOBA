@@ -6,7 +6,8 @@
     "main",
     "monitoring-*",
     "installer-*",
-    "dbdump-*"
+    "dbdump-*",
+    "dbimport-*"
   ],
   "permissions": [
     "core:default",

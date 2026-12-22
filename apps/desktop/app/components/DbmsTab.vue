@@ -267,8 +267,6 @@
               'group flex items-center space-x-1.5 px-3 py-1 text-xs font-mono rounded-t-md cursor-pointer border-t-2 transition mr-1 max-w-[190px]',
               activeQueryTabId === qTab.id
                 ? 'bg-[#121724] text-sky-300 border-t-sky-500 font-bold'
-                : isTabExecuting(qTab.id)
-                ? 'bg-sky-950/30 text-sky-200 border-t-sky-400/70'
                 : 'text-slate-400 hover:bg-boba-850 hover:text-slate-200 border-t-transparent'
             ]"
             :title="`${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
@@ -277,7 +275,10 @@
             <Icon
               v-if="isTabExecuting(qTab.id)"
               icon="lucide:loader-2"
-              class="w-3 h-3 text-sky-400 animate-spin shrink-0"
+              :class="[
+                'w-3 h-3 animate-spin shrink-0',
+                activeQueryTabId === qTab.id ? 'text-sky-400' : 'text-amber-400/80'
+              ]"
             />
             <svg v-else-if="qTab.tableName" class="w-3 h-3 text-sky-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18M9 3v18M3 4a1 1 0 011-1h16a1 1 0 011 1v16a1 1 0 01-1 1H4a1 1 0 01-1-1V4z" />
@@ -945,7 +946,7 @@
 
         <!-- VIEW 1: Interactive Data Table Grid -->
         <div v-if="activeViewTab === 'data'" class="flex-1 flex flex-col overflow-hidden bg-[#07090e] relative font-mono text-xs select-text">
-          <div class="flex-1 overflow-auto">
+          <div ref="gridScrollRef" @scroll.passive="onGridScroll" class="flex-1 overflow-auto">
             <table v-if="queryResult?.columns && queryResult.columns.length > 0" class="w-full text-left border-collapse">
               <thead class="bg-[#141a29] sticky top-0 z-10 border-b border-boba-800 shadow-sm text-slate-300">
                 <tr>
@@ -997,25 +998,30 @@
                 </tr>
               </thead>
               <tbody class="divide-y divide-boba-850">
-                <!-- Existing Saved Rows -->
+                <!-- Virtual Scroll Top Spacer -->
+                <tr v-if="virtualRange.topPad > 0" aria-hidden="true">
+                  <td :colspan="gridTotalColSpan" :style="{ height: `${virtualRange.topPad}px`, padding: '0', border: '0' }"></td>
+                </tr>
+
+                <!-- Existing Saved Rows (windowed virtual rendering for large result sets) -->
                 <tr
-                  v-for="({ row, origIdx: rIdx }, displayIdx) in displayRowEntries"
+                  v-for="({ row, origIdx: rIdx }, localIdx) in visibleRowEntries"
                   :key="rIdx"
                   :class="[
-                    'hover:bg-boba-800/40 transition group',
-                    selectedRowIndices.includes(rIdx) ? 'bg-sky-950/50' : ''
+                    'h-[29px] hover:bg-boba-800/40 group',
+                    selectedRowSet.has(rIdx) ? 'bg-sky-950/50' : ''
                   ]"
                 >
                   <td class="px-2 py-1 border-r border-boba-850 text-center select-none">
                     <input
                       type="checkbox"
-                      :checked="selectedRowIndices.includes(rIdx)"
+                      :checked="selectedRowSet.has(rIdx)"
                       @change="toggleSelectRow(rIdx)"
                       class="rounded border-slate-700 bg-boba-950 text-sky-500 focus:ring-0 cursor-pointer"
                     />
                   </td>
                   <td class="px-2 py-1 text-[10px] text-slate-600 border-r border-boba-850 text-center select-none">
-                    {{ (currentPage - 1) * pageSize + displayIdx + 1 }}
+                    {{ (currentPage - 1) * pageSize + virtualRange.start + localIdx + 1 }}
                   </td>
                   <td
                     v-for="(val, cIdx) in row"
@@ -1024,15 +1030,12 @@
                     @contextmenu.prevent.stop="openCellContextMenu($event, rIdx, cIdx, row, val)"
                     :style="queryResult.columns[cIdx] && columnWidths[queryResult.columns[cIdx]] ? { maxWidth: `${columnWidths[queryResult.columns[cIdx]]}px`, width: `${columnWidths[queryResult.columns[cIdx]]}px` } : {}"
                     :class="[
-                      'px-3 py-1 border-r border-boba-850 text-slate-300 whitespace-nowrap max-w-xs truncate cursor-pointer transition-colors relative',
+                      'px-3 py-1 border-r border-boba-850 text-slate-300 whitespace-nowrap max-w-xs truncate cursor-pointer relative',
                       editingCell?.rIdx === rIdx && editingCell?.cIdx === cIdx
                         ? 'p-0.5 bg-sky-950 ring-1 ring-sky-400'
-                        : (isCellPending(rIdx, cIdx) ? 'bg-amber-950/80 text-amber-200 border-amber-600/70 font-semibold ring-1 ring-amber-500/50' : 'hover:bg-sky-950/40'),
-                      justUpdatedCell === `${rIdx}_${cIdx}`
-                        ? 'bg-emerald-950/80 text-emerald-200 ring-1 ring-emerald-400'
-                        : ''
+                        : (isCellPending(rIdx, cIdx) ? 'bg-amber-950/80 text-amber-200 border-amber-600/70 font-semibold ring-1 ring-amber-500/50' : 'hover:bg-sky-950/40')
                     ]"
-                    :title="isCellPending(rIdx, cIdx) ? `Perubahan belum disimpan (Sebelumnya: ${pendingEdits[`${rIdx}_${cIdx}`]?.oldVal})` : (typeof val === 'object' ? JSON.stringify(val) : String(val))"
+                    :title="isCellPending(rIdx, cIdx) ? `Perubahan belum disimpan (Sebelumnya: ${pendingEdits[`${rIdx}_${cIdx}`]?.oldVal})` : (typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val))"
                   >
                     <!-- Indicator dot for pending edits -->
                     <span
@@ -1065,37 +1068,42 @@
                     </template>
                   </td>
                   <td class="px-2 py-1 text-center select-none whitespace-nowrap">
-                    <div class="opacity-0 group-hover:opacity-100 flex items-center justify-center space-x-1.5 transition">
+                    <div class="opacity-0 group-hover:opacity-100 flex items-center justify-center space-x-1.5">
                       <button
                         @click="copyRowAsJson(row)"
                         title="Salin 1 Baris Lengkap ke Clipboard (JSON)"
-                        class="p-1 hover:bg-sky-900/60 rounded text-slate-400 hover:text-sky-300 transition text-[11px]"
+                        class="p-1 hover:bg-sky-900/60 rounded text-slate-400 hover:text-sky-300 text-[11px]"
                       >
-                        <Icon icon="lucide:file-json" class="w-3.5 h-3.5" />
+                        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="M10 12a1 1 0 0 0-1 1v1a1 1 0 0 1-1 1 1 1 0 0 1 1 1v1a1 1 0 0 0 1 1"/><path d="M14 18a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1 1 1 0 0 1-1-1v-1a1 1 0 0 0-1-1"/></svg>
                       </button>
                       <button
                         @click="cloneRow(row)"
                         title="Clone / Duplikat Baris ke Baris Baru"
-                        class="p-1 hover:bg-sky-900/60 rounded text-sky-400 hover:text-sky-200 transition text-xs"
+                        class="p-1 hover:bg-sky-900/60 rounded text-sky-400 hover:text-sky-200 text-xs"
                       >
-                        <Icon icon="lucide:copy" class="w-3.5 h-3.5" />
+                        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
                       </button>
                       <button
                         @click="openEditRowModal(row)"
                         title="Edit baris data (Modal)"
-                        class="p-1 hover:bg-amber-900/60 rounded text-amber-400 hover:text-amber-200 transition text-xs"
+                        class="p-1 hover:bg-amber-900/60 rounded text-amber-400 hover:text-amber-200 text-xs"
                       >
-                        <Icon icon="lucide:edit-3" class="w-3.5 h-3.5" />
+                        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                       </button>
                       <button
                         @click="handleDeleteRow(row)"
                         title="Hapus baris data"
-                        class="p-1 hover:bg-rose-900/60 rounded text-rose-400 hover:text-rose-200 transition text-xs"
+                        class="p-1 hover:bg-rose-900/60 rounded text-rose-400 hover:text-rose-200 text-xs"
                       >
-                        <Icon icon="lucide:trash-2" class="w-3.5 h-3.5" />
+                        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
                       </button>
                     </div>
                   </td>
+                </tr>
+
+                <!-- Virtual Scroll Bottom Spacer -->
+                <tr v-if="virtualRange.bottomPad > 0" aria-hidden="true">
+                  <td :colspan="gridTotalColSpan" :style="{ height: `${virtualRange.bottomPad}px`, padding: '0', border: '0' }"></td>
                 </tr>
 
                 <!-- Draft Pending Insert / Cloned Rows -->
@@ -1181,7 +1189,7 @@
 
           <!-- Data Grid Pagination Footer with Total Records Counter -->
           <div
-            v-if="queryResult?.columns && queryResult.columns.length > 0 && activeViewTab === 'data'"
+            v-if="activeViewTab === 'data' && ((queryResult?.columns && queryResult.columns.length > 0) || Boolean(activeTable))"
             class="px-3 py-1.5 bg-[#121724] border-t border-boba-800 flex items-center justify-between text-xs shrink-0 select-none font-mono"
           >
             <div class="flex items-center space-x-3 text-slate-300">
@@ -2768,7 +2776,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, markRaw } from 'vue';
 import { Icon } from '@iconify/vue';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { useDialogStore } from '../stores/dialogStore.js';
@@ -3499,11 +3507,12 @@ const hasTabularResults = computed(() => {
 const gridSearchQuery = ref('');
 
 const selectedRowIndices = ref<number[]>([]);
+const selectedRowSet = computed(() => new Set(selectedRowIndices.value));
 
 const isAllSelected = computed(() => {
   const entries = displayRowEntries.value;
   if (!entries || entries.length === 0) return false;
-  const selectedSet = new Set(selectedRowIndices.value);
+  const selectedSet = selectedRowSet.value;
   return entries.every(e => selectedSet.has(e.origIdx));
 });
 
@@ -3669,6 +3678,91 @@ const displayRowEntries = computed<{ row: any[]; origIdx: number }[]>(() => {
 
 const displayRows = computed(() => displayRowEntries.value.map(e => e.row));
 
+// Windowed virtual scrolling for smooth large grid rendering & instant tab switches
+const GRID_ROW_HEIGHT = 29;
+const GRID_OVERSCAN = 12;
+const GRID_VIRTUALIZE_THRESHOLD = 60;
+const gridScrollRef = ref<HTMLElement | null>(null);
+const gridScrollTop = ref(0);
+const gridViewportHeight = ref(600);
+let gridScrollRafId: number | null = null;
+let gridResizeObserver: ResizeObserver | null = null;
+
+function resetGridScroll() {
+  gridScrollTop.value = 0;
+  if (gridScrollRef.value) {
+    gridScrollRef.value.scrollTop = 0;
+  }
+}
+
+function onGridScroll(e: Event) {
+  const el = e.target as HTMLElement;
+  if (gridScrollRafId !== null) return;
+  gridScrollRafId = requestAnimationFrame(() => {
+    gridScrollRafId = null;
+    gridScrollTop.value = el.scrollTop;
+  });
+}
+
+watch(gridScrollRef, (el) => {
+  if (gridResizeObserver) {
+    gridResizeObserver.disconnect();
+    gridResizeObserver = null;
+  }
+  if (!el) return;
+  gridViewportHeight.value = el.clientHeight || 600;
+  if (typeof ResizeObserver !== 'undefined') {
+    gridResizeObserver = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect?.height;
+      if (h && h > 0) {
+        gridViewportHeight.value = h;
+      }
+    });
+    gridResizeObserver.observe(el);
+  }
+});
+
+watch([activeQueryTabId, gridSearchQuery, () => currentPage.value], () => {
+  resetGridScroll();
+});
+
+watch(
+  () => displayRowEntries.value.length,
+  (len) => {
+    const maxScroll = Math.max(0, len * GRID_ROW_HEIGHT - gridViewportHeight.value);
+    if (gridScrollTop.value > maxScroll) {
+      resetGridScroll();
+    }
+  }
+);
+
+const isGridVirtualized = computed(() => displayRowEntries.value.length > GRID_VIRTUALIZE_THRESHOLD);
+
+const virtualRange = computed(() => {
+  const total = displayRowEntries.value.length;
+  if (!isGridVirtualized.value) {
+    return { start: 0, end: total, topPad: 0, bottomPad: 0 };
+  }
+  const visibleCount = Math.max(10, Math.ceil(gridViewportHeight.value / GRID_ROW_HEIGHT));
+  const start = Math.max(0, Math.floor(gridScrollTop.value / GRID_ROW_HEIGHT) - GRID_OVERSCAN);
+  const end = Math.min(total, start + visibleCount + GRID_OVERSCAN * 2);
+  return {
+    start,
+    end,
+    topPad: start * GRID_ROW_HEIGHT,
+    bottomPad: Math.max(0, (total - end) * GRID_ROW_HEIGHT),
+  };
+});
+
+const visibleRowEntries = computed(() => {
+  const entries = displayRowEntries.value;
+  if (!isGridVirtualized.value) return entries;
+  const { start, end } = virtualRange.value;
+  return entries.slice(start, end);
+});
+
+const gridTotalColSpan = computed(() => (queryResult.value?.columns?.length ?? 0) + 3);
+
 const lastExecutionTime = computed({
   get: () => activeQueryTab.value?.lastExecutionTime ?? null,
   set: (val: number | null) => {
@@ -3796,10 +3890,18 @@ function addNewQueryTab(
   const title = customTitle || `SQL ${queryTabs.value.length + 1}`;
   const newTab = createDefaultTab(newId, title, customText || '', tableName, targetTable, showEditor);
   queryTabs.value.push(newTab);
-  selectedRowIndices.value = [];
-  editingCell.value = null;
-  gridSearchQuery.value = '';
+  if (selectedRowIndices.value.length > 0) selectedRowIndices.value = [];
+  if (editingCell.value !== null) editingCell.value = null;
+  if (editingTabId.value !== null) editingTabId.value = null;
+  if (gridSearchQuery.value !== '') gridSearchQuery.value = '';
+  if (explainResult.value) {
+    explainResult.value = null;
+    explainTabId.value = null;
+  }
+  pageInput.value = '1';
   activeQueryTabId.value = newId;
+  resetGridScroll();
+  scrollQueryTabIntoView(newId);
   return newTab;
 }
 
@@ -3812,23 +3914,28 @@ function scrollQueryTabIntoView(tabId: string) {
     const el = Array.from(bar.querySelectorAll<HTMLElement>('[data-query-tab-id]')).find(
       node => node.dataset.queryTabId === tabId
     );
-    el?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    el?.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
   });
 }
 
 function selectQueryTab(qTab: SubQueryTab) {
   if (activeQueryTabId.value !== qTab.id) {
-    selectedRowIndices.value = [];
-    editingCell.value = null;
-    gridSearchQuery.value = '';
+    if (selectedRowIndices.value.length > 0) selectedRowIndices.value = [];
+    if (editingCell.value !== null) editingCell.value = null;
+    if (editingTabId.value !== null) editingTabId.value = null;
+    if (gridSearchQuery.value !== '') gridSearchQuery.value = '';
     if (explainResult.value && explainTabId.value !== qTab.id) {
       explainResult.value = null;
       explainTabId.value = null;
     }
+    activeQueryTabId.value = qTab.id;
+    resetGridScroll();
   }
-  activeQueryTabId.value = qTab.id;
-  pageInput.value = String(qTab.currentPage ?? 1);
-  if (qTab.tableName && schemaOverview.value?.tables) {
+  const nextPageStr = String(qTab.currentPage ?? 1);
+  if (pageInput.value !== nextPageStr) {
+    pageInput.value = nextPageStr;
+  }
+  if (qTab.tableName && qTab.activeTable?.name !== qTab.tableName && schemaOverview.value?.tables) {
     const target = schemaOverview.value.tables.find(t => t.name === qTab.tableName);
     if (target) qTab.activeTable = target;
   }
@@ -3839,6 +3946,9 @@ function closeQueryTab(id: string) {
   // Closing a tab intentionally does NOT cancel the running query on the server.
   delete queryReqSeqByTab[id];
   delete countReqSeqByTab[id];
+  if (editingTabId.value === id) {
+    editingTabId.value = null;
+  }
   if (id in activeQueryIdsByTab.value) {
     const copy = { ...activeQueryIdsByTab.value };
     delete copy[id];
@@ -3858,7 +3968,13 @@ function closeQueryTab(id: string) {
   }
   if (queryTabs.value.length <= 1) {
     queryTabs.value = [createDefaultTab('qtab_1', 'SQL 1', '')];
+    selectedRowIndices.value = [];
+    editingCell.value = null;
+    editingTabId.value = null;
+    gridSearchQuery.value = '';
+    pageInput.value = '1';
     activeQueryTabId.value = 'qtab_1';
+    resetGridScroll();
     return;
   }
   const idx = queryTabs.value.findIndex(t => t.id === id);
@@ -3994,7 +4110,6 @@ const editingCell = ref<{
   originalVal: any;
 } | null>(null);
 
-const justUpdatedCell = ref<string | null>(null);
 const inlineInputRef = ref<HTMLInputElement[] | null>(null);
 
 // Cell Context Menu State
@@ -5308,18 +5423,19 @@ async function executeQuery(customQuery?: string, overrideTab?: SubQueryTab | nu
     if (queryReqSeqByTab[reqKey] !== reqId) return false;
     if (targetTabId && !queryTabs.value.some(t => t.id === targetTabId)) return false;
 
+    const rawResList = resList.map(r => markRaw(r));
     if (targetTab) {
-      targetTab.queryResults = resList;
-      targetTab.activeResultIndex = Math.max(0, resList.length - 1);
-      if (resList.length > 0) {
-        const totalTime = resList.reduce((acc, r) => acc + (r.execution_time_ms || 0), 0);
+      targetTab.queryResults = rawResList;
+      targetTab.activeResultIndex = Math.max(0, rawResList.length - 1);
+      if (rawResList.length > 0) {
+        const totalTime = rawResList.reduce((acc, r) => acc + (r.execution_time_ms || 0), 0);
         targetTab.lastExecutionTime = totalTime;
       }
     } else {
-      queryResults.value = resList;
-      activeResultIndex.value = Math.max(0, resList.length - 1);
-      if (resList.length > 0) {
-        const totalTime = resList.reduce((acc, r) => acc + (r.execution_time_ms || 0), 0);
+      queryResults.value = rawResList;
+      activeResultIndex.value = Math.max(0, rawResList.length - 1);
+      if (rawResList.length > 0) {
+        const totalTime = rawResList.reduce((acc, r) => acc + (r.execution_time_ms || 0), 0);
         lastExecutionTime.value = totalTime;
       }
     }
@@ -6604,6 +6720,14 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (gridScrollRafId !== null) {
+    cancelAnimationFrame(gridScrollRafId);
+    gridScrollRafId = null;
+  }
+  if (gridResizeObserver) {
+    gridResizeObserver.disconnect();
+    gridResizeObserver = null;
+  }
   if (activeResizeCleanup) {
     activeResizeCleanup();
   }
