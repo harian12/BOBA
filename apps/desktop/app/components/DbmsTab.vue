@@ -442,50 +442,74 @@
           </div>
         </div>
 
-        <!-- SQL Editor Textarea with Syntax Highlighting & IntelliSense Autocomplete -->
+        <!-- SQL Editor Textarea with Line Numbers, Syntax Highlighting & IntelliSense Autocomplete -->
         <div class="p-2 relative">
           <div
-            class="relative w-full rounded-lg border border-boba-800 bg-[#07090e] focus-within:border-sky-500/80 overflow-hidden"
+            class="relative flex w-full rounded-lg border border-boba-800 bg-[#07090e] focus-within:border-sky-500/80 overflow-hidden"
             :style="{ height: `${queryEditorHeight}px` }"
           >
-            <!-- Syntax Highlighting Backdrop -->
-            <pre
-              ref="sqlEditorHighlightRef"
+            <!-- Line Number Gutter -->
+            <div
+              ref="sqlEditorGutterRef"
               aria-hidden="true"
-              class="pointer-events-none absolute inset-0 overflow-auto p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words select-none m-0 border border-transparent text-slate-200 no-scrollbar"
-              v-html="highlightedQueryHtml"
-            ></pre>
+              class="relative shrink-0 overflow-hidden bg-[#0b0f18] border-r border-boba-800/80 border-y border-y-transparent py-3 px-2 text-right font-mono text-xs leading-[20px] text-slate-500/80 select-none"
+              :style="{ width: `${editorGutterWidthPx}px` }"
+            >
+              <div
+                class="pointer-events-none absolute left-0 right-0 bg-sky-500/10 border-r-2 border-sky-400/70"
+                :style="{ top: `${12 + (activeEditorLine - 1) * 20}px`, height: '20px' }"
+              ></div>
+              <pre class="relative m-0 p-0 pb-8 font-mono text-xs leading-[20px] text-slate-500/90 whitespace-pre">{{ editorLineNumbersText }}</pre>
+            </div>
 
-            <!-- Interactive Textarea -->
-            <textarea
-              ref="sqlEditorTextareaRef"
-              v-model="currentQueryText"
-              @input="handleEditorInput"
-              @keydown="handleEditorKeyDown"
-              @blur="handleEditorBlur"
-              @scroll="syncEditorScroll"
-              spellcheck="false"
-              autocomplete="off"
-              autocorrect="off"
-              autocapitalize="off"
-              placeholder="Ketik query SQL di sini (Gunakan Tab / Enter untuk autocomplete, Ctrl+Enter untuk eksekusi)..."
-              class="relative w-full h-full bg-transparent p-3 text-xs font-mono text-transparent caret-sky-400 placeholder-slate-600 focus:outline-none resize-none leading-relaxed whitespace-pre-wrap break-words selection:bg-sky-500/30 selection:text-transparent block border border-transparent"
-            ></textarea>
+            <!-- Code Area: Highlight Backdrop + Interactive Textarea -->
+            <div class="relative flex-1 min-w-0 h-full overflow-hidden">
+              <!-- Syntax Highlighting Backdrop -->
+              <pre
+                ref="sqlEditorHighlightRef"
+                aria-hidden="true"
+                class="pointer-events-none absolute inset-0 overflow-hidden p-3 pb-8 pr-8 font-mono text-xs leading-[20px] whitespace-pre select-none m-0 border border-transparent text-slate-200"
+                v-html="highlightedQueryHtml"
+              ></pre>
+
+              <!-- Interactive Textarea -->
+              <textarea
+                ref="sqlEditorTextareaRef"
+                v-model="currentQueryText"
+                @input="handleEditorInput"
+                @keydown="handleEditorKeyDown"
+                @keyup="updateActiveEditorLine"
+                @click="updateActiveEditorLine"
+                @focus="updateActiveEditorLine"
+                @select="updateActiveEditorLine"
+                @blur="handleEditorBlur"
+                @scroll="syncEditorScroll"
+                spellcheck="false"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                wrap="off"
+                placeholder="Ketik query SQL di sini (Ctrl+Space saran, Tab/Enter pilih, Ctrl+Enter eksekusi)..."
+                class="relative w-full h-full bg-transparent p-3 text-xs font-mono text-transparent caret-sky-400 placeholder-slate-600 focus:outline-none resize-none leading-[20px] whitespace-pre overflow-auto selection:bg-sky-500/30 selection:text-transparent block border border-transparent"
+              ></textarea>
+            </div>
           </div>
 
           <!-- Floating IntelliSense Suggestions Box (Positioned Below Cursor / Word) -->
           <div
+            ref="suggestionsBoxRef"
             v-if="showSuggestions && filteredSuggestions.length > 0"
-            class="absolute z-50 bg-[#121724] border border-sky-500/70 rounded-lg shadow-2xl overflow-hidden font-mono text-xs w-72 max-h-52 overflow-y-auto pointer-events-auto"
+            class="absolute z-50 bg-[#121724] border border-sky-500/70 rounded-lg shadow-2xl overflow-hidden font-mono text-xs w-80 max-h-56 overflow-y-auto pointer-events-auto"
             :style="{ top: `${suggestionPos.top}px`, left: `${suggestionPos.left}px` }"
           >
-            <div class="px-2 py-1 bg-[#0b0e17] border-b border-boba-800 text-[10px] text-slate-400 font-sans flex items-center justify-between">
+            <div class="sticky top-0 z-10 px-2 py-1 bg-[#0b0e17] border-b border-boba-800 text-[10px] text-slate-400 font-sans flex items-center justify-between">
               <span>Saran IntelliSense (Tab / Enter)</span>
-              <span class="text-[9px] text-slate-500">Esc tutup</span>
+              <span class="text-[9px] text-slate-500">Ctrl+Space · Esc</span>
             </div>
             <div
               v-for="(sug, sIdx) in filteredSuggestions"
-              :key="sug.value + sug.type"
+              :key="sug.value + ':' + sug.type"
+              :data-suggestion-idx="sIdx"
               @mousedown.prevent="insertSuggestion(sug)"
               :class="[
                 'px-2.5 py-1.5 flex items-center justify-between cursor-pointer select-none transition border-b border-boba-850 last:border-b-0',
@@ -494,8 +518,8 @@
             >
               <div class="flex items-center space-x-2 truncate mr-2">
                 <Icon
-                  :icon="sug.type === 'table' ? 'lucide:table' : (sug.type === 'column' ? 'lucide:columns' : 'lucide:zap')"
-                  :class="['w-3.5 h-3.5 shrink-0', sug.type === 'table' ? 'text-sky-400' : (sug.type === 'column' ? 'text-amber-400' : 'text-purple-400')]"
+                  :icon="sug.type === 'table' ? 'lucide:table' : (sug.type === 'column' ? 'lucide:columns' : (sug.type === 'function' ? 'lucide:sigma' : 'lucide:zap'))"
+                  :class="['w-3.5 h-3.5 shrink-0', activeSuggestionIndex === sIdx ? 'text-white' : (sug.type === 'table' ? 'text-sky-400' : (sug.type === 'column' ? 'text-amber-400' : (sug.type === 'function' ? 'text-emerald-400' : 'text-purple-400')))]"
                 />
                 <span class="truncate">{{ sug.value }}</span>
               </div>
@@ -1353,7 +1377,7 @@
           </div>
 
           <!-- SUB-VIEW 1: Kolom -->
-          <div v-if="structSubTab === 'columns'" class="flex-1 overflow-auto p-3">
+          <div ref="structColumnsScrollRef" v-if="structSubTab === 'columns'" @scroll.passive="onAuxViewScroll('structureColumns', $event)" class="flex-1 overflow-auto p-3">
             <table v-if="activeTable?.columns && activeTable.columns.length > 0" class="w-full text-left border-collapse border border-boba-800">
               <thead class="bg-[#141a29] border-b border-boba-800 text-slate-300 select-none">
                 <tr>
@@ -1478,7 +1502,7 @@
           </div>
 
           <!-- SUB-VIEW 2: Indexes & Keys -->
-          <div v-else-if="structSubTab === 'indexes'" class="flex-1 overflow-auto p-3">
+          <div ref="structIndexesScrollRef" v-else-if="structSubTab === 'indexes'" @scroll.passive="onAuxViewScroll('structureIndexes', $event)" class="flex-1 overflow-auto p-3">
             <div v-if="loadingIndexes" class="py-12 text-center text-slate-500 text-xs font-mono">
               Memuat data indeks tabel...
             </div>
@@ -1535,7 +1559,7 @@
         </div>
 
         <!-- VIEW 3: Table DDL Script -->
-        <div v-else-if="activeViewTab === 'ddl'" class="flex-1 overflow-auto bg-[#07090e] p-3 font-mono text-xs select-text">
+        <div ref="ddlScrollRef" v-else-if="activeViewTab === 'ddl'" @scroll.passive="onAuxViewScroll('ddl', $event)" class="flex-1 overflow-auto bg-[#07090e] p-3 font-mono text-xs select-text">
           <div class="flex items-center justify-between mb-2">
             <span class="text-slate-400 font-sans text-xs font-semibold">Skrip DDL (Data Definition Language)</span>
             <button
@@ -2789,7 +2813,13 @@ import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
 import { useDbImportQueueStore } from '../stores/dbImportQueueStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
-import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery } from '../utils/dbmsSql.js';
+import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery, getSqlSuggestions, type SqlSuggestionItem } from '../utils/dbmsSql.js';
+import {
+  buildPersistedDbmsWorkspace,
+  loadDbmsWorkspace,
+  saveDbmsWorkspaceNow,
+  scheduleDbmsWorkspaceSave,
+} from '../utils/dbmsWorkspace.js';
 import DataImporterModal from './DataImporterModal.vue';
 import DatabaseDumpModal from './DatabaseDumpModal.vue';
 import ProcesslistModal from './ProcesslistModal.vue';
@@ -3687,24 +3717,183 @@ const GRID_ROW_HEIGHT = 29;
 const GRID_OVERSCAN = 12;
 const GRID_VIRTUALIZE_THRESHOLD = 60;
 const gridScrollRef = ref<HTMLElement | null>(null);
+const structColumnsScrollRef = ref<HTMLElement | null>(null);
+const structIndexesScrollRef = ref<HTMLElement | null>(null);
+const ddlScrollRef = ref<HTMLElement | null>(null);
 const gridScrollTop = ref(0);
 const gridViewportHeight = ref(600);
 let gridScrollRafId: number | null = null;
 let gridResizeObserver: ResizeObserver | null = null;
 
+interface ScrollCoords {
+  top: number;
+  left: number;
+}
+
+interface TabScrollState {
+  grid: ScrollCoords;
+  editor: ScrollCoords;
+  structureColumns: ScrollCoords;
+  structureIndexes: ScrollCoords;
+  ddl: ScrollCoords;
+}
+
+type AuxScrollKey = 'structureColumns' | 'structureIndexes' | 'ddl';
+
+function createEmptyTabScrollState(): TabScrollState {
+  return {
+    grid: { top: 0, left: 0 },
+    editor: { top: 0, left: 0 },
+    structureColumns: { top: 0, left: 0 },
+    structureIndexes: { top: 0, left: 0 },
+    ddl: { top: 0, left: 0 },
+  };
+}
+
+const tabScrollStates = new Map<string, TabScrollState>();
+let isRestoringScroll = false;
+let scrollRestoreToken = 0;
+
+function ensureTabScrollState(tabId: string): TabScrollState {
+  let state = tabScrollStates.get(tabId);
+  if (!state) {
+    state = createEmptyTabScrollState();
+    tabScrollStates.set(tabId, state);
+  }
+  return state;
+}
+
+function getActiveTabScrollState(): TabScrollState | null {
+  const tabId = activeQueryTabId.value;
+  return tabId ? (tabScrollStates.get(tabId) ?? null) : null;
+}
+
+function saveTabScrollState(tabId: string | null | undefined) {
+  if (!tabId || isRestoringScroll) return;
+  if (!queryTabs.value.some(t => t.id === tabId)) return;
+  if (gridScrollRafId !== null) {
+    cancelAnimationFrame(gridScrollRafId);
+    gridScrollRafId = null;
+  }
+  const state = ensureTabScrollState(tabId);
+  if (gridScrollRef.value) {
+    state.grid.top = gridScrollRef.value.scrollTop;
+    state.grid.left = gridScrollRef.value.scrollLeft;
+  }
+  if (sqlEditorTextareaRef.value) {
+    state.editor.top = sqlEditorTextareaRef.value.scrollTop;
+    state.editor.left = sqlEditorTextareaRef.value.scrollLeft;
+  }
+  if (structColumnsScrollRef.value) {
+    state.structureColumns.top = structColumnsScrollRef.value.scrollTop;
+    state.structureColumns.left = structColumnsScrollRef.value.scrollLeft;
+  }
+  if (structIndexesScrollRef.value) {
+    state.structureIndexes.top = structIndexesScrollRef.value.scrollTop;
+    state.structureIndexes.left = structIndexesScrollRef.value.scrollLeft;
+  }
+  if (ddlScrollRef.value) {
+    state.ddl.top = ddlScrollRef.value.scrollTop;
+    state.ddl.left = ddlScrollRef.value.scrollLeft;
+  }
+}
+
+function applyAuxScrollEl(el: HTMLElement | null, key: AuxScrollKey) {
+  if (!el) return;
+  const coords = getActiveTabScrollState()?.[key];
+  el.scrollTop = coords?.top ?? 0;
+  el.scrollLeft = coords?.left ?? 0;
+}
+
+function applyEditorScrollEl(el: HTMLTextAreaElement | null) {
+  if (!el) return;
+  const coords = getActiveTabScrollState()?.editor;
+  el.scrollTop = coords?.top ?? 0;
+  el.scrollLeft = coords?.left ?? 0;
+  if (sqlEditorHighlightRef.value) {
+    sqlEditorHighlightRef.value.scrollTop = el.scrollTop;
+    sqlEditorHighlightRef.value.scrollLeft = el.scrollLeft;
+  }
+  if (sqlEditorGutterRef.value) {
+    sqlEditorGutterRef.value.scrollTop = el.scrollTop;
+  }
+}
+
+function applyGridScrollEl(el: HTMLElement | null) {
+  if (!el) return;
+  const coords = getActiveTabScrollState()?.grid;
+  const targetTop = coords?.top ?? 0;
+  const targetLeft = coords?.left ?? 0;
+  el.scrollTop = targetTop;
+  el.scrollLeft = targetLeft;
+  gridScrollTop.value = el.scrollTop;
+}
+
+function restoreTabScrollState(tabId: string) {
+  if (gridScrollRafId !== null) {
+    cancelAnimationFrame(gridScrollRafId);
+    gridScrollRafId = null;
+  }
+  const saved = tabScrollStates.get(tabId);
+  // Pre-seed virtual window scrollTop so rows render at the saved offset immediately on switch.
+  gridScrollTop.value = saved?.grid.top ?? 0;
+  const token = ++scrollRestoreToken;
+  isRestoringScroll = true;
+  nextTick(() => {
+    if (token !== scrollRestoreToken) return;
+    if (activeQueryTabId.value === tabId) {
+      applyGridScrollEl(gridScrollRef.value);
+      applyEditorScrollEl(sqlEditorTextareaRef.value);
+      applyAuxScrollEl(structColumnsScrollRef.value, 'structureColumns');
+      applyAuxScrollEl(structIndexesScrollRef.value, 'structureIndexes');
+      applyAuxScrollEl(ddlScrollRef.value, 'ddl');
+    }
+    isRestoringScroll = false;
+  });
+}
+
 function resetGridScroll() {
+  if (gridScrollRafId !== null) {
+    cancelAnimationFrame(gridScrollRafId);
+    gridScrollRafId = null;
+  }
   gridScrollTop.value = 0;
+  const tabId = activeQueryTabId.value;
+  if (tabId && tabScrollStates.has(tabId)) {
+    const state = tabScrollStates.get(tabId)!;
+    state.grid.top = 0;
+    state.grid.left = 0;
+  }
   if (gridScrollRef.value) {
     gridScrollRef.value.scrollTop = 0;
+    gridScrollRef.value.scrollLeft = 0;
   }
+}
+
+function onAuxViewScroll(key: AuxScrollKey, e: Event) {
+  if (isRestoringScroll) return;
+  const tabId = activeQueryTabId.value;
+  if (!tabId) return;
+  const el = e.target as HTMLElement;
+  const state = ensureTabScrollState(tabId);
+  state[key].top = el.scrollTop;
+  state[key].left = el.scrollLeft;
 }
 
 function onGridScroll(e: Event) {
   const el = e.target as HTMLElement;
+  const tabId = activeQueryTabId.value;
+  if (!isRestoringScroll && tabId) {
+    const state = ensureTabScrollState(tabId);
+    state.grid.top = el.scrollTop;
+    state.grid.left = el.scrollLeft;
+  }
   if (gridScrollRafId !== null) return;
   gridScrollRafId = requestAnimationFrame(() => {
     gridScrollRafId = null;
-    gridScrollTop.value = el.scrollTop;
+    if (gridScrollRef.value) {
+      gridScrollTop.value = gridScrollRef.value.scrollTop;
+    }
   });
 }
 
@@ -3724,6 +3913,42 @@ watch(gridScrollRef, (el) => {
     });
     gridResizeObserver.observe(el);
   }
+  // Restore saved scroll when the data grid remounts (e.g. returning from structure/ddl/erd view).
+  const tabId = activeQueryTabId.value;
+  const token = ++scrollRestoreToken;
+  isRestoringScroll = true;
+  gridScrollTop.value = tabScrollStates.get(tabId)?.grid.top ?? 0;
+  nextTick(() => {
+    if (token !== scrollRestoreToken) return;
+    if (activeQueryTabId.value === tabId) {
+      applyGridScrollEl(gridScrollRef.value);
+    }
+    isRestoringScroll = false;
+  });
+});
+
+watch(structColumnsScrollRef, (el) => {
+  if (!el) return;
+  const tabId = activeQueryTabId.value;
+  nextTick(() => {
+    if (activeQueryTabId.value === tabId) applyAuxScrollEl(structColumnsScrollRef.value, 'structureColumns');
+  });
+});
+
+watch(structIndexesScrollRef, (el) => {
+  if (!el) return;
+  const tabId = activeQueryTabId.value;
+  nextTick(() => {
+    if (activeQueryTabId.value === tabId) applyAuxScrollEl(structIndexesScrollRef.value, 'structureIndexes');
+  });
+});
+
+watch(ddlScrollRef, (el) => {
+  if (!el) return;
+  const tabId = activeQueryTabId.value;
+  nextTick(() => {
+    if (activeQueryTabId.value === tabId) applyAuxScrollEl(ddlScrollRef.value, 'ddl');
+  });
 });
 
 const isGridVirtualized = computed(() => displayRowEntries.value.length > GRID_VIRTUALIZE_THRESHOLD);
@@ -3776,14 +4001,24 @@ const currentPage = computed({
 
 const selectedGridCell = ref<{ rIdx: number; cIdx: number } | null>(null);
 
-watch([activeQueryTabId, gridSearchQuery, currentPage], () => {
-  selectedGridCell.value = null;
-  resetGridScroll();
-});
+watch(
+  [activeQueryTabId, gridSearchQuery, currentPage],
+  ([newTabId, newSearch, newPage], [oldTabId, oldSearch, oldPage]) => {
+    selectedGridCell.value = null;
+    if (newTabId !== oldTabId) {
+      restoreTabScrollState(newTabId);
+      return;
+    }
+    if (newSearch !== oldSearch || newPage !== oldPage) {
+      resetGridScroll();
+    }
+  }
+);
 
 watch(
   () => displayRowEntries.value.length,
   (len) => {
+    if (isRestoringScroll) return;
     const maxScroll = Math.max(0, len * GRID_ROW_HEIGHT - gridViewportHeight.value);
     if (gridScrollTop.value > maxScroll) {
       resetGridScroll();
@@ -3908,9 +4143,11 @@ function addNewQueryTab(
     explainResult.value = null;
     explainTabId.value = null;
   }
+  saveTabScrollState(activeQueryTabId.value);
+  if (showSuggestions.value) showSuggestions.value = false;
   pageInput.value = '1';
   activeQueryTabId.value = newId;
-  resetGridScroll();
+  tabScrollStates.set(newId, createEmptyTabScrollState());
   scrollQueryTabIntoView(newId);
   return newTab;
 }
@@ -3930,6 +4167,8 @@ function scrollQueryTabIntoView(tabId: string) {
 
 function selectQueryTab(qTab: SubQueryTab) {
   if (activeQueryTabId.value !== qTab.id) {
+    saveTabScrollState(activeQueryTabId.value);
+    if (showSuggestions.value) showSuggestions.value = false;
     if (selectedRowIndices.value.length > 0) selectedRowIndices.value = [];
     if (editingCell.value !== null) editingCell.value = null;
     if (editingTabId.value !== null) editingTabId.value = null;
@@ -3939,7 +4178,6 @@ function selectQueryTab(qTab: SubQueryTab) {
       explainTabId.value = null;
     }
     activeQueryTabId.value = qTab.id;
-    resetGridScroll();
   }
   const nextPageStr = String(qTab.currentPage ?? 1);
   if (pageInput.value !== nextPageStr) {
@@ -3949,11 +4187,13 @@ function selectQueryTab(qTab: SubQueryTab) {
     const target = schemaOverview.value.tables.find(t => t.name === qTab.tableName);
     if (target) qTab.activeTable = target;
   }
+  loadRestoredTableTabData(qTab);
   scrollQueryTabIntoView(qTab.id);
 }
 
 function closeQueryTab(id: string) {
   // Closing a tab intentionally does NOT cancel the running query on the server.
+  restoredPendingLoadTabIds.delete(id);
   delete queryReqSeqByTab[id];
   delete countReqSeqByTab[id];
   if (editingTabId.value === id) {
@@ -3977,6 +4217,8 @@ function closeQueryTab(id: string) {
     runningTabCounts.value = copy;
   }
   if (queryTabs.value.length <= 1) {
+    tabScrollStates.clear();
+    if (showSuggestions.value) showSuggestions.value = false;
     queryTabs.value = [createDefaultTab('qtab_1', 'SQL 1', '')];
     selectedRowIndices.value = [];
     editingCell.value = null;
@@ -3988,6 +4230,7 @@ function closeQueryTab(id: string) {
     return;
   }
   const idx = queryTabs.value.findIndex(t => t.id === id);
+  tabScrollStates.delete(id);
   queryTabs.value = queryTabs.value.filter(t => t.id !== id);
   if (activeQueryTabId.value === id) {
     const nextTab = queryTabs.value[Math.max(0, idx - 1)]!;
@@ -5080,7 +5323,13 @@ function handleSelectTable(tbl: DbTableMeta) {
   const existingTab = queryTabs.value.find(t => t.tableName === tbl.name || t.title === tbl.name);
   let targetTab: SubQueryTab;
   if (existingTab) {
-    activeQueryTabId.value = existingTab.id;
+    restoredPendingLoadTabIds.delete(existingTab.id);
+    if (activeQueryTabId.value !== existingTab.id) {
+      saveTabScrollState(activeQueryTabId.value);
+      if (showSuggestions.value) showSuggestions.value = false;
+      activeQueryTabId.value = existingTab.id;
+    }
+    pageInput.value = String(existingTab.currentPage ?? 1);
     existingTab.activeTable = tbl;
     if (!existingTab.tableName) existingTab.tableName = tbl.name;
     targetTab = existingTab;
@@ -5583,32 +5832,94 @@ function loadHistoryQuery(q: string) {
   executeQuery();
 }
 
-// IntelliSense Autocomplete State
-interface SuggestionItem {
-  value: string;
-  type: 'table' | 'column' | 'keyword';
-}
-
+// IntelliSense Autocomplete & Line Numbers State
 const showSuggestions = ref(false);
-const suggestionQuery = ref('');
+const suggestionAllowEmpty = ref(false);
+const suggestionTextBeforeCursor = ref('');
 const activeSuggestionIndex = ref(0);
-const suggestionPos = ref({ top: 38, left: 16 });
+const suggestionPos = ref({ top: 38, left: 56 });
+const activeEditorLine = ref(1);
 const sqlEditorTextareaRef = ref<HTMLTextAreaElement | null>(null);
 const sqlEditorHighlightRef = ref<HTMLPreElement | null>(null);
+const sqlEditorGutterRef = ref<HTMLElement | null>(null);
+const suggestionsBoxRef = ref<HTMLElement | null>(null);
 
 const highlightedQueryHtml = computed(() => {
   return highlightSql(currentQueryText.value);
 });
 
+const editorLineCount = computed(() => {
+  const text = currentQueryText.value;
+  if (!text) return 1;
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+});
+
+const editorGutterWidthPx = computed(() => {
+  const digits = String(editorLineCount.value).length;
+  return Math.max(42, digits * 8 + 20);
+});
+
+const editorLineNumbersText = computed(() => {
+  const total = editorLineCount.value;
+  const lines = new Array<string>(total);
+  for (let i = 0; i < total; i++) {
+    lines[i] = String(i + 1);
+  }
+  return lines.join('\n');
+});
+
+function updateActiveEditorLine() {
+  const textarea = sqlEditorTextareaRef.value;
+  if (!textarea) {
+    activeEditorLine.value = 1;
+    return;
+  }
+  const pos = textarea.selectionStart ?? 0;
+  const val = textarea.value;
+  let line = 1;
+  for (let i = 0; i < pos && i < val.length; i++) {
+    if (val.charCodeAt(i) === 10) line++;
+  }
+  activeEditorLine.value = line;
+}
+
 function syncEditorScroll() {
-  if (sqlEditorTextareaRef.value && sqlEditorHighlightRef.value) {
-    sqlEditorHighlightRef.value.scrollTop = sqlEditorTextareaRef.value.scrollTop;
-    sqlEditorHighlightRef.value.scrollLeft = sqlEditorTextareaRef.value.scrollLeft;
+  const textarea = sqlEditorTextareaRef.value;
+  if (!textarea) return;
+  if (sqlEditorHighlightRef.value) {
+    sqlEditorHighlightRef.value.scrollTop = textarea.scrollTop;
+    sqlEditorHighlightRef.value.scrollLeft = textarea.scrollLeft;
+  }
+  if (sqlEditorGutterRef.value) {
+    sqlEditorGutterRef.value.scrollTop = textarea.scrollTop;
+  }
+  if (!isRestoringScroll && activeQueryTabId.value) {
+    const state = ensureTabScrollState(activeQueryTabId.value);
+    state.editor.top = textarea.scrollTop;
+    state.editor.left = textarea.scrollLeft;
   }
 }
 
+watch(sqlEditorTextareaRef, (el) => {
+  if (!el) return;
+  const tabId = activeQueryTabId.value;
+  nextTick(() => {
+    if (activeQueryTabId.value === tabId) {
+      applyEditorScrollEl(sqlEditorTextareaRef.value);
+      updateActiveEditorLine();
+    }
+  });
+});
+
 watch(currentQueryText, () => {
-  nextTick(syncEditorScroll);
+  nextTick(() => {
+    syncEditorScroll();
+    updateActiveEditorLine();
+  });
 });
 
 function updateCursorPosition() {
@@ -5621,30 +5932,40 @@ function updateCursorPosition() {
   const currentLineIndex = lines.length - 1;
   const currentLineText = lines[currentLineIndex] ?? '';
 
-  // Font character metrics for monospace text-xs (12px, line-height 20px, p-3 = 12px)
-  const charWidth = 7.4;
+  // Match font-mono text-xs with leading-[20px] and p-3 (12px) plus outer p-2 (8px) + gutter width
+  const charWidth = 7.25;
   const lineHeight = 20;
-  const paddingLeft = 14;
-  const paddingTop = 14;
+  const outerPad = 8;
+  const editorPadLeft = 12;
+  const editorPadTop = 12;
 
-  const colIndex = Math.max(0, currentLineText.length - (suggestionQuery.value.length || 0));
-  const maxLeft = Math.max(16, textarea.clientWidth - 300);
-  const left = Math.min(maxLeft, Math.max(paddingLeft, paddingLeft + colIndex * charWidth));
-  const top = paddingTop + (currentLineIndex + 1) * lineHeight - textarea.scrollTop;
+  const tokenLen = currentLineText.match(/([a-zA-Z0-9_]+)$/)?.[1]?.length ?? 0;
+  const colIndex = Math.max(0, currentLineText.length - tokenLen);
+  const gutterW = editorGutterWidthPx.value;
+  const popupWidth = 320; // matches w-80
+  const maxLeft = Math.max(outerPad + gutterW + 4, outerPad + gutterW + textarea.clientWidth - popupWidth);
+  const rawLeft = outerPad + gutterW + editorPadLeft + colIndex * charWidth - textarea.scrollLeft;
+  const left = Math.min(maxLeft, Math.max(outerPad + gutterW + 4, rawLeft));
+  const top = outerPad + editorPadTop + (currentLineIndex + 1) * lineHeight - textarea.scrollTop + 4;
 
   suggestionPos.value = {
-    top: Math.max(32, top + 6),
-    left: Math.max(14, left)
+    top: Math.max(outerPad + 24, top),
+    left,
   };
 }
 
-const SQL_KEYWORDS = [
-  'SELECT', 'FROM', 'WHERE', 'INSERT INTO', 'UPDATE', 'DELETE FROM', 'JOIN',
-  'LEFT JOIN', 'RIGHT JOIN', 'INNER JOIN', 'ON', 'GROUP BY', 'ORDER BY',
-  'HAVING', 'LIMIT', 'OFFSET', 'DISTINCT', 'COUNT(*)', 'SUM()', 'AVG()',
-  'AND', 'OR', 'NOT', 'IN', 'LIKE', 'BETWEEN', 'IS NULL', 'IS NOT NULL',
-  'DESC', 'ASC', 'UNION ALL', 'CREATE TABLE', 'DROP TABLE', 'ALTER TABLE'
-];
+function scrollActiveSuggestionIntoView() {
+  nextTick(() => {
+    const box = suggestionsBoxRef.value;
+    if (!box) return;
+    const item = box.querySelector<HTMLElement>(`[data-suggestion-idx="${activeSuggestionIndex.value}"]`);
+    item?.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+const allKnownTableNames = computed<string[]>(() => {
+  return (schemaOverview.value?.tables || []).map(t => t.name);
+});
 
 const allKnownColumns = computed<string[]>(() => {
   const set = new Set<string>();
@@ -5654,45 +5975,27 @@ const allKnownColumns = computed<string[]>(() => {
   return Array.from(set);
 });
 
-const filteredSuggestions = computed<SuggestionItem[]>(() => {
-  const q = suggestionQuery.value.trim().toLowerCase();
-  if (!q) return [];
-  const results: SuggestionItem[] = [];
-
-  // 1. Table names
-  schemaOverview.value?.tables.forEach(t => {
-    if (t.name.toLowerCase().includes(q)) {
-      results.push({ value: t.name, type: 'table' });
-    }
+const filteredSuggestions = computed<SqlSuggestionItem[]>(() => {
+  if (!showSuggestions.value) return [];
+  return getSqlSuggestions({
+    textBeforeCursor: suggestionTextBeforeCursor.value,
+    engine: engine.value,
+    tables: allKnownTableNames.value,
+    columns: allKnownColumns.value,
+    allowEmpty: suggestionAllowEmpty.value,
+    limit: 15,
   });
-
-  // 2. Column names
-  allKnownColumns.value.forEach(c => {
-    if (c.toLowerCase().includes(q) && !results.some(r => r.value.toLowerCase() === c.toLowerCase())) {
-      results.push({ value: c, type: 'column' });
-    }
-  });
-
-  // 3. SQL Keywords
-  SQL_KEYWORDS.forEach(kw => {
-    if (kw.toLowerCase().startsWith(q) && !results.some(r => r.value.toLowerCase() === kw.toLowerCase())) {
-      results.push({ value: kw, type: 'keyword' });
-    }
-  });
-
-  return results.slice(0, 8);
 });
 
-function handleEditorInput() {
-  syncEditorScroll();
+function refreshSuggestions(allowEmpty = false) {
   const textarea = sqlEditorTextareaRef.value;
   if (!textarea) return;
   const cursor = textarea.selectionStart;
   const textBeforeCursor = textarea.value.slice(0, cursor);
-  const match = textBeforeCursor.match(/([a-zA-Z0-9_]+)$/);
-  const token = match?.[1];
-  if (token) {
-    suggestionQuery.value = token;
+  suggestionTextBeforeCursor.value = textBeforeCursor;
+  suggestionAllowEmpty.value = allowEmpty;
+  const hasToken = /([a-zA-Z0-9_]+)$/.test(textBeforeCursor);
+  if (hasToken || allowEmpty) {
     activeSuggestionIndex.value = 0;
     updateCursorPosition();
     showSuggestions.value = true;
@@ -5701,29 +6004,33 @@ function handleEditorInput() {
   }
 }
 
+function handleEditorInput() {
+  syncEditorScroll();
+  updateActiveEditorLine();
+  refreshSuggestions(false);
+}
+
 function handleEditorBlur() {
   setTimeout(() => {
     showSuggestions.value = false;
   }, 200);
 }
 
-function insertSuggestion(sug: SuggestionItem) {
+function insertSuggestion(sug: SqlSuggestionItem) {
   const textarea = sqlEditorTextareaRef.value;
   if (!textarea) return;
   const cursor = textarea.selectionStart;
-  const textBeforeCursor = textarea.value.slice(0, cursor);
   const textAfterCursor = textarea.value.slice(cursor);
-  const match = textBeforeCursor.match(/([a-zA-Z0-9_]+)$/);
-  const token = match?.[1];
-  if (token) {
-    const start = cursor - token.length;
-    const replacement = sug.value;
-    currentQueryText.value = textarea.value.slice(0, start) + replacement + textAfterCursor;
-    nextTick(() => {
-      textarea.selectionStart = textarea.selectionEnd = start + replacement.length;
-      textarea.focus();
-    });
-  }
+  const start = Math.max(0, Math.min(cursor, sug.replaceStart));
+  const replacement = sug.value;
+  const cursorOffset = replacement.endsWith('()') ? replacement.length - 1 : replacement.length;
+  currentQueryText.value = textarea.value.slice(0, start) + replacement + textAfterCursor;
+  nextTick(() => {
+    textarea.selectionStart = textarea.selectionEnd = start + cursorOffset;
+    textarea.focus();
+    updateActiveEditorLine();
+    syncEditorScroll();
+  });
   showSuggestions.value = false;
 }
 
@@ -5780,15 +6087,24 @@ function handleEditorKeyDown(e: KeyboardEvent) {
     return;
   }
 
+  if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
+    e.preventDefault();
+    e.stopPropagation();
+    refreshSuggestions(true);
+    return;
+  }
+
   if (showSuggestions.value && filteredSuggestions.value.length > 0) {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       activeSuggestionIndex.value = (activeSuggestionIndex.value + 1) % filteredSuggestions.value.length;
+      scrollActiveSuggestionIntoView();
       return;
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault();
       activeSuggestionIndex.value = (activeSuggestionIndex.value - 1 + filteredSuggestions.value.length) % filteredSuggestions.value.length;
+      scrollActiveSuggestionIntoView();
       return;
     }
     if (e.key === 'Tab' || (e.key === 'Enter' && !e.ctrlKey && !e.metaKey)) {
@@ -6842,6 +7158,191 @@ function handleWindowKeyDown(e: KeyboardEvent) {
   }
 }
 
+const restoredPendingLoadTabIds = new Set<string>();
+let workspaceSaveEnabled = false;
+let isComponentUnmounted = false;
+
+function buildCurrentWorkspaceSnapshot() {
+  return buildPersistedDbmsWorkspace({
+    activeDatabase: activeDatabase.value,
+    activeQueryTabId: activeQueryTabId.value,
+    tabs: queryTabs.value.map(t => ({
+      id: t.id,
+      title: t.title,
+      tableName: t.tableName,
+      text: t.text,
+      showQueryEditor: t.showQueryEditor,
+      currentPage: t.currentPage,
+      pageSize: t.pageSize,
+      activeViewTab: t.activeViewTab,
+      filterState: t.filterState,
+      sortState: t.sortState,
+    })),
+  });
+}
+
+function scheduleCurrentWorkspaceSave() {
+  const connId = props.tab.dbConnection?.id;
+  if (!workspaceSaveEnabled || isComponentUnmounted || !connId) return;
+  scheduleDbmsWorkspaceSave(connId, buildCurrentWorkspaceSnapshot(), tauriBridge);
+}
+
+function flushCurrentWorkspaceSave() {
+  const connId = props.tab.dbConnection?.id;
+  if (!workspaceSaveEnabled || !connId) return;
+  void saveDbmsWorkspaceNow(connId, buildCurrentWorkspaceSnapshot(), tauriBridge);
+}
+
+function buildSafeTableReadQuery(tab: SubQueryTab, tableName: string): string {
+  if (engine.value === 'redis') {
+    return `GET ${tableName}`;
+  }
+  const offset = Math.max(0, (tab.currentPage - 1) * tab.pageSize);
+  const whereClause = tab.filterState.active ? buildWhereClause() : '';
+  const { colName, direction } = tab.sortState;
+  return buildSelectTableQuery({
+    engine: engine.value,
+    table: tableName,
+    whereClause,
+    orderByColumn: colName || null,
+    orderDirection: direction,
+    limit: tab.pageSize,
+    offset,
+  });
+}
+
+function loadRestoredTableTabData(tab: SubQueryTab | undefined) {
+  if (!tab) return;
+  if (!restoredPendingLoadTabIds.has(tab.id)) return;
+  if (tab.id !== activeQueryTabId.value) return;
+  if (tab.activeViewTab !== 'data') return;
+  if (!tab.tableName || tab.showQueryEditor) {
+    restoredPendingLoadTabIds.delete(tab.id);
+    return;
+  }
+  // Schema may still be loading; keep pending until reconcileRestoredTableTabs links activeTable.
+  if (!tab.activeTable) {
+    return;
+  }
+  if (tab.queryResults.length > 0 || isTabExecuting(tab.id)) {
+    restoredPendingLoadTabIds.delete(tab.id);
+    return;
+  }
+  restoredPendingLoadTabIds.delete(tab.id);
+  const sql = buildSafeTableReadQuery(tab, tab.activeTable.name);
+  if (!tab.text.trim()) {
+    tab.text = sql;
+  }
+  void executeQuery(sql, tab);
+  void fetchTableCount(tab.activeTable.name, tab);
+}
+
+function reconcileRestoredTableTabs() {
+  const tables = schemaOverview.value?.tables || [];
+  if (tables.length === 0) {
+    restoredPendingLoadTabIds.clear();
+    return;
+  }
+  for (const tab of queryTabs.value) {
+    if (!tab.tableName) continue;
+    const target = tables.find(t => t.name === tab.tableName);
+    if (target) {
+      tab.activeTable = target;
+    } else {
+      restoredPendingLoadTabIds.delete(tab.id);
+    }
+  }
+  loadRestoredTableTabData(activeQueryTab.value);
+}
+
+async function restoreWorkspaceAndLoadSchema() {
+  const connId = props.tab.dbConnection?.id;
+  if (connId) {
+    const saved = await loadDbmsWorkspace(connId, tauriBridge);
+    if (isComponentUnmounted) return;
+    const isStillPristine =
+      queryTabs.value.length === 1 &&
+      queryTabs.value[0]?.id === 'qtab_1' &&
+      !queryTabs.value[0]?.text.trim() &&
+      !queryTabs.value[0]?.tableName &&
+      queryTabs.value[0]?.queryResults.length === 0 &&
+      activeQueryTabId.value === 'qtab_1';
+
+    if (saved && isStillPristine) {
+      if (saved.activeDatabase) {
+        activeDatabase.value = saved.activeDatabase;
+      }
+      restoredPendingLoadTabIds.clear();
+      const restoredTabs: SubQueryTab[] = saved.tabs.map(savedTab => {
+        const t = createDefaultTab(
+          savedTab.id,
+          savedTab.title,
+          savedTab.text,
+          savedTab.tableName,
+          null,
+          savedTab.showQueryEditor
+        );
+        t.currentPage = savedTab.currentPage;
+        t.pageSize = savedTab.pageSize;
+        t.activeViewTab = savedTab.activeViewTab;
+        t.filterState = {
+          active: savedTab.filterState.active,
+          rules: savedTab.filterState.rules.map(r => ({ ...r })),
+        };
+        t.sortState = { ...savedTab.sortState };
+        if (t.tableName && !t.showQueryEditor) {
+          restoredPendingLoadTabIds.add(t.id);
+        }
+        return t;
+      });
+      queryTabs.value = restoredTabs;
+      activeQueryTabId.value = saved.activeQueryTabId;
+      pageInput.value = String(activeQueryTab.value?.currentPage ?? 1);
+      await nextTick();
+      if (isComponentUnmounted) return;
+      scrollQueryTabIntoView(activeQueryTabId.value);
+    }
+  }
+  if (isComponentUnmounted) return;
+  workspaceSaveEnabled = true;
+  await loadSchemaOverview();
+  if (isComponentUnmounted) return;
+  reconcileRestoredTableTabs();
+}
+
+watch(
+  () => [
+    activeDatabase.value,
+    activeQueryTabId.value,
+    queryTabs.value.map(t => ({
+      id: t.id,
+      title: t.title,
+      tableName: t.tableName,
+      text: t.text,
+      showQueryEditor: t.showQueryEditor,
+      currentPage: t.currentPage,
+      pageSize: t.pageSize,
+      activeViewTab: t.activeViewTab,
+      filterState: t.filterState,
+      sortState: t.sortState,
+    })),
+  ],
+  () => {
+    scheduleCurrentWorkspaceSave();
+  },
+  { deep: true }
+);
+
+watch(activeViewTab, (view) => {
+  if (view === 'data') {
+    loadRestoredTableTabData(activeQueryTab.value);
+  }
+});
+
+function handleBeforeUnload() {
+  flushCurrentWorkspaceSave();
+}
+
 onMounted(() => {
   try {
     const savedWidth = localStorage.getItem('boba_dbms_sidebar_width');
@@ -6861,15 +7362,18 @@ onMounted(() => {
   } catch {
     // Ignore storage errors
   }
-  loadSchemaOverview();
+  void restoreWorkspaceAndLoadSchema();
   window.addEventListener('click', handleExportDropdownOutside);
   window.addEventListener('keydown', handleWindowKeyDown);
+  window.addEventListener('beforeunload', handleBeforeUnload);
   window.addEventListener('boba:dbms-close-subtab', handleCloseSubTabEvent as EventListener);
   window.addEventListener('boba:dbms-new-subtab', handleNewSubTabEvent as EventListener);
   window.addEventListener('boba:dbms-switch-subtab', handleSwitchSubTabEvent as EventListener);
 });
 
 onUnmounted(() => {
+  isComponentUnmounted = true;
+  flushCurrentWorkspaceSave();
   if (gridScrollRafId !== null) {
     cancelAnimationFrame(gridScrollRafId);
     gridScrollRafId = null;
@@ -6887,6 +7391,7 @@ onUnmounted(() => {
   }
   window.removeEventListener('click', handleExportDropdownOutside);
   window.removeEventListener('keydown', handleWindowKeyDown);
+  window.removeEventListener('beforeunload', handleBeforeUnload);
   window.removeEventListener('boba:dbms-close-subtab', handleCloseSubTabEvent as EventListener);
   window.removeEventListener('boba:dbms-new-subtab', handleNewSubTabEvent as EventListener);
   window.removeEventListener('boba:dbms-switch-subtab', handleSwitchSubTabEvent as EventListener);

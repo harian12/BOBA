@@ -1,0 +1,316 @@
+/**
+ * Durable per-connection DBMS workspace state (open sub-tabs, SQL text,
+ * active database, active tab, pagination, filter, and sort).
+ *
+ * Stored in its own JSON file per connection under the app data directory via
+ * Rust's atomic `local_state_load` / `local_state_save` commands so it never
+ * shares the 5 MB `localStorage` quota with the encrypted vault.
+ *
+ * Runtime-only fields (query result rows, pending edits, errors, execution
+ * flags) are intentionally excluded so files stay small and reopen stays fast
+ * and safe.
+ */
+
+import type { LocalStateBridge } from './chatArchive.ts';
+
+export interface PersistedDbmsFilterRule {
+  id: string;
+  conjunction: 'AND' | 'OR';
+  column: string;
+  operator: string;
+  value: string;
+}
+
+export interface PersistedDbmsFilterState {
+  rules: PersistedDbmsFilterRule[];
+  active: boolean;
+}
+
+export interface PersistedDbmsSortState {
+  colIdx: number | null;
+  colName: string | null;
+  direction: 'asc' | 'desc';
+}
+
+export type PersistedDbmsViewTab = 'data' | 'structure' | 'ddl' | 'erd';
+
+export interface PersistedDbmsTab {
+  id: string;
+  title: string;
+  tableName?: string;
+  text: string;
+  showQueryEditor: boolean;
+  currentPage: number;
+  pageSize: number;
+  activeViewTab: PersistedDbmsViewTab;
+  filterState: PersistedDbmsFilterState;
+  sortState: PersistedDbmsSortState;
+}
+
+export interface PersistedDbmsWorkspace {
+  version: 1;
+  activeDatabase: string;
+  activeQueryTabId: string;
+  tabs: PersistedDbmsTab[];
+  updatedAt: number;
+}
+
+const VALID_VIEW_TABS = new Set<PersistedDbmsViewTab>(['data', 'structure', 'ddl', 'erd']);
+const DEFAULT_SAVE_DEBOUNCE_MS = 400;
+const MAX_PAGE_SIZE = 5000;
+
+interface PendingWrite {
+  timer: ReturnType<typeof setTimeout> | null;
+  workspace: PersistedDbmsWorkspace;
+  bridge?: LocalStateBridge;
+}
+
+const pendingWrites = new Map<string, PendingWrite>();
+
+async function resolveBridge(bridge?: LocalStateBridge): Promise<LocalStateBridge> {
+  if (bridge) return bridge;
+  const mod = await import('../services/tauriBridge');
+  return mod.tauriBridge;
+}
+
+export function sanitizeConnectionKey(connectionId: string): string {
+  const safe = String(connectionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return safe || 'default';
+}
+
+export function getDbmsWorkspaceRelativePath(connectionId: string): string {
+  return `dbms/workspace-${sanitizeConnectionKey(connectionId)}.json`;
+}
+
+function createFallbackFilterRule(tabId: string): PersistedDbmsFilterRule {
+  return {
+    id: `rule_${tabId}_1`,
+    conjunction: 'AND',
+    column: '',
+    operator: '=',
+    value: '',
+  };
+}
+
+function normalizeFilterState(raw: unknown, tabId: string): PersistedDbmsFilterState {
+  if (!raw || typeof raw !== 'object') {
+    return { rules: [createFallbackFilterRule(tabId)], active: false };
+  }
+  const obj = raw as { rules?: unknown; active?: unknown };
+  const rawRules = Array.isArray(obj.rules) ? obj.rules : [];
+  const rules: PersistedDbmsFilterRule[] = [];
+
+  for (let i = 0; i < rawRules.length; i++) {
+    const r = rawRules[i];
+    if (!r || typeof r !== 'object') continue;
+    const item = r as Record<string, unknown>;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id : `rule_${tabId}_${i + 1}`;
+    const conjunction = item.conjunction === 'OR' ? 'OR' : 'AND';
+    const column = typeof item.column === 'string' ? item.column : '';
+    const operator = typeof item.operator === 'string' && item.operator.trim() ? item.operator : '=';
+    const value = typeof item.value === 'string' ? item.value : item.value === null || item.value === undefined ? '' : String(item.value);
+    rules.push({ id, conjunction, column, operator, value });
+  }
+
+  return {
+    rules: rules.length > 0 ? rules : [createFallbackFilterRule(tabId)],
+    active: Boolean(obj.active) && rules.length > 0,
+  };
+}
+
+function normalizeSortState(raw: unknown): PersistedDbmsSortState {
+  if (!raw || typeof raw !== 'object') {
+    return { colIdx: null, colName: null, direction: 'asc' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const colIdx =
+    typeof obj.colIdx === 'number' && Number.isInteger(obj.colIdx) && obj.colIdx >= 0
+      ? obj.colIdx
+      : null;
+  const colName = typeof obj.colName === 'string' && obj.colName.length > 0 ? obj.colName : null;
+  const direction = obj.direction === 'desc' ? 'desc' : 'asc';
+  return { colIdx, colName, direction };
+}
+
+function normalizeTab(raw: unknown, usedIds: Set<string>, index: number): PersistedDbmsTab | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const baseId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `qtab_restored_${index + 1}`;
+  let id = baseId;
+  let suffix = 2;
+  while (usedIds.has(id)) {
+    id = `${baseId}_${suffix++}`;
+  }
+  usedIds.add(id);
+
+  const tableName = typeof obj.tableName === 'string' && obj.tableName.trim() ? obj.tableName : undefined;
+  const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title : tableName || `SQL ${index + 1}`;
+  const text = typeof obj.text === 'string' ? obj.text : '';
+  const showQueryEditor = typeof obj.showQueryEditor === 'boolean' ? obj.showQueryEditor : !tableName;
+  const rawPage = Number(obj.currentPage);
+  const currentPage = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
+  const rawPageSize = Number(obj.pageSize);
+  const pageSize =
+    Number.isInteger(rawPageSize) && rawPageSize >= 1 && rawPageSize <= MAX_PAGE_SIZE
+      ? rawPageSize
+      : 100;
+  const rawView = obj.activeViewTab as PersistedDbmsViewTab;
+  const activeViewTab: PersistedDbmsViewTab = VALID_VIEW_TABS.has(rawView) ? rawView : 'data';
+
+  return {
+    id,
+    title,
+    tableName,
+    text,
+    showQueryEditor,
+    currentPage,
+    pageSize,
+    activeViewTab,
+    filterState: normalizeFilterState(obj.filterState, id),
+    sortState: normalizeSortState(obj.sortState),
+  };
+}
+
+export function buildPersistedDbmsWorkspace(input: {
+  activeDatabase: string;
+  activeQueryTabId: string;
+  tabs: Array<{
+    id: string;
+    title: string;
+    tableName?: string;
+    text: string;
+    showQueryEditor: boolean;
+    currentPage: number;
+    pageSize: number;
+    activeViewTab: PersistedDbmsViewTab;
+    filterState: PersistedDbmsFilterState;
+    sortState: PersistedDbmsSortState;
+  }>;
+  updatedAt?: number;
+}): PersistedDbmsWorkspace {
+  const usedIds = new Set<string>();
+  const tabs: PersistedDbmsTab[] = [];
+  for (let i = 0; i < input.tabs.length; i++) {
+    const normalized = normalizeTab(input.tabs[i], usedIds, i);
+    if (normalized) tabs.push(normalized);
+  }
+  const activeQueryTabId = tabs.some(t => t.id === input.activeQueryTabId)
+    ? input.activeQueryTabId
+    : tabs[0]?.id || 'qtab_1';
+
+  return {
+    version: 1,
+    activeDatabase: typeof input.activeDatabase === 'string' ? input.activeDatabase : '',
+    activeQueryTabId,
+    tabs,
+    updatedAt: typeof input.updatedAt === 'number' ? input.updatedAt : Date.now(),
+  };
+}
+
+export function parseDbmsWorkspace(raw: string): PersistedDbmsWorkspace | null {
+  if (!raw || !raw.trim()) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.tabs) || obj.tabs.length === 0) return null;
+
+  const usedIds = new Set<string>();
+  const tabs: PersistedDbmsTab[] = [];
+  for (let i = 0; i < obj.tabs.length; i++) {
+    const normalized = normalizeTab(obj.tabs[i], usedIds, i);
+    if (normalized) tabs.push(normalized);
+  }
+  if (tabs.length === 0) return null;
+
+  const rawActiveId = typeof obj.activeQueryTabId === 'string' ? obj.activeQueryTabId : '';
+  const activeQueryTabId = tabs.some(t => t.id === rawActiveId) ? rawActiveId : tabs[0]!.id;
+
+  return {
+    version: 1,
+    activeDatabase: typeof obj.activeDatabase === 'string' ? obj.activeDatabase : '',
+    activeQueryTabId,
+    tabs,
+    updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : Date.now(),
+  };
+}
+
+export async function loadDbmsWorkspace(
+  connectionId: string,
+  bridge?: LocalStateBridge
+): Promise<PersistedDbmsWorkspace | null> {
+  if (!connectionId) return null;
+  try {
+    const resolved = await resolveBridge(bridge);
+    const raw = await resolved.localStateLoad(getDbmsWorkspaceRelativePath(connectionId));
+    return parseDbmsWorkspace(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveDbmsWorkspaceNow(
+  connectionId: string,
+  workspace: PersistedDbmsWorkspace,
+  bridge?: LocalStateBridge
+): Promise<boolean> {
+  if (!connectionId) return false;
+  const existing = pendingWrites.get(connectionId);
+  if (existing?.timer) {
+    clearTimeout(existing.timer);
+  }
+  pendingWrites.delete(connectionId);
+  try {
+    const resolved = await resolveBridge(bridge);
+    await resolved.localStateSave(
+      getDbmsWorkspaceRelativePath(connectionId),
+      JSON.stringify(workspace)
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function scheduleDbmsWorkspaceSave(
+  connectionId: string,
+  workspace: PersistedDbmsWorkspace,
+  bridge?: LocalStateBridge,
+  debounceMs = DEFAULT_SAVE_DEBOUNCE_MS
+): void {
+  if (!connectionId) return;
+  const existing = pendingWrites.get(connectionId);
+  if (existing?.timer) {
+    clearTimeout(existing.timer);
+  }
+  const timer = setTimeout(() => {
+    void flushDbmsWorkspaceSave(connectionId, bridge);
+  }, debounceMs);
+  pendingWrites.set(connectionId, { timer, workspace, bridge });
+}
+
+export async function flushDbmsWorkspaceSave(
+  connectionId: string,
+  bridge?: LocalStateBridge
+): Promise<boolean> {
+  const entry = pendingWrites.get(connectionId);
+  if (!entry) return false;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+  }
+  pendingWrites.delete(connectionId);
+  try {
+    const resolved = await resolveBridge(bridge ?? entry.bridge);
+    await resolved.localStateSave(
+      getDbmsWorkspaceRelativePath(connectionId),
+      JSON.stringify(entry.workspace)
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -154,22 +154,44 @@ export function escapeHtml(str: string): string {
 
 const SQL_KEYWORDS_SET = new Set([
   'select', 'insert', 'update', 'delete', 'from', 'where', 'join', 'left', 'right',
-  'inner', 'outer', 'cross', 'on', 'group', 'order', 'by', 'having', 'limit', 'offset',
-  'and', 'or', 'not', 'in', 'is', 'null', 'like', 'ilike', 'as', 'table', 'database',
-  'schema', 'view', 'index', 'alter', 'create', 'drop', 'modify', 'add', 'column',
-  'set', 'into', 'values', 'truncate', 'use', 'show', 'describe', 'desc', 'asc',
-  'explain', 'primary', 'foreign', 'key', 'unique', 'default', 'prepare', 'execute',
-  'deallocate', 'begin', 'end', 'commit', 'rollback', 'transaction', 'else',
-  'then', 'case', 'when', 'union', 'all', 'distinct', 'constraint', 'references',
-  'cascade', 'restrict', 'between', 'exists', 'true', 'false'
+  'inner', 'outer', 'cross', 'natural', 'full', 'on', 'using', 'group', 'order', 'by',
+  'having', 'limit', 'offset', 'fetch', 'first', 'next', 'rows', 'only', 'and', 'or',
+  'xor', 'not', 'in', 'is', 'null', 'like', 'ilike', 'rlike', 'regexp', 'escape',
+  'as', 'table', 'tables', 'database', 'databases', 'schema', 'schemas', 'view',
+  'index', 'indexes', 'keys', 'alter', 'create', 'drop', 'modify', 'change', 'rename',
+  'add', 'column', 'columns', 'fields', 'set', 'into', 'values', 'truncate', 'use',
+  'show', 'describe', 'desc', 'asc', 'nulls', 'explain', 'analyze', 'optimize',
+  'repair', 'check', 'checksum', 'primary', 'foreign', 'key', 'unique', 'fulltext',
+  'spatial', 'default', 'auto_increment', 'engine', 'charset', 'collate', 'comment',
+  'unsigned', 'btree', 'hash', 'prepare', 'execute', 'deallocate', 'call', 'begin',
+  'start', 'end', 'commit', 'rollback', 'savepoint', 'release', 'transaction', 'else',
+  'then', 'case', 'when', 'union', 'intersect', 'except', 'all', 'distinct',
+  'constraint', 'references', 'cascade', 'restrict', 'between', 'exists', 'true',
+  'false', 'with', 'recursive', 'rollup', 'window', 'over', 'partition', 'filter',
+  'returning', 'conflict', 'nothing', 'ignore', 'replace', 'duplicate', 'if',
+  'temporary', 'materialized', 'refresh', 'trigger', 'triggers', 'event', 'events',
+  'procedure', 'procedures', 'function', 'functions', 'processlist', 'variables',
+  'status', 'global', 'session', 'engines', 'grants', 'grant', 'revoke', 'user',
+  'warnings', 'errors', 'profiles', 'profile', 'collation', 'character', 'open',
+  'master', 'slave', 'replica', 'binlog', 'binary', 'logs', 'flush', 'privileges',
+  'lock', 'unlock', 'kill', 'query', 'pragma', 'vacuum', 'reindex', 'attach',
+  'detach', 'for', 'format', 'innodb', 'names', 'generated', 'identity', 'serial',
+  'without', 'to', 'copy', 'outfile'
 ]);
 
 const SQL_FUNCTIONS_SET = new Set([
   'count', 'sum', 'avg', 'min', 'max', 'round', 'if', 'coalesce', 'ifnull', 'nullif',
-  'concat', 'now', 'curdate', 'curtime', 'date', 'datediff', 'date_add', 'date_sub',
-  'date_format', 'substr', 'substring', 'trim', 'lower', 'upper', 'replace',
-  'cast', 'convert', 'abs', 'ceil', 'ceiling', 'floor', 'length', 'char_length',
-  'group_concat', 'greatest', 'least', 'uuid', 'md5', 'sha1', 'sha2'
+  'concat', 'concat_ws', 'now', 'curdate', 'curtime', 'current_timestamp',
+  'current_date', 'current_time', 'date', 'datediff', 'date_add', 'date_sub',
+  'date_format', 'date_trunc', 'timestampdiff', 'timestampadd', 'str_to_date',
+  'extract', 'year', 'month', 'day', 'hour', 'minute', 'second', 'strftime',
+  'substr', 'substring', 'trim', 'ltrim', 'rtrim', 'lower', 'upper', 'replace',
+  'left', 'right', 'lpad', 'rpad', 'locate', 'position', 'instr', 'split_part',
+  'cast', 'convert', 'abs', 'ceil', 'ceiling', 'floor', 'mod', 'length',
+  'char_length', 'group_concat', 'string_agg', 'array_agg', 'to_char', 'to_date',
+  'greatest', 'least', 'uuid', 'md5', 'sha1', 'sha2', 'json_extract', 'json_object',
+  'json_array', 'row_number', 'rank', 'dense_rank', 'lag', 'lead', 'first_value',
+  'last_value', 'ntile'
 ]);
 
 export function highlightSql(sql: string): string {
@@ -247,5 +269,315 @@ export function formatSql(sql: string): string {
   }
 
   return formattedLines.join('\n');
+}
+
+export type SqlSuggestionType = 'table' | 'column' | 'keyword' | 'function';
+
+export interface SqlSuggestionItem {
+  value: string;
+  type: SqlSuggestionType;
+  /** Index in textBeforeCursor where insertion should start replacing. */
+  replaceStart: number;
+}
+
+interface SqlCatalogEntry {
+  value: string;
+  type: 'keyword' | 'function';
+  engines?: Array<'mysql' | 'mariadb' | 'postgres' | 'sqlite'>;
+}
+
+const SQL_CATALOG_ENTRIES: SqlCatalogEntry[] = [
+  // Query & DML
+  ...([
+    'SELECT', 'SELECT * FROM', 'SELECT DISTINCT', 'SELECT COUNT(*) FROM',
+    'INSERT INTO', 'INSERT IGNORE INTO', 'REPLACE INTO', 'UPDATE',
+    'DELETE FROM', 'TRUNCATE TABLE', 'WITH', 'WITH RECURSIVE',
+    'VALUES', 'SET', 'ON DUPLICATE KEY UPDATE', 'ON CONFLICT',
+    'DO NOTHING', 'DO UPDATE SET', 'RETURNING', 'INTO', 'DEFAULT VALUES',
+  ] as const).map(value => ({ value, type: 'keyword' as const })),
+
+  // Clauses & Joins
+  ...([
+    'FROM', 'WHERE', 'AND', 'OR', 'XOR', 'NOT', 'IN', 'NOT IN',
+    'BETWEEN', 'LIKE', 'NOT LIKE', 'ILIKE', 'RLIKE', 'REGEXP',
+    'IS NULL', 'IS NOT NULL', 'EXISTS', 'NOT EXISTS',
+    'CASE WHEN', 'WHEN', 'THEN', 'ELSE', 'END', 'AS', 'ON', 'USING',
+    'JOIN', 'INNER JOIN', 'LEFT JOIN', 'LEFT OUTER JOIN',
+    'RIGHT JOIN', 'RIGHT OUTER JOIN', 'FULL OUTER JOIN',
+    'CROSS JOIN', 'NATURAL JOIN',
+    'GROUP BY', 'WITH ROLLUP', 'HAVING', 'ORDER BY',
+    'ASC', 'DESC', 'NULLS FIRST', 'NULLS LAST',
+    'LIMIT', 'OFFSET', 'FETCH FIRST', 'UNION', 'UNION ALL',
+    'INTERSECT', 'EXCEPT', 'DISTINCT', 'OVER', 'PARTITION BY',
+    'WINDOW', 'FOR UPDATE',
+  ] as const).map(value => ({ value, type: 'keyword' as const })),
+
+  // Introspection / SHOW / EXPLAIN
+  ...([
+    'SHOW', 'SHOW INDEXES', 'SHOW INDEXES FROM', 'SHOW INDEX', 'SHOW INDEX FROM',
+    'SHOW KEYS FROM', 'SHOW TABLES', 'SHOW FULL TABLES', 'SHOW TABLE STATUS',
+    'SHOW DATABASES', 'SHOW SCHEMAS', 'SHOW COLUMNS FROM', 'SHOW FULL COLUMNS FROM',
+    'SHOW FIELDS FROM', 'SHOW CREATE TABLE', 'SHOW CREATE VIEW',
+    'SHOW CREATE DATABASE', 'SHOW CREATE PROCEDURE', 'SHOW CREATE FUNCTION',
+    'SHOW CREATE TRIGGER', 'SHOW PROCESSLIST', 'SHOW FULL PROCESSLIST',
+    'SHOW VARIABLES', 'SHOW GLOBAL VARIABLES', 'SHOW SESSION VARIABLES',
+    'SHOW STATUS', 'SHOW GLOBAL STATUS', 'SHOW SESSION STATUS',
+    'SHOW ENGINE INNODB STATUS', 'SHOW ENGINES', 'SHOW GRANTS', 'SHOW GRANTS FOR',
+    'SHOW TRIGGERS', 'SHOW EVENTS', 'SHOW PROCEDURE STATUS', 'SHOW FUNCTION STATUS',
+    'SHOW WARNINGS', 'SHOW ERRORS', 'SHOW COLLATION', 'SHOW CHARACTER SET',
+    'SHOW OPEN TABLES', 'SHOW MASTER STATUS', 'SHOW SLAVE STATUS',
+    'SHOW REPLICA STATUS', 'SHOW BINLOG EVENTS', 'SHOW BINARY LOGS',
+    'SHOW PROFILES', 'SHOW PROFILE',
+  ] as const).map(value => ({
+    value,
+    type: 'keyword' as const,
+    engines: ['mysql', 'mariadb'] as Array<'mysql' | 'mariadb'>,
+  })),
+
+  ...([
+    'DESCRIBE', 'DESC', 'EXPLAIN', 'EXPLAIN ANALYZE', 'EXPLAIN FORMAT=JSON',
+  ] as const).map(value => ({ value, type: 'keyword' as const })),
+
+  // DDL & Indexes
+  ...([
+    'CREATE TABLE', 'CREATE TABLE IF NOT EXISTS', 'CREATE TEMPORARY TABLE',
+    'CREATE VIEW', 'CREATE OR REPLACE VIEW', 'CREATE DATABASE',
+    'CREATE DATABASE IF NOT EXISTS', 'CREATE SCHEMA',
+    'CREATE INDEX', 'CREATE UNIQUE INDEX', 'CREATE FULLTEXT INDEX', 'CREATE SPATIAL INDEX',
+    'CREATE TRIGGER', 'CREATE PROCEDURE', 'CREATE FUNCTION', 'CREATE USER',
+    'DROP TABLE', 'DROP TABLE IF EXISTS', 'DROP VIEW', 'DROP VIEW IF EXISTS',
+    'DROP DATABASE', 'DROP DATABASE IF EXISTS', 'DROP INDEX', 'DROP INDEX IF EXISTS',
+    'DROP TRIGGER', 'DROP USER',
+    'ALTER TABLE', 'ADD COLUMN', 'ADD INDEX', 'ADD UNIQUE INDEX',
+    'ADD FULLTEXT INDEX', 'ADD PRIMARY KEY', 'ADD FOREIGN KEY', 'ADD CONSTRAINT',
+    'MODIFY COLUMN', 'CHANGE COLUMN', 'RENAME COLUMN', 'RENAME TABLE', 'RENAME TO',
+    'DROP COLUMN', 'DROP PRIMARY KEY', 'DROP FOREIGN KEY', 'DROP CONSTRAINT',
+    'ALTER COLUMN', 'SET DEFAULT', 'DROP DEFAULT',
+    'PRIMARY KEY', 'FOREIGN KEY', 'REFERENCES', 'UNIQUE', 'UNIQUE KEY',
+    'INDEX', 'INDEXES', 'KEY', 'FULLTEXT', 'SPATIAL', 'CONSTRAINT',
+    'CHECK', 'DEFAULT', 'NOT NULL', 'NULL', 'AUTO_INCREMENT',
+    'ON DELETE CASCADE', 'ON DELETE SET NULL', 'ON DELETE RESTRICT', 'ON UPDATE CASCADE',
+    'COMMENT', 'ENGINE=InnoDB', 'DEFAULT CHARSET=utf8mb4', 'COLLATE',
+  ] as const).map(value => ({ value, type: 'keyword' as const })),
+
+  // Maintenance, Admin, Transactions
+  ...([
+    'ANALYZE TABLE', 'OPTIMIZE TABLE', 'REPAIR TABLE', 'CHECK TABLE', 'CHECKSUM TABLE',
+    'FLUSH PRIVILEGES', 'FLUSH TABLES', 'FLUSH LOGS',
+    'LOCK TABLES', 'UNLOCK TABLES', 'KILL', 'KILL QUERY',
+    'USE', 'CALL', 'BEGIN', 'START TRANSACTION', 'COMMIT', 'ROLLBACK',
+    'SAVEPOINT', 'RELEASE SAVEPOINT', 'SET NAMES', 'SET GLOBAL', 'SET SESSION',
+    'SET FOREIGN_KEY_CHECKS', 'SET UNIQUE_CHECKS', 'GRANT', 'REVOKE',
+    'REFRESH MATERIALIZED VIEW',
+  ] as const).map(value => ({ value, type: 'keyword' as const })),
+
+  // SQLite-specific helpers
+  ...([
+    'PRAGMA', 'PRAGMA table_info()', 'PRAGMA index_list()', 'PRAGMA index_info()',
+    'PRAGMA foreign_keys', 'VACUUM', 'REINDEX', 'ATTACH DATABASE', 'DETACH DATABASE',
+  ] as const).map(value => ({
+    value,
+    type: 'keyword' as const,
+    engines: ['sqlite'] as Array<'sqlite'>,
+  })),
+
+  // Common SQL Functions
+  ...([
+    'COUNT(*)', 'COUNT()', 'SUM()', 'AVG()', 'MIN()', 'MAX()',
+    'ROUND()', 'ABS()', 'CEIL()', 'FLOOR()', 'MOD()',
+    'COALESCE()', 'IFNULL()', 'NULLIF()', 'IF()',
+    'CONCAT()', 'CONCAT_WS()', 'SUBSTRING()', 'TRIM()', 'LTRIM()', 'RTRIM()',
+    'LOWER()', 'UPPER()', 'LENGTH()', 'CHAR_LENGTH()', 'REPLACE()',
+    'LEFT()', 'RIGHT()', 'LPAD()', 'RPAD()', 'GROUP_CONCAT()', 'STRING_AGG()',
+    'ARRAY_AGG()', 'NOW()', 'CURDATE()', 'CURTIME()',
+    'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'DATE()', 'DATE_FORMAT()',
+    'DATEDIFF()', 'DATE_ADD()', 'DATE_SUB()', 'TIMESTAMPDIFF()', 'TIMESTAMPADD()',
+    'DATE_TRUNC()', 'EXTRACT()', 'YEAR()', 'MONTH()', 'DAY()',
+    'HOUR()', 'MINUTE()', 'SECOND()', 'STRFTIME()',
+    'CAST()', 'CONVERT()', 'JSON_EXTRACT()', 'JSON_OBJECT()', 'JSON_ARRAY()',
+    'ROW_NUMBER()', 'RANK()', 'DENSE_RANK()', 'LAG()', 'LEAD()',
+    'UUID()', 'MD5()', 'SHA2()', 'GREATEST()', 'LEAST()',
+  ] as const).map(value => ({ value, type: 'function' as const })),
+];
+
+const TABLE_CONTEXT_WORDS = new Set([
+  'from', 'join', 'into', 'update', 'table', 'tables', 'describe', 'desc', 'truncate', 'references',
+]);
+
+const COLUMN_CONTEXT_WORDS = new Set([
+  'select', 'where', 'and', 'or', 'on', 'set', 'by', 'having', 'distinct',
+]);
+
+const PHRASE_CONTEXT_LEADERS = new Set([
+  'show', 'create', 'drop', 'alter', 'explain', 'analyze', 'optimize',
+  'repair', 'check', 'checksum', 'flush', 'lock', 'unlock', 'kill',
+  'start', 'release', 'refresh', 'pragma', 'attach', 'detach',
+  'insert', 'replace', 'delete', 'truncate', 'rename', 'modify',
+  'change', 'add', 'left', 'right', 'inner', 'outer', 'cross',
+  'natural', 'full', 'group', 'order', 'union', 'is', 'not', 'on',
+  'with', 'case', 'for', 'set', 'default', 'primary', 'foreign',
+  'unique', 'fulltext', 'spatial', 'fetch', 'do', 'nulls',
+]);
+
+export interface GetSqlSuggestionsOptions {
+  textBeforeCursor: string;
+  engine?: string;
+  tables: string[];
+  columns: string[];
+  /** When true (e.g. Ctrl+Space), allow suggestions even right after whitespace. */
+  allowEmpty?: boolean;
+  limit?: number;
+}
+
+export function getSqlSuggestions(options: GetSqlSuggestionsOptions): SqlSuggestionItem[] {
+  const { textBeforeCursor, tables, columns, allowEmpty = false, limit = 15 } = options;
+  const eng = normalizeEngine(options.engine);
+
+  // Extract trailing statement slice (after last semicolon) so prior statements don't confuse context.
+  const lastSemi = textBeforeCursor.lastIndexOf(';');
+  const stmtOffset = lastSemi >= 0 ? lastSemi + 1 : 0;
+  const stmt = textBeforeCursor.slice(stmtOffset);
+
+  const tokenMatch = stmt.match(/([a-zA-Z0-9_]+)$/);
+  const currentToken = tokenMatch?.[1] ?? '';
+  const tokenStart = textBeforeCursor.length - currentToken.length;
+
+  const beforeToken = stmt.slice(0, stmt.length - currentToken.length);
+  const wordsBefore = beforeToken.trim().split(/\s+/).filter(Boolean);
+  const prevWordRaw = wordsBefore[wordsBefore.length - 1] ?? '';
+  const prevWord = prevWordRaw.replace(/[^a-zA-Z0-9_]/g, '').toLowerCase();
+
+  // Extract multi-word phrase prefixes (last 1..5 words before current token + current token)
+  const phraseCandidates: Array<{ phraseLower: string; replaceStart: number }> = [];
+  if (currentToken || (allowEmpty && prevWord)) {
+    const wordPattern = '[a-zA-Z_][a-zA-Z0-9_]*';
+    for (let wordCount = 4; wordCount >= 1; wordCount--) {
+      const prefixWords = Array.from({ length: wordCount }, () => wordPattern).join('\\s+');
+      const regex = new RegExp(`(${prefixWords}\\s+[a-zA-Z0-9_]*)$`);
+      const match = stmt.match(regex);
+      if (match?.[1]) {
+        const normalized = match[1].replace(/\s+/g, ' ').toLowerCase();
+        phraseCandidates.push({
+          phraseLower: normalized,
+          replaceStart: textBeforeCursor.length - match[1].length,
+        });
+      }
+    }
+  }
+
+  if (!currentToken && !allowEmpty) {
+    return [];
+  }
+
+  const q = currentToken.toLowerCase();
+  const preferTables = TABLE_CONTEXT_WORDS.has(prevWord);
+  const preferColumns = COLUMN_CONTEXT_WORDS.has(prevWord);
+  const preferPhrases =
+    PHRASE_CONTEXT_LEADERS.has(prevWord) ||
+    phraseCandidates.some(p => p.phraseLower.includes(' '));
+
+  const seen = new Set<string>();
+  const scored: Array<{ item: SqlSuggestionItem; score: number }> = [];
+
+  const pushScored = (item: SqlSuggestionItem, score: number) => {
+    const key = `${item.type}:${item.value.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    scored.push({ item, score });
+  };
+
+  // 1. Multi-word & single-word SQL catalog keywords/functions
+  for (const entry of SQL_CATALOG_ENTRIES) {
+    if (entry.engines && eng && !entry.engines.includes(eng as 'mysql' | 'mariadb' | 'postgres' | 'sqlite')) {
+      continue;
+    }
+    const lowerVal = entry.value.toLowerCase();
+
+    // Check multi-word phrase match first (e.g. "SHOW ind" -> "SHOW INDEXES FROM")
+    let matchedPhrase: { phraseLower: string; replaceStart: number } | null = null;
+    for (const cand of phraseCandidates) {
+      if (lowerVal.startsWith(cand.phraseLower) && lowerVal !== cand.phraseLower) {
+        matchedPhrase = cand;
+        break;
+      }
+      if (lowerVal === cand.phraseLower && allowEmpty) {
+        matchedPhrase = cand;
+        break;
+      }
+    }
+
+    if (matchedPhrase) {
+      const baseScore = preferPhrases ? 120 : 100;
+      const wordDepthBonus = matchedPhrase.phraseLower.split(' ').length * 8;
+      // Shorter exact-ish completions rank higher (e.g. SHOW INDEXES before SHOW INDEXES FROM)
+      const lenPenalty = Math.min(20, Math.floor(entry.value.length / 4));
+      pushScored(
+        { value: entry.value, type: entry.type, replaceStart: matchedPhrase.replaceStart },
+        baseScore + wordDepthBonus - lenPenalty
+      );
+      continue;
+    }
+
+    if (!q) {
+      if (allowEmpty && prevWord && lowerVal.startsWith(`${prevWord} `)) {
+        const prevStart = textBeforeCursor.lastIndexOf(prevWordRaw);
+        pushScored(
+          { value: entry.value, type: entry.type, replaceStart: prevStart >= 0 ? prevStart : tokenStart },
+          110 - Math.min(20, Math.floor(entry.value.length / 4))
+        );
+      }
+      continue;
+    }
+
+    if (lowerVal.startsWith(q)) {
+      const base = entry.type === 'function' ? 68 : 74;
+      const exactBonus = lowerVal === q ? 12 : 0;
+      const singleWordBonus = !lowerVal.includes(' ') ? 6 : 0;
+      pushScored(
+        { value: entry.value, type: entry.type, replaceStart: tokenStart },
+        base + exactBonus + singleWordBonus
+      );
+    }
+  }
+
+  // 2. Table names
+  for (const tbl of tables) {
+    const lowerTbl = tbl.toLowerCase();
+    if (!q) {
+      if (allowEmpty && preferTables) {
+        pushScored({ value: tbl, type: 'table', replaceStart: tokenStart }, 130);
+      }
+      continue;
+    }
+    if (lowerTbl.startsWith(q)) {
+      pushScored({ value: tbl, type: 'table', replaceStart: tokenStart }, preferTables ? 140 : 88);
+    } else if (lowerTbl.includes(q)) {
+      pushScored({ value: tbl, type: 'table', replaceStart: tokenStart }, preferTables ? 115 : 58);
+    }
+  }
+
+  // 3. Column names
+  for (const col of columns) {
+    const lowerCol = col.toLowerCase();
+    if (!q) {
+      if (allowEmpty && preferColumns) {
+        pushScored({ value: col, type: 'column', replaceStart: tokenStart }, 125);
+      }
+      continue;
+    }
+    if (lowerCol.startsWith(q)) {
+      pushScored({ value: col, type: 'column', replaceStart: tokenStart }, preferColumns ? 132 : 82);
+    } else if (lowerCol.includes(q)) {
+      pushScored({ value: col, type: 'column', replaceStart: tokenStart }, preferColumns ? 105 : 52);
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.item.value.length !== b.item.value.length) return a.item.value.length - b.item.value.length;
+    return a.item.value.localeCompare(b.item.value);
+  });
+
+  return scored.slice(0, limit).map(entry => entry.item);
 }
 

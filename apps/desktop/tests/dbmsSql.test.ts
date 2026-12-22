@@ -12,6 +12,7 @@ import {
   normalizeEngine,
   highlightSql,
   buildSelectTableQuery,
+  getSqlSuggestions,
 } from '../app/utils/dbmsSql.ts';
 
 test('normalizeEngine lowercases and tolerates empty input', () => {
@@ -173,5 +174,123 @@ test('buildSelectTableQuery builds queries with order, pagination, and where cla
       offset: 50,
     }),
     'SELECT * FROM `orders` WHERE `status` = \'paid\' ORDER BY `created_at` DESC LIMIT 25 OFFSET 50;'
+  );
+});
+
+test('getSqlSuggestions handles multi-word SHOW INDEXES with proper replaceStart', () => {
+  const res = getSqlSuggestions({
+    textBeforeCursor: 'SHOW ind',
+    engine: 'mariadb',
+    tables: ['users', 'orders'],
+    columns: ['id', 'index_name'],
+  });
+  const values = res.map(r => r.value);
+  assert.ok(values.includes('SHOW INDEXES'), `Expected SHOW INDEXES in ${values.join(', ')}`);
+  assert.ok(values.includes('SHOW INDEXES FROM'), `Expected SHOW INDEXES FROM in ${values.join(', ')}`);
+  const showIdx = res.find(r => r.value === 'SHOW INDEXES');
+  assert.equal(showIdx?.replaceStart, 0);
+  // Multi-word phrase replaces from start of SHOW, not just "ind"
+  assert.equal('SHOW ind'.slice(0, showIdx!.replaceStart) + showIdx!.value, 'SHOW INDEXES');
+});
+
+test('getSqlSuggestions preserves replaceStart after previous semicolon statement', () => {
+  const prefix = 'SELECT * FROM users;\nSHOW ind';
+  const res = getSqlSuggestions({
+    textBeforeCursor: prefix,
+    engine: 'mysql',
+    tables: ['users'],
+    columns: ['id'],
+  });
+  const showIdx = res.find(r => r.value === 'SHOW INDEXES FROM');
+  assert.ok(showIdx, 'Expected SHOW INDEXES FROM suggestion');
+  assert.equal(prefix.slice(0, showIdx.replaceStart) + showIdx.value, 'SELECT * FROM users;\nSHOW INDEXES FROM');
+});
+
+test('getSqlSuggestions boosts tables after FROM and columns after WHERE', () => {
+  const afterFrom = getSqlSuggestions({
+    textBeforeCursor: 'SHOW INDEXES FROM u',
+    engine: 'mysql',
+    tables: ['users', 'user_roles'],
+    columns: ['uuid'],
+  });
+  assert.equal(afterFrom[0]?.type, 'table');
+  assert.equal(afterFrom[0]?.value, 'users');
+
+  const afterWhere = getSqlSuggestions({
+    textBeforeCursor: 'SELECT * FROM users WHERE em',
+    engine: 'mysql',
+    tables: ['emails'],
+    columns: ['email'],
+  });
+  assert.equal(afterWhere[0]?.type, 'column');
+  assert.equal(afterWhere[0]?.value, 'email');
+});
+
+test('getSqlSuggestions supports allowEmpty (Ctrl+Space) and engine scoping', () => {
+  const mysqlShow = getSqlSuggestions({
+    textBeforeCursor: 'SHOW ',
+    engine: 'mysql',
+    tables: ['users'],
+    columns: ['id'],
+    allowEmpty: true,
+  });
+  assert.ok(mysqlShow.some(r => r.value === 'SHOW INDEXES'));
+
+  const mysqlPragma = getSqlSuggestions({
+    textBeforeCursor: 'PRAG',
+    engine: 'mysql',
+    tables: [],
+    columns: [],
+  });
+  assert.equal(mysqlPragma.some(r => r.value.startsWith('PRAGMA')), false);
+
+  const sqlitePragma = getSqlSuggestions({
+    textBeforeCursor: 'PRAG',
+    engine: 'sqlite',
+    tables: [],
+    columns: [],
+  });
+  assert.ok(sqlitePragma.some(r => r.value === 'PRAGMA table_info()'));
+});
+
+test('highlightSql highlights SHOW INDEXES keywords', () => {
+  const html = highlightSql('SHOW INDEXES FROM users;');
+  assert.match(html, /<span class="text-sky-400 font-semibold">SHOW<\/span>/);
+  assert.match(html, /<span class="text-sky-400 font-semibold">INDEXES<\/span>/);
+  assert.match(html, /<span class="text-sky-400 font-semibold">FROM<\/span>/);
+});
+
+test('getSqlSuggestions matches 4- and 5-word SQL phrases cleanly', () => {
+  const fullCols = getSqlSuggestions({
+    textBeforeCursor: 'SHOW FULL COLUMNS fr',
+    engine: 'mariadb',
+    tables: [],
+    columns: [],
+  });
+  const colItem = fullCols.find(r => r.value === 'SHOW FULL COLUMNS FROM');
+  assert.ok(colItem, 'Expected SHOW FULL COLUMNS FROM');
+  assert.equal('SHOW FULL COLUMNS fr'.slice(0, colItem.replaceStart) + colItem.value, 'SHOW FULL COLUMNS FROM');
+
+  const createIfNot = getSqlSuggestions({
+    textBeforeCursor: 'CREATE TABLE IF NOT ex',
+    engine: 'mysql',
+    tables: [],
+    columns: [],
+  });
+  const createItem = createIfNot.find(r => r.value === 'CREATE TABLE IF NOT EXISTS');
+  assert.ok(createItem, 'Expected CREATE TABLE IF NOT EXISTS');
+  assert.equal('CREATE TABLE IF NOT ex'.slice(0, createItem.replaceStart) + createItem.value, 'CREATE TABLE IF NOT EXISTS');
+
+  const onDup = getSqlSuggestions({
+    textBeforeCursor: 'INSERT INTO t VALUES (1) ON DUPLICATE KEY up',
+    engine: 'mysql',
+    tables: [],
+    columns: [],
+  });
+  const dupItem = onDup.find(r => r.value === 'ON DUPLICATE KEY UPDATE');
+  assert.ok(dupItem, 'Expected ON DUPLICATE KEY UPDATE');
+  assert.equal(
+    'INSERT INTO t VALUES (1) ON DUPLICATE KEY up'.slice(0, dupItem.replaceStart) + dupItem.value,
+    'INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE'
   );
 });
