@@ -3722,20 +3722,6 @@ watch(gridScrollRef, (el) => {
   }
 });
 
-watch([activeQueryTabId, gridSearchQuery, () => currentPage.value], () => {
-  resetGridScroll();
-});
-
-watch(
-  () => displayRowEntries.value.length,
-  (len) => {
-    const maxScroll = Math.max(0, len * GRID_ROW_HEIGHT - gridViewportHeight.value);
-    if (gridScrollTop.value > maxScroll) {
-      resetGridScroll();
-    }
-  }
-);
-
 const isGridVirtualized = computed(() => displayRowEntries.value.length > GRID_VIRTUALIZE_THRESHOLD);
 
 const virtualRange = computed(() => {
@@ -3783,6 +3769,20 @@ const currentPage = computed({
     if (activeQueryTab.value) activeQueryTab.value.currentPage = val;
   },
 });
+
+watch([activeQueryTabId, gridSearchQuery, currentPage], () => {
+  resetGridScroll();
+});
+
+watch(
+  () => displayRowEntries.value.length,
+  (len) => {
+    const maxScroll = Math.max(0, len * GRID_ROW_HEIGHT - gridViewportHeight.value);
+    if (gridScrollTop.value > maxScroll) {
+      resetGridScroll();
+    }
+  }
+);
 
 const pageSize = computed({
   get: () => activeQueryTab.value?.pageSize || 100,
