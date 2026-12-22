@@ -1026,6 +1026,7 @@
                   <td
                     v-for="(val, cIdx) in row"
                     :key="cIdx"
+                    :data-grid-cell="`${rIdx}_${cIdx}`"
                     @click="selectGridCell(rIdx, cIdx)"
                     @dblclick="selectGridCell(rIdx, cIdx); startInlineCellEdit(rIdx, cIdx, val)"
                     @contextmenu.prevent.stop="openCellContextMenu($event, rIdx, cIdx, row, val)"
@@ -5979,7 +5980,7 @@ function handleGridKeyDown(e: KeyboardEvent) {
   if (!nextEntry) return;
   selectedGridCell.value = { rIdx: nextEntry.origIdx, cIdx: nextCol };
 
-  // Keep newly focused row inside the virtualized viewport
+  // Keep newly focused row & column inside the virtualized viewport
   const scroller = gridScrollRef.value;
   if (scroller) {
     const headerHeight = 32;
@@ -5993,6 +5994,20 @@ function handleGridKeyDown(e: KeyboardEvent) {
       scroller.scrollTop = targetTop;
       gridScrollTop.value = targetTop;
     }
+
+    // Horizontal auto-scroll so Left/Right arrow keys keep the selected cell visible
+    nextTick(() => {
+      const cell = scroller.querySelector<HTMLElement>(`[data-grid-cell="${nextEntry.origIdx}_${nextCol}"]`);
+      if (!cell) return;
+      const cellRect = cell.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      const pad = 24;
+      if (cellRect.left < scrollerRect.left + pad) {
+        scroller.scrollLeft -= (scrollerRect.left + pad) - cellRect.left;
+      } else if (cellRect.right > scrollerRect.right - pad) {
+        scroller.scrollLeft += cellRect.right - (scrollerRect.right - pad);
+      }
+    });
   }
 }
 
