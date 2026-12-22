@@ -2475,8 +2475,13 @@ impl DbmsManager {
                                 } else if let Ok(bd) = r.try_get::<bigdecimal::BigDecimal, _>(idx) {
                                     decimal_to_json_number_or_string(bd.to_string())
                                 } else if let Ok(dt) = r.try_get::<chrono::NaiveDateTime, _>(idx) {
-                                    // Connection uses server timezone (.timezone(None)), so decode NaiveDateTime directly.
+                                    // MySQL DATETIME: decoded directly in server timezone (.timezone(None)).
                                     Value::String(format_naive_datetime(dt))
+                                } else if let Ok(dt) = r.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
+                                    // MySQL TIMESTAMP: sqlx-mysql's NaiveDateTime rejects ColumnType::Timestamp,
+                                    // while DateTime<Utc> wraps the raw server-timezone bytes via Utc.from_utc_datetime.
+                                    // Use naive_utc() directly so timestamps stay in server timezone with zero double-shift.
+                                    Value::String(format_naive_datetime(dt.naive_utc()))
                                 } else if let Ok(d) = r.try_get::<chrono::NaiveDate, _>(idx) {
                                     Value::String(d.format("%Y-%m-%d").to_string())
                                 } else if let Ok(t) = r.try_get::<chrono::NaiveTime, _>(idx) {
