@@ -946,7 +946,7 @@
 
         <!-- VIEW 1: Interactive Data Table Grid -->
         <div v-if="activeViewTab === 'data'" class="flex-1 flex flex-col overflow-hidden bg-[#07090e] relative font-mono text-xs select-text">
-          <div ref="gridScrollRef" @scroll.passive="onGridScroll" class="flex-1 overflow-auto">
+          <div ref="gridScrollRef" tabindex="0" @scroll.passive="onGridScroll" @keydown="handleGridKeyDown" class="flex-1 overflow-auto outline-none">
             <table v-if="queryResult?.columns && queryResult.columns.length > 0" class="w-full text-left border-collapse">
               <thead class="bg-[#141a29] sticky top-0 z-10 border-b border-boba-800 shadow-sm text-slate-300">
                 <tr>
@@ -1026,13 +1026,16 @@
                   <td
                     v-for="(val, cIdx) in row"
                     :key="cIdx"
-                    @dblclick="startInlineCellEdit(rIdx, cIdx, val)"
+                    @click="selectGridCell(rIdx, cIdx)"
+                    @dblclick="selectGridCell(rIdx, cIdx); startInlineCellEdit(rIdx, cIdx, val)"
                     @contextmenu.prevent.stop="openCellContextMenu($event, rIdx, cIdx, row, val)"
                     :style="queryResult.columns[cIdx] && columnWidths[queryResult.columns[cIdx]] ? { maxWidth: `${columnWidths[queryResult.columns[cIdx]]}px`, width: `${columnWidths[queryResult.columns[cIdx]]}px` } : {}"
                     :class="[
                       'px-3 py-1 border-r border-boba-850 text-slate-300 whitespace-nowrap max-w-xs truncate cursor-pointer relative',
                       editingCell?.rIdx === rIdx && editingCell?.cIdx === cIdx
                         ? 'p-0.5 bg-sky-950 ring-1 ring-sky-400'
+                        : selectedGridCell?.rIdx === rIdx && selectedGridCell?.cIdx === cIdx
+                        ? (isCellPending(rIdx, cIdx) ? 'bg-amber-950/80 text-amber-200 border-amber-600/70 font-semibold ring-2 ring-inset ring-sky-400' : 'bg-sky-950/60 text-sky-100 ring-1 ring-inset ring-sky-400')
                         : (isCellPending(rIdx, cIdx) ? 'bg-amber-950/80 text-amber-200 border-amber-600/70 font-semibold ring-1 ring-amber-500/50' : 'hover:bg-sky-950/40')
                     ]"
                     :title="isCellPending(rIdx, cIdx) ? `Perubahan belum disimpan (Sebelumnya: ${pendingEdits[`${rIdx}_${cIdx}`]?.oldVal})` : (typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val))"
@@ -3770,7 +3773,10 @@ const currentPage = computed({
   },
 });
 
+const selectedGridCell = ref<{ rIdx: number; cIdx: number } | null>(null);
+
 watch([activeQueryTabId, gridSearchQuery, currentPage], () => {
+  selectedGridCell.value = null;
   resetGridScroll();
 });
 
@@ -3780,6 +3786,9 @@ watch(
     const maxScroll = Math.max(0, len * GRID_ROW_HEIGHT - gridViewportHeight.value);
     if (gridScrollTop.value > maxScroll) {
       resetGridScroll();
+    }
+    if (selectedGridCell.value && !displayRowEntries.value.some(e => e.origIdx === selectedGridCell.value?.rIdx)) {
+      selectedGridCell.value = null;
     }
   }
 );
@@ -5886,10 +5895,112 @@ function saveInlineCellEdit(rIdx: number, cIdx: number) {
   editingCell.value = null;
 }
 
+function selectGridCell(rIdx: number, cIdx: number) {
+  selectedGridCell.value = { rIdx, cIdx };
+  if (!editingCell.value) {
+    gridScrollRef.value?.focus({ preventScroll: true });
+  }
+}
+
+async function copySelectedGridCell(): Promise<boolean> {
+  if (!selectedGridCell.value || !queryResult.value?.rows) return false;
+  const { rIdx, cIdx } = selectedGridCell.value;
+  const row = queryResult.value.rows[rIdx];
+  if (!row || cIdx < 0 || cIdx >= row.length) return false;
+  const val = row[cIdx];
+  const textToCopy = val === null ? 'NULL' : (typeof val === 'object' ? JSON.stringify(val) : String(val));
+  try {
+    await navigator.clipboard.writeText(textToCopy);
+    dialogStore.showToast('Nilai sel berhasil disalin', 'success', 1500);
+    return true;
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal menyalin sel: ${err?.message || err}`, 'error', 2500);
+    return false;
+  }
+}
+
+function isEditableElementFocused(): boolean {
+  const el = document.activeElement as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+}
+
+function handleGridKeyDown(e: KeyboardEvent) {
+  if (activeViewTab.value !== 'data' || !queryResult.value?.columns?.length) return;
+  if (editingCell.value || isEditableElementFocused()) return;
+
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
+    const selText = window.getSelection()?.toString() || '';
+    if (selText.length > 0) return;
+    if (selectedGridCell.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      void copySelectedGridCell();
+    }
+    return;
+  }
+
+  if (!selectedGridCell.value) return;
+
+  const entries = displayRowEntries.value;
+  const colCount = queryResult.value.columns.length;
+  if (entries.length === 0 || colCount === 0) return;
+
+  const curDisplayIdx = entries.findIndex(item => item.origIdx === selectedGridCell.value?.rIdx);
+  if (curDisplayIdx < 0) return;
+  const curCol = selectedGridCell.value.cIdx;
+
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    selectedGridCell.value = null;
+    return;
+  }
+
+  if (e.key === 'Enter' || e.key === 'F2') {
+    e.preventDefault();
+    const entry = entries[curDisplayIdx];
+    if (entry) {
+      startInlineCellEdit(entry.origIdx, curCol, entry.row[curCol]);
+    }
+    return;
+  }
+
+  let nextDisplayIdx = curDisplayIdx;
+  let nextCol = curCol;
+  if (e.key === 'ArrowDown') nextDisplayIdx = Math.min(entries.length - 1, curDisplayIdx + 1);
+  else if (e.key === 'ArrowUp') nextDisplayIdx = Math.max(0, curDisplayIdx - 1);
+  else if (e.key === 'ArrowRight') nextCol = Math.min(colCount - 1, curCol + 1);
+  else if (e.key === 'ArrowLeft') nextCol = Math.max(0, curCol - 1);
+  else return;
+
+  e.preventDefault();
+  const nextEntry = entries[nextDisplayIdx];
+  if (!nextEntry) return;
+  selectedGridCell.value = { rIdx: nextEntry.origIdx, cIdx: nextCol };
+
+  // Keep newly focused row inside the virtualized viewport
+  const scroller = gridScrollRef.value;
+  if (scroller) {
+    const headerHeight = 32;
+    const rowTop = nextDisplayIdx * GRID_ROW_HEIGHT;
+    const rowBottom = rowTop + GRID_ROW_HEIGHT;
+    if (rowTop < scroller.scrollTop) {
+      scroller.scrollTop = rowTop;
+      gridScrollTop.value = rowTop;
+    } else if (rowBottom > scroller.scrollTop + scroller.clientHeight - headerHeight) {
+      const targetTop = Math.max(0, rowBottom - (scroller.clientHeight - headerHeight));
+      scroller.scrollTop = targetTop;
+      gridScrollTop.value = targetTop;
+    }
+  }
+}
+
 function openCellContextMenu(e: MouseEvent, rIdx: number, cIdx: number, row: any[], value: any) {
   if (!queryResult.value) return;
   const colName = queryResult.value.columns[cIdx];
   if (colName === undefined) return;
+  selectedGridCell.value = { rIdx, cIdx };
   cellContextMenu.value = {
     visible: true,
     x: Math.min(e.clientX, window.innerWidth - 220),
@@ -6689,6 +6800,30 @@ function handleWindowKeyDown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R')) {
     e.preventDefault();
     refreshData();
+    return;
+  }
+  if (
+    (e.ctrlKey || e.metaKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    (e.key === 'c' || e.key === 'C') &&
+    activeViewTab.value === 'data' &&
+    selectedGridCell.value &&
+    !editingCell.value &&
+    !isEditableElementFocused() &&
+    !isTableDesignerOpen.value &&
+    !isProcesslistOpen.value &&
+    !isUserManagerOpen.value &&
+    !isEditModalOpen.value &&
+    !isInsertModalOpen.value &&
+    !isHealthModalOpen.value &&
+    !isSnippetsDrawerOpen.value
+  ) {
+    const selText = window.getSelection()?.toString() || '';
+    if (selText.length === 0) {
+      e.preventDefault();
+      void copySelectedGridCell();
+    }
   }
 }
 
