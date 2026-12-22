@@ -2276,9 +2276,21 @@ pub async fn dbms_execute_query(
     config: crate::dbms::DbConnectionConfig,
     selected_db: Option<String>,
     query: String,
+    query_id: Option<String>,
 ) -> Result<Vec<crate::dbms::DbQueryResult>, String> {
     let resolved = resolve_db_config_with_tunnel(&app, &state, config).await?;
-    state.dbms_manager.execute_query(&resolved, selected_db, &query).await
+    state
+        .dbms_manager
+        .execute_query_with_id(&resolved, selected_db, &query, query_id.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn dbms_cancel_query(
+    state: State<'_, AppState>,
+    query_id: String,
+) -> Result<bool, String> {
+    state.dbms_manager.cancel_query(&query_id).await
 }
 
 #[tauri::command]

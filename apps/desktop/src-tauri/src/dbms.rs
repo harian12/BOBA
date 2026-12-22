@@ -221,10 +221,55 @@ struct StoredImportJob {
     pub base_elapsed_ms: u64,
 }
 
+struct ActiveQueryEntry {
+    config: DbConnectionConfig,
+    engine: String,
+    server_conn_id: Option<i64>,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct ActiveQueryGuard {
+    map: Arc<Mutex<HashMap<String, ActiveQueryEntry>>>,
+    query_id: Option<String>,
+}
+
+impl Drop for ActiveQueryGuard {
+    fn drop(&mut self) {
+        if let Some(ref id) = self.query_id {
+            self.map.lock().remove(id);
+        }
+    }
+}
+
+async fn run_cancellable<F, T>(
+    fut: F,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    use std::sync::atomic::Ordering;
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(());
+    }
+    tokio::pin!(fut);
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(150), &mut fut).await {
+            Ok(val) => return Ok(val),
+            Err(_) => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
 pub struct DbmsManager {
     mysql_pools: Arc<Mutex<HashMap<String, sqlx::MySqlPool>>>,
     pg_pools: Arc<Mutex<HashMap<String, sqlx::PgPool>>>,
     sqlite_pools: Arc<Mutex<HashMap<String, sqlx::SqlitePool>>>,
+    active_queries: Arc<Mutex<HashMap<String, ActiveQueryEntry>>>,
     active_dumps: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU8>>>>,
     dump_window_contexts: Arc<Mutex<HashMap<String, DbDumpWindowContext>>>,
     dump_jobs: Arc<Mutex<Vec<StoredDumpJob>>>,
@@ -536,6 +581,7 @@ impl DbmsManager {
             mysql_pools: Arc::new(Mutex::new(HashMap::new())),
             pg_pools: Arc::new(Mutex::new(HashMap::new())),
             sqlite_pools: Arc::new(Mutex::new(HashMap::new())),
+            active_queries: Arc::new(Mutex::new(HashMap::new())),
             active_dumps: Arc::new(Mutex::new(HashMap::new())),
             dump_window_contexts: Arc::new(Mutex::new(HashMap::new())),
             dump_jobs: Arc::new(Mutex::new(Vec::new())),
@@ -1839,14 +1885,122 @@ impl DbmsManager {
         selected_db: Option<String>,
         query: &str,
     ) -> Result<Vec<DbQueryResult>, String> {
+        self.execute_query_with_id(config, selected_db, query, None)
+            .await
+    }
+
+    pub async fn cancel_query(&self, query_id: &str) -> Result<bool, String> {
+        use std::sync::atomic::Ordering;
+        let (config, engine, server_conn_id) = {
+            let guard = self.active_queries.lock();
+            let Some(entry) = guard.get(query_id) else {
+                return Ok(false);
+            };
+            entry.cancel_flag.store(true, Ordering::SeqCst);
+            (
+                entry.config.clone(),
+                entry.engine.clone(),
+                entry.server_conn_id,
+            )
+        };
+
+        if let Some(sid) = server_conn_id {
+            match engine.as_str() {
+                "mysql" | "mariadb" => {
+                    let url = Self::build_mysql_url(&config);
+                    let pool = sqlx::mysql::MySqlPoolOptions::new()
+                        .max_connections(1)
+                        .acquire_timeout(std::time::Duration::from_secs(10))
+                        .connect(&url)
+                        .await
+                        .map_err(|e| format!("Gagal membuka koneksi pembatalan MySQL: {}", e))?;
+                    let res = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        sqlx::query(&format!("KILL QUERY {}", sid)).execute(&pool),
+                    )
+                    .await;
+                    pool.close().await;
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            if !msg.contains("Unknown thread id") {
+                                return Err(format!("Gagal membatalkan query MySQL: {}", msg));
+                            }
+                        }
+                        Err(_) => return Err("Timeout mengirim KILL QUERY ke MySQL.".to_string()),
+                    }
+                }
+                "postgres" | "postgresql" => {
+                    let pid = i32::try_from(sid)
+                        .map_err(|_| format!("PID PostgreSQL tidak valid: {}", sid))?;
+                    let url = Self::build_pg_url(&config);
+                    let pool = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(1)
+                        .acquire_timeout(std::time::Duration::from_secs(10))
+                        .connect(&url)
+                        .await
+                        .map_err(|e| {
+                            format!("Gagal membuka koneksi pembatalan PostgreSQL: {}", e)
+                        })?;
+                    let res = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        sqlx::query("SELECT pg_cancel_backend($1)")
+                            .bind(pid)
+                            .execute(&pool),
+                    )
+                    .await;
+                    pool.close().await;
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            return Err(format!("Gagal membatalkan query PostgreSQL: {}", e));
+                        }
+                        Err(_) => {
+                            return Err("Timeout mengirim pg_cancel_backend ke PostgreSQL.".to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(true)
+    }
+
+    pub async fn execute_query_with_id(
+        &self,
+        config: &DbConnectionConfig,
+        selected_db: Option<String>,
+        query: &str,
+        query_id: Option<&str>,
+    ) -> Result<Vec<DbQueryResult>, String> {
         let statements = split_sql_statements_for_engine(query, &config.engine);
         if statements.is_empty() {
             return Ok(vec![]);
         }
 
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let engine_lower = config.engine.to_lowercase();
+        let _query_guard = ActiveQueryGuard {
+            map: self.active_queries.clone(),
+            query_id: query_id.map(|s| s.to_string()),
+        };
+        if let Some(qid) = query_id {
+            self.active_queries.lock().insert(
+                qid.to_string(),
+                ActiveQueryEntry {
+                    config: config.clone(),
+                    engine: engine_lower.clone(),
+                    server_conn_id: None,
+                    cancel_flag: cancel_flag.clone(),
+                },
+            );
+        }
+
         let mut results = Vec::new();
 
-        match config.engine.to_lowercase().as_str() {
+        match engine_lower.as_str() {
             "mysql" | "mariadb" => {
                 let mut cfg = config.clone();
                 if let Some(ref db) = selected_db {
@@ -1871,6 +2025,19 @@ impl DbmsManager {
                     let _ = sqlx::query(&format!("USE {}", quote_mysql_identifier(db))).execute(&pool).await;
                 }
 
+                if let Some(qid) = query_id {
+                    if let Ok((conn_id,)) =
+                        sqlx::query_as::<_, (i64,)>("SELECT CAST(CONNECTION_ID() AS SIGNED)")
+                            .fetch_one(&pool)
+                            .await
+                    {
+                        if let Some(entry) = self.active_queries.lock().get_mut(qid) {
+                            entry.config = cfg.clone();
+                            entry.server_conn_id = Some(conn_id);
+                        }
+                    }
+                }
+
                 for stmt in statements {
                     let start = Instant::now();
                     let trimmed = stmt.trim();
@@ -1878,18 +2045,20 @@ impl DbmsManager {
 
                     if is_select {
                         use sqlx::Row;
-                        let rows = match tokio::time::timeout(
-                            std::time::Duration::from_secs(120),
+                        let rows = match run_cancellable(
                             sqlx::query(trimmed).fetch_all(&pool),
-                        ).await {
+                            &cancel_flag,
+                        )
+                        .await
+                        {
                             Ok(Ok(r)) => r,
                             Ok(Err(e)) => {
                                 pool.close().await;
                                 return Err(format!("Query error on '{}': {}", trimmed, e));
                             }
-                            Err(_) => {
+                            Err(()) => {
                                 pool.close().await;
-                                return Err(format!("Query timed out after 120s on '{}'", trimmed));
+                                return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
 
@@ -1976,18 +2145,20 @@ impl DbmsManager {
                             error: None,
                         });
                     } else {
-                        let res = match tokio::time::timeout(
-                            std::time::Duration::from_secs(120),
+                        let res = match run_cancellable(
                             sqlx::raw_sql(trimmed).execute(&pool),
-                        ).await {
+                            &cancel_flag,
+                        )
+                        .await
+                        {
                             Ok(Ok(r)) => r,
                             Ok(Err(e)) => {
                                 pool.close().await;
                                 return Err(format!("Execution error on '{}': {}", trimmed, e));
                             }
-                            Err(_) => {
+                            Err(()) => {
                                 pool.close().await;
-                                return Err(format!("Execution timed out after 120s on '{}'", trimmed));
+                                return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
 
@@ -2027,6 +2198,19 @@ impl DbmsManager {
                     .await
                     .map_err(|e| format!("PostgreSQL connection error: {}", e))?;
 
+                if let Some(qid) = query_id {
+                    if let Ok((pid,)) =
+                        sqlx::query_as::<_, (i64,)>("SELECT pg_backend_pid()::bigint")
+                            .fetch_one(&pool)
+                            .await
+                    {
+                        if let Some(entry) = self.active_queries.lock().get_mut(qid) {
+                            entry.config = cfg.clone();
+                            entry.server_conn_id = Some(pid);
+                        }
+                    }
+                }
+
                 for stmt in statements {
                     let start = Instant::now();
                     let trimmed = stmt.trim();
@@ -2034,18 +2218,20 @@ impl DbmsManager {
 
                     if is_select {
                         use sqlx::Row;
-                        let rows = match tokio::time::timeout(
-                            std::time::Duration::from_secs(120),
+                        let rows = match run_cancellable(
                             sqlx::query(trimmed).fetch_all(&pool),
-                        ).await {
+                            &cancel_flag,
+                        )
+                        .await
+                        {
                             Ok(Ok(r)) => r,
                             Ok(Err(e)) => {
                                 pool.close().await;
                                 return Err(format!("Query error on '{}': {}", trimmed, e));
                             }
-                            Err(_) => {
+                            Err(()) => {
                                 pool.close().await;
-                                return Err(format!("Query timed out after 120s on '{}'", trimmed));
+                                return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
 
@@ -2126,18 +2312,20 @@ impl DbmsManager {
                             error: None,
                         });
                     } else {
-                        let res = match tokio::time::timeout(
-                            std::time::Duration::from_secs(120),
+                        let res = match run_cancellable(
                             sqlx::raw_sql(trimmed).execute(&pool),
-                        ).await {
+                            &cancel_flag,
+                        )
+                        .await
+                        {
                             Ok(Ok(r)) => r,
                             Ok(Err(e)) => {
                                 pool.close().await;
                                 return Err(format!("Execution error on '{}': {}", trimmed, e));
                             }
-                            Err(_) => {
+                            Err(()) => {
                                 pool.close().await;
-                                return Err(format!("Execution timed out after 120s on '{}'", trimmed));
+                                return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
 
@@ -2177,18 +2365,20 @@ impl DbmsManager {
 
                     if is_select {
                         use sqlx::Row;
-                        let rows = match tokio::time::timeout(
-                            std::time::Duration::from_secs(120),
+                        let rows = match run_cancellable(
                             sqlx::query(trimmed).fetch_all(&pool),
-                        ).await {
+                            &cancel_flag,
+                        )
+                        .await
+                        {
                             Ok(Ok(r)) => r,
                             Ok(Err(e)) => {
                                 pool.close().await;
                                 return Err(format!("Query error on '{}': {}", trimmed, e));
                             }
-                            Err(_) => {
+                            Err(()) => {
                                 pool.close().await;
-                                return Err(format!("Query timed out after 120s on '{}'", trimmed));
+                                return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
 
@@ -2255,18 +2445,20 @@ impl DbmsManager {
                             error: None,
                         });
                     } else {
-                        let res = match tokio::time::timeout(
-                            std::time::Duration::from_secs(120),
+                        let res = match run_cancellable(
                             sqlx::raw_sql(trimmed).execute(&pool),
-                        ).await {
+                            &cancel_flag,
+                        )
+                        .await
+                        {
                             Ok(Ok(r)) => r,
                             Ok(Err(e)) => {
                                 pool.close().await;
                                 return Err(format!("Execution error on '{}': {}", trimmed, e));
                             }
-                            Err(_) => {
+                            Err(()) => {
                                 pool.close().await;
-                                return Err(format!("Execution timed out after 120s on '{}'", trimmed));
+                                return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
 

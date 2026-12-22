@@ -350,6 +350,17 @@
               <span>{{ isActiveTabExecuting ? 'Menjalankan...' : 'Jalankan (Ctrl+Enter)' }}</span>
             </button>
 
+            <button
+              v-if="isActiveTabExecuting && activeTabQueryId"
+              @click="cancelActiveTabQuery"
+              :disabled="cancellingTabId === activeQueryTabId"
+              class="px-2.5 py-1 bg-rose-700 hover:bg-rose-600 disabled:opacity-50 text-white rounded font-medium text-xs shadow transition flex items-center space-x-1"
+              title="Hentikan query yang sedang berjalan di tab ini dan di server database"
+            >
+              <Icon icon="lucide:square" class="w-3 h-3 fill-current" />
+              <span>{{ cancellingTabId === activeQueryTabId ? 'Membatalkan...' : 'Batalkan' }}</span>
+            </button>
+
             <!-- Fitur 4: Visual EXPLAIN Button -->
             <button
               @click="handleExplainQuery"
@@ -565,6 +576,17 @@
 
           <!-- Actions: Refresh, Insert Row & Export Tools -->
           <div class="flex items-center space-x-1.5">
+            <button
+              v-if="activeViewTab === 'data' && isActiveTabExecuting && activeTabQueryId"
+              @click="cancelActiveTabQuery"
+              :disabled="cancellingTabId === activeQueryTabId"
+              class="px-2.5 py-1 bg-rose-700 hover:bg-rose-600 disabled:opacity-50 text-white rounded text-[11px] font-medium transition flex items-center space-x-1 shadow-sm"
+              title="Hentikan query yang sedang berjalan di tab ini dan di server database"
+            >
+              <Icon icon="lucide:square" class="w-3 h-3 fill-current" />
+              <span>{{ cancellingTabId === activeQueryTabId ? 'Membatalkan...' : 'Batalkan' }}</span>
+            </button>
+
             <button
               v-if="activeViewTab === 'data'"
               @click="refreshData()"
@@ -1115,6 +1137,15 @@
             >
               <Icon icon="lucide:loader-2" class="w-6 h-6 text-sky-400 animate-spin" />
               <div class="text-xs text-slate-300 font-medium">Menjalankan query...</div>
+              <button
+                v-if="activeTabQueryId"
+                @click="cancelActiveTabQuery"
+                :disabled="cancellingTabId === activeQueryTabId"
+                class="mt-1 px-3 py-1 bg-rose-700 hover:bg-rose-600 disabled:opacity-50 text-white rounded text-xs font-medium transition flex items-center space-x-1.5 shadow"
+              >
+                <Icon icon="lucide:square" class="w-3 h-3 fill-current" />
+                <span>{{ cancellingTabId === activeQueryTabId ? 'Membatalkan...' : 'Batalkan Query' }}</span>
+              </button>
             </div>
 
             <!-- Empty State / DDL Execution Success State Grid -->
@@ -3780,8 +3811,17 @@ function selectQueryTab(qTab: SubQueryTab) {
 }
 
 function closeQueryTab(id: string) {
+  // Closing a tab intentionally does NOT cancel the running query on the server.
   delete queryReqSeqByTab[id];
   delete countReqSeqByTab[id];
+  if (id in activeQueryIdsByTab.value) {
+    const copy = { ...activeQueryIdsByTab.value };
+    delete copy[id];
+    activeQueryIdsByTab.value = copy;
+  }
+  if (cancellingTabId.value === id) {
+    cancellingTabId.value = null;
+  }
   if (explainTabId.value === id) {
     explainResult.value = null;
     explainTabId.value = null;
@@ -3806,9 +3846,36 @@ function closeQueryTab(id: string) {
 
 const executing = ref(false);
 const runningTabCounts = ref<Record<string, number>>({});
+const activeQueryIdsByTab = ref<Record<string, string>>({});
+const cancellingTabId = ref<string | null>(null);
 const queryReqSeqByTab: Record<string, number> = {};
 const countReqSeqByTab: Record<string, number> = {};
 let explainReqSeq = 0;
+
+const activeTabQueryId = computed<string | null>(() => {
+  const id = activeQueryTabId.value;
+  return id ? (activeQueryIdsByTab.value[id] ?? null) : null;
+});
+
+async function cancelActiveTabQuery() {
+  const tabId = activeQueryTabId.value;
+  const queryId = activeTabQueryId.value;
+  if (!tabId || !queryId || cancellingTabId.value === tabId) return;
+  cancellingTabId.value = tabId;
+  dialogStore.showToast('Membatalkan query di server...', 'info', 2500);
+  try {
+    const cancelled = await tauriBridge.dbmsCancelQuery(queryId);
+    if (!cancelled) {
+      dialogStore.showToast('Query sudah selesai sebelum dibatalkan.', 'info', 2500);
+    }
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal membatalkan query di server: ${err?.message || err}`, 'error', 4000);
+  } finally {
+    if (cancellingTabId.value === tabId) {
+      cancellingTabId.value = null;
+    }
+  }
+}
 
 function isTabExecuting(tabId: string | undefined): boolean {
   if (!tabId) return false;
@@ -5162,6 +5229,10 @@ async function executeQuery(customQuery?: string): Promise<boolean> {
   const targetTabId = targetTab?.id;
   const reqKey = targetTabId || '__global__';
   const reqId = (queryReqSeqByTab[reqKey] = (queryReqSeqByTab[reqKey] ?? 0) + 1);
+  const queryId = `dbq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  if (targetTabId) {
+    activeQueryIdsByTab.value = { ...activeQueryIdsByTab.value, [targetTabId]: queryId };
+  }
   markTabExecuting(targetTabId, 1);
   if (targetTab) {
     targetTab.errorMessage = null;
@@ -5173,7 +5244,8 @@ async function executeQuery(customQuery?: string): Promise<boolean> {
     const resList = await tauriBridge.dbmsExecuteQuery(
       props.tab.dbConnection,
       activeDatabase.value || undefined,
-      q
+      q,
+      queryId
     );
     // Ignore stale response if a newer query ran on this tab or tab was closed
     if (queryReqSeqByTab[reqKey] !== reqId) return false;
@@ -5212,6 +5284,14 @@ async function executeQuery(customQuery?: string): Promise<boolean> {
     }
     return false;
   } finally {
+    if (targetTabId && activeQueryIdsByTab.value[targetTabId] === queryId) {
+      const copy = { ...activeQueryIdsByTab.value };
+      delete copy[targetTabId];
+      activeQueryIdsByTab.value = copy;
+    }
+    if (targetTabId && cancellingTabId.value === targetTabId) {
+      cancellingTabId.value = null;
+    }
     if (!targetTabId || queryTabs.value.some(t => t.id === targetTabId)) {
       markTabExecuting(targetTabId, -1);
     }

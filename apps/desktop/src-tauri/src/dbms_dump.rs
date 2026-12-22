@@ -488,16 +488,6 @@ fn write_f64(v: f64, out: &mut String) {
 }
 
 #[inline]
-fn write_f32(v: f32, out: &mut String) {
-    if v.is_finite() {
-        let mut buf = ryu::Buffer::new();
-        out.push_str(buf.format_finite(v));
-    } else {
-        out.push_str("NULL");
-    }
-}
-
-#[inline]
 fn push_2d(buf: &mut [u8], pos: &mut usize, v: u32) {
     buf[*pos] = b'0' + ((v / 10) % 10) as u8;
     buf[*pos + 1] = b'0' + (v % 10) as u8;

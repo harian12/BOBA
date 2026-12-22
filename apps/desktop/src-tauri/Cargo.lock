@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "boba-desktop"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "aes-gcm",
  "argon2",
