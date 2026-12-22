@@ -3,7 +3,9 @@
     v-if="importStore.isTrayVisible && importStore.jobs.length > 0"
     :class="[
       'fixed right-4 z-[59] pointer-events-none select-none font-sans transition-all',
-      dumpStore.isTrayVisible && dumpStore.jobs.length > 0 ? 'bottom-16' : 'bottom-4'
+      dumpStore.isTrayVisible && dumpStore.jobs.length > 0
+        ? (dumpStore.isMinimized ? 'bottom-16' : 'bottom-[380px]')
+        : 'bottom-4'
     ]"
   >
     <!-- Mode Minimized -->

@@ -30,8 +30,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: 'Tab Sesi',
     hint: 'Berlaku di mana saja',
     items: [
-      { keys: ['Ctrl', 'Tab'], description: 'Pindah ke tab berikutnya' },
-      { keys: ['Ctrl', 'Shift', 'Tab'], description: 'Pindah ke tab sebelumnya' },
+      { keys: ['Ctrl', 'Tab'], description: 'Pindah ke tab berikutnya (sub-tab query saat di DBMS)' },
+      { keys: ['Ctrl', 'Shift', 'Tab'], description: 'Pindah ke tab sebelumnya (sub-tab query saat di DBMS)' },
       { keys: ['Ctrl', '`'], description: 'Pindah ke tab berikutnya' },
       { keys: ['Ctrl', 'PageDown'], description: 'Pindah ke tab berikutnya' },
       { keys: ['Ctrl', 'PageUp'], description: 'Pindah ke tab sebelumnya' },
@@ -40,7 +40,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: ['Alt', '→'], description: 'Pindah ke tab berikutnya' },
       { keys: ['Ctrl', 'W'], description: 'Tutup tab aktif' },
       { keys: ['Ctrl', 'Shift', 'W'], description: 'Tutup tab sesi teratas' },
-      { keys: ['Ctrl', 'T'], description: 'Sub-tab query baru di tab DBMS' },
+      { keys: ['Ctrl', 'T'], description: 'Sub-tab query baru di tab DBMS (atau Ctrl+N)' },
     ],
   },
   {
@@ -82,6 +82,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: 'Database',
     hint: 'Saat tab DBMS aktif',
     items: [
+      { keys: ['Ctrl', 'Tab'], description: 'Pindah ke sub-tab query berikutnya' },
+      { keys: ['Ctrl', 'Shift', 'Tab'], description: 'Pindah ke sub-tab query sebelumnya' },
       { keys: ['Ctrl', 'Enter'], description: 'Jalankan query di kursor' },
       { keys: ['Ctrl', 'R'], description: 'Muat ulang data tabel atau query' },
       { keys: ['↑', '↓'], description: 'Pilih saran di daftar autocomplete' },

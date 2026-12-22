@@ -52,7 +52,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue';
+import { nextTick, onUnmounted, ref, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import { SHORTCUT_GROUPS } from '../constants/shortcuts.js';
 
@@ -84,6 +84,10 @@ watch(
     else window.removeEventListener('keydown', onKeyDown, true);
   }
 );
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeyDown, true);
+});
 </script>
 
 <style scoped>

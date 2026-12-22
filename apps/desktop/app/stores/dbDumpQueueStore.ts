@@ -74,8 +74,11 @@ export const useDbDumpQueueStore = defineStore('dbDumpQueue', () => {
         }
         if (!job) return;
 
-        // Guard against stale non-terminal events overwriting a terminal state after async refresh
+        // Guard against stale non-terminal events overwriting terminal or paused states after async refresh
         if (TERMINAL_STATUSES.has(job.status) && !TERMINAL_STATUSES.has(evt.status)) {
+          return;
+        }
+        if ((job.status === 'paused' || job.status === 'interrupted') && evt.status === 'running') {
           return;
         }
         if (evt.status === job.status && evt.dumpedRows < job.dumpedRows && evt.status === 'running') {
@@ -168,10 +171,19 @@ export const useDbDumpQueueStore = defineStore('dbDumpQueue', () => {
 
   async function pauseJob(dumpId: string) {
     const job = jobs.value.find(j => j.id === dumpId);
+    const prevMsg = job?.message;
     if (job) {
       job.message = 'Menyimpan checkpoint & menjeda stream...';
     }
-    await tauriBridge.dbmsPauseDump(dumpId);
+    try {
+      await tauriBridge.dbmsPauseDump(dumpId);
+      await refreshJobs();
+    } catch (err) {
+      if (job && prevMsg !== undefined) {
+        job.message = prevMsg;
+      }
+      throw err;
+    }
   }
 
   async function resumeJob(dumpId: string) {

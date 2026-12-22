@@ -279,11 +279,135 @@ pub struct DbmsManager {
 }
 
 fn decimal_to_json_number_or_string(s: String) -> Value {
-    if let Ok(num) = s.parse::<serde_json::Number>() {
+    let trimmed = s.trim();
+    // Preserve exact precision for decimals that exceed IEEE-754 f64 safe digits (~15).
+    let sig_digits = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .skip_while(|c| *c == '0')
+        .count();
+    if sig_digits > 15 {
+        return Value::String(trimmed.to_string());
+    }
+    if let Ok(num) = trimmed.parse::<serde_json::Number>() {
         Value::Number(num)
     } else {
-        Value::String(s)
+        Value::String(trimmed.to_string())
     }
+}
+
+fn format_fractional_seconds(nanos: u32) -> String {
+    if nanos == 0 {
+        String::new()
+    } else {
+        let s = format!(".{:09}", nanos);
+        s.trim_end_matches('0').to_string()
+    }
+}
+
+fn format_naive_datetime(dt: chrono::NaiveDateTime) -> String {
+    format!(
+        "{}{}",
+        dt.format("%Y-%m-%d %H:%M:%S"),
+        format_fractional_seconds(dt.and_utc().timestamp_subsec_nanos())
+    )
+}
+
+fn format_naive_time(t: chrono::NaiveTime) -> String {
+    use chrono::Timelike;
+    format!(
+        "{}{}",
+        t.format("%H:%M:%S"),
+        format_fractional_seconds(t.nanosecond())
+    )
+}
+
+fn format_utc_datetime_local(dt: chrono::DateTime<chrono::Utc>, with_offset: bool) -> String {
+    let local = dt.with_timezone(&chrono::Local);
+    let frac = format_fractional_seconds(dt.timestamp_subsec_nanos());
+    if with_offset {
+        format!(
+            "{}{}{}",
+            local.format("%Y-%m-%d %H:%M:%S"),
+            frac,
+            local.format("%:z")
+        )
+    } else {
+        format!("{}{}", local.format("%Y-%m-%d %H:%M:%S"), frac)
+    }
+}
+
+fn split_redis_commands(input: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut chars = line.chars().peekable();
+        let mut quote: Option<char> = None;
+        let mut token_started = false;
+
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        match next {
+                            'n' => current.push('\n'),
+                            'r' => current.push('\r'),
+                            't' => current.push('\t'),
+                            other => current.push(other),
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            } else if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+                token_started = true;
+            } else if ch.is_whitespace() {
+                if token_started {
+                    args.push(std::mem::take(&mut current));
+                    token_started = false;
+                }
+            } else if ch == '\\' {
+                token_started = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                } else {
+                    current.push('\\');
+                }
+            } else {
+                token_started = true;
+                current.push(ch);
+            }
+        }
+        if token_started {
+            args.push(current);
+        }
+        if !args.is_empty() {
+            commands.push(args);
+        }
+    }
+    commands
+}
+
+fn parse_redis_db_index(selected_db: Option<&str>, cfg_db: Option<&str>) -> Option<i64> {
+    let raw = selected_db
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg_db.map(str::trim).filter(|s| !s.is_empty()))?;
+    let stripped = raw
+        .strip_prefix("db")
+        .or_else(|| raw.strip_prefix("DB"))
+        .unwrap_or(raw);
+    stripped.parse::<i64>().ok().filter(|n| *n >= 0)
 }
 
 fn percent_encode(value: &str) -> String {
@@ -396,8 +520,8 @@ fn split_sql_statements_for_engine(sql: &str, engine: &str) -> Vec<String> {
             continue;
         }
 
-        // Line comments: -- or #
-        if (b == b'-' && next == Some(b'-')) || b == b'#' {
+        // Line comments: -- (all SQL engines) or # (MySQL/MariaDB only)
+        if (b == b'-' && next == Some(b'-')) || (is_mysql && b == b'#') {
             while i < len {
                 let ch = sql[i..].chars().next().unwrap();
                 current.push(ch);
@@ -409,13 +533,13 @@ fn split_sql_statements_for_engine(sql: &str, engine: &str) -> Vec<String> {
             continue;
         }
 
-        // Block comment: /* ... */
+        // Block comment: /* ... */ (nested only in PostgreSQL)
         if b == b'/' && next == Some(b'*') {
             current.push_str("/*");
             i += 2;
             let mut depth = 1usize;
             while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                if is_pg && bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                     current.push_str("/*");
                     i += 2;
                     depth += 1;
@@ -433,7 +557,7 @@ fn split_sql_statements_for_engine(sql: &str, engine: &str) -> Vec<String> {
         }
 
         // PostgreSQL dollar-quoting: $$...$$ or $tag$...$tag$
-        if b == b'$' {
+        if is_pg && b == b'$' {
             let prev_is_ident = i > 0
                 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if !prev_is_ident {
@@ -470,7 +594,7 @@ fn split_sql_statements_for_engine(sql: &str, engine: &str) -> Vec<String> {
             in_double = true;
             current.push('"');
             i += 1;
-        } else if b == b'`' {
+        } else if !is_pg && b == b'`' {
             in_backtick = true;
             current.push('`');
             i += 1;
@@ -504,21 +628,175 @@ fn quote_mysql_identifier(identifier: &str) -> String {
     format!("`{}`", identifier.replace('`', "``"))
 }
 
-fn is_select_like(stmt: &str) -> bool {
+fn has_top_level_returning_keyword(sql: &str, engine: &str) -> bool {
+    let eng = engine.to_ascii_lowercase();
+    let is_mysql = matches!(eng.as_str(), "mysql" | "mariadb");
+    let is_pg = matches!(eng.as_str(), "postgres" | "postgresql");
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_single_escape = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut dollar_tag: Option<&[u8]> = None;
+
+    while i < len {
+        let b = bytes[i];
+        let next = if i + 1 < len { Some(bytes[i + 1]) } else { None };
+        if let Some(tag) = dollar_tag {
+            if bytes[i..].starts_with(tag) {
+                i += tag.len();
+                dollar_tag = None;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_single {
+            if in_single_escape && b == b'\\' && next.is_some() {
+                i += 2;
+            } else if b == b'\'' {
+                if next == Some(b'\'') {
+                    i += 2;
+                } else {
+                    in_single = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if next == Some(b'"') {
+                    i += 2;
+                } else {
+                    in_double = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if next == Some(b'`') {
+                    i += 2;
+                } else {
+                    in_backtick = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == b'-' && next == Some(b'-')) || (is_mysql && b == b'#') {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if is_pg && bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if is_pg && b == b'$' {
+            let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_ident {
+                let mut j = i + 1;
+                if j < len && (bytes[j] == b'$' || bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'$' {
+                        dollar_tag = Some(&bytes[i..=j]);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if b == b'\'' {
+            in_single = true;
+            in_single_escape = is_mysql
+                || (is_pg
+                    && i > 0
+                    && matches!(bytes[i - 1], b'E' | b'e')
+                    && (i < 2 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_')));
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if !is_pg && b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].len() >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"RETURNING") {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_idx = i + 9;
+            let next_ok = after_idx == len
+                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_select_like_for_engine(stmt: &str, engine: &str) -> bool {
+    let eng = engine.to_ascii_lowercase();
+    let is_mysql = matches!(eng.as_str(), "mysql" | "mariadb");
+    let is_pg = matches!(eng.as_str(), "postgres" | "postgresql");
     let mut rest = stmt.trim_start();
     loop {
-        if rest.starts_with("--") || rest.starts_with('#') {
+        if rest.starts_with("--") || (is_mysql && rest.starts_with('#')) {
             if let Some(nl) = rest.find('\n') {
                 rest = rest[nl + 1..].trim_start();
             } else {
                 return false;
             }
         } else if rest.starts_with("/*") {
-            if let Some(end) = rest.find("*/") {
-                rest = rest[end + 2..].trim_start();
-            } else {
+            let bytes = rest.as_bytes();
+            let mut i = 2usize;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if is_pg && bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
                 return false;
             }
+            rest = rest[i..].trim_start();
         } else if rest.starts_with('(') {
             rest = rest[1..].trim_start();
         } else {
@@ -526,7 +804,7 @@ fn is_select_like(stmt: &str) -> bool {
         }
     }
     let upper = rest
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || c == '(')
         .next()
         .unwrap_or("")
         .to_ascii_uppercase();
@@ -545,13 +823,18 @@ fn is_select_like(stmt: &str) -> bool {
     ) {
         return true;
     }
+    if is_mysql && matches!(upper.as_str(), "CHECK" | "OPTIMIZE" | "REPAIR" | "ANALYZE") {
+        return true;
+    }
     if matches!(upper.as_str(), "INSERT" | "UPDATE" | "DELETE") {
-        let up_full = rest.to_ascii_uppercase();
-        if up_full.contains(" RETURNING ") || up_full.ends_with(" RETURNING") {
-            return true;
-        }
+        return has_top_level_returning_keyword(rest, engine);
     }
     false
+}
+
+#[cfg(test)]
+fn is_select_like(stmt: &str) -> bool {
+    is_select_like_for_engine(stmt, "postgres")
 }
 
 const SQLITE_SCHEMA_QUERY: &str = "SELECT m.name,
@@ -1139,6 +1422,18 @@ impl DbmsManager {
         }
     }
 
+    pub fn mysql_connect_options(url: &str) -> Result<sqlx::mysql::MySqlConnectOptions, String> {
+        <sqlx::mysql::MySqlConnectOptions as std::str::FromStr>::from_str(url)
+            .map(|opts| opts.timezone(None))
+            .map_err(|e| format!("Invalid MySQL connection URL: {}", e))
+    }
+
+    pub fn build_mysql_connect_options(
+        config: &DbConnectionConfig,
+    ) -> Result<sqlx::mysql::MySqlConnectOptions, String> {
+        Self::mysql_connect_options(&Self::build_mysql_url(config))
+    }
+
     pub fn build_pg_url(config: &DbConnectionConfig) -> String {
         let user = config.username.as_deref().unwrap_or("postgres");
         let pass = config.password.as_deref().unwrap_or("");
@@ -1188,11 +1483,12 @@ impl DbmsManager {
             }
         }
 
+        let opts = Self::mysql_connect_options(url)?;
         let pool = sqlx::mysql::MySqlPoolOptions::new()
             .max_connections(1)
             .idle_timeout(std::time::Duration::from_secs(600))
             .max_lifetime(std::time::Duration::from_secs(1800))
-            .connect(url)
+            .connect_with(opts)
             .await
             .map_err(|e| format!("MySQL error: {}", e))?;
         self.mysql_pools
@@ -1221,7 +1517,35 @@ impl DbmsManager {
         Ok(pool)
     }
 
+    pub fn build_sqlite_connect_options(path: &str) -> sqlx::sqlite::SqliteConnectOptions {
+        sqlx::sqlite::SqliteConnectOptions::new().filename(path)
+    }
+
+    async fn sqlite_pool_for_path(&self, path: &str) -> Result<sqlx::SqlitePool, String> {
+        let key = format!("path:{}", path);
+        if let Some(pool) = self.sqlite_pools.lock().get(&key).cloned() {
+            if !pool.is_closed() {
+                return Ok(pool);
+            }
+        }
+
+        let opts = Self::build_sqlite_connect_options(path);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .idle_timeout(std::time::Duration::from_secs(600))
+            .max_lifetime(std::time::Duration::from_secs(1800))
+            .connect_with(opts)
+            .await
+            .map_err(|e| format!("SQLite error: {}", e))?;
+        self.sqlite_pools.lock().insert(key, pool.clone());
+        Ok(pool)
+    }
+
     async fn sqlite_pool(&self, url: &str) -> Result<sqlx::SqlitePool, String> {
+        if let Some(path) = url.strip_prefix("sqlite://") {
+            return self.sqlite_pool_for_path(path).await;
+        }
         if let Some(pool) = self.sqlite_pools.lock().get(url).cloned() {
             if !pool.is_closed() {
                 return Ok(pool);
@@ -1230,6 +1554,7 @@ impl DbmsManager {
 
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(10))
             .idle_timeout(std::time::Duration::from_secs(600))
             .max_lifetime(std::time::Duration::from_secs(1800))
             .connect(url)
@@ -1244,11 +1569,11 @@ impl DbmsManager {
     pub async fn test_connection(&self, config: &DbConnectionConfig) -> Result<String, String> {
         match config.engine.to_lowercase().as_str() {
             "mysql" | "mariadb" => {
-                let url = Self::build_mysql_url(config);
+                let opts = Self::build_mysql_connect_options(config)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
                     .acquire_timeout(std::time::Duration::from_secs(5))
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL connection failed: {}", e))?;
 
@@ -1907,11 +2232,11 @@ impl DbmsManager {
         if let Some(sid) = server_conn_id {
             match engine.as_str() {
                 "mysql" | "mariadb" => {
-                    let url = Self::build_mysql_url(&config);
+                    let opts = Self::build_mysql_connect_options(&config)?;
                     let pool = sqlx::mysql::MySqlPoolOptions::new()
                         .max_connections(1)
                         .acquire_timeout(std::time::Duration::from_secs(10))
-                        .connect(&url)
+                        .connect_with(opts)
                         .await
                         .map_err(|e| format!("Gagal membuka koneksi pembatalan MySQL: {}", e))?;
                     let res = tokio::time::timeout(
@@ -1975,19 +2300,26 @@ impl DbmsManager {
         query: &str,
         query_id: Option<&str>,
     ) -> Result<Vec<DbQueryResult>, String> {
-        let statements = split_sql_statements_for_engine(query, &config.engine);
+        let engine_lower = config.engine.to_lowercase();
+        let statements = if engine_lower == "redis" {
+            split_redis_commands(query)
+                .into_iter()
+                .map(|args| args.join(" "))
+                .collect()
+        } else {
+            split_sql_statements_for_engine(query, &config.engine)
+        };
         if statements.is_empty() {
             return Ok(vec![]);
         }
 
         let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let engine_lower = config.engine.to_lowercase();
-        let _query_guard = ActiveQueryGuard {
-            map: self.active_queries.clone(),
-            query_id: query_id.map(|s| s.to_string()),
-        };
         if let Some(qid) = query_id {
-            self.active_queries.lock().insert(
+            let mut active = self.active_queries.lock();
+            if active.contains_key(qid) {
+                return Err(format!("Query ID '{}' sedang aktif.", qid));
+            }
+            active.insert(
                 qid.to_string(),
                 ActiveQueryEntry {
                     config: config.clone(),
@@ -1997,6 +2329,10 @@ impl DbmsManager {
                 },
             );
         }
+        let _query_guard = ActiveQueryGuard {
+            map: self.active_queries.clone(),
+            query_id: query_id.map(|s| s.to_string()),
+        };
 
         let mut results = Vec::new();
 
@@ -2013,35 +2349,69 @@ impl DbmsManager {
                         cfg.database = None;
                     }
                 }
-                let url = Self::build_mysql_url(&cfg);
+                let opts = Self::build_mysql_connect_options(&cfg)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
                     .acquire_timeout(std::time::Duration::from_secs(10))
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL connection error: {}", e))?;
 
                 if let Some(ref db) = cfg.database {
-                    let _ = sqlx::query(&format!("USE {}", quote_mysql_identifier(db))).execute(&pool).await;
+                    match run_cancellable(
+                        sqlx::query(&format!("USE {}", quote_mysql_identifier(db))).execute(&pool),
+                        &cancel_flag,
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(()) => {
+                            let pool_to_close = pool;
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pool_to_close.close()).await;
+                            });
+                            return Err("Query dibatalkan oleh pengguna.".to_string());
+                        }
+                    }
                 }
 
                 if let Some(qid) = query_id {
-                    if let Ok((conn_id,)) =
+                    match run_cancellable(
                         sqlx::query_as::<_, (i64,)>("SELECT CAST(CONNECTION_ID() AS SIGNED)")
-                            .fetch_one(&pool)
-                            .await
+                            .fetch_one(&pool),
+                        &cancel_flag,
+                    )
+                    .await
                     {
-                        if let Some(entry) = self.active_queries.lock().get_mut(qid) {
-                            entry.config = cfg.clone();
-                            entry.server_conn_id = Some(conn_id);
+                        Ok(Ok((conn_id,))) => {
+                            if let Some(entry) = self.active_queries.lock().get_mut(qid) {
+                                entry.config = cfg.clone();
+                                entry.server_conn_id = Some(conn_id);
+                            }
+                        }
+                        Ok(Err(_)) => {}
+                        Err(()) => {
+                            let pool_to_close = pool;
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pool_to_close.close()).await;
+                            });
+                            return Err("Query dibatalkan oleh pengguna.".to_string());
                         }
                     }
+                }
+
+                if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    let pool_to_close = pool;
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pool_to_close.close()).await;
+                    });
+                    return Err("Query dibatalkan oleh pengguna.".to_string());
                 }
 
                 for stmt in statements {
                     let start = Instant::now();
                     let trimmed = stmt.trim();
-                    let is_select = is_select_like(trimmed);
+                    let is_select = is_select_like_for_engine(trimmed, &engine_lower);
 
                     if is_select {
                         use sqlx::Row;
@@ -2057,7 +2427,15 @@ impl DbmsManager {
                                 return Err(format!("Query error on '{}': {}", trimmed, e));
                             }
                             Err(()) => {
-                                pool.close().await;
+                                // Do not block returning the cancel response while sqlx finishes tearing down an active socket.
+                                let pool_to_close = pool;
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        pool_to_close.close(),
+                                    )
+                                    .await;
+                                });
                                 return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
@@ -2084,6 +2462,12 @@ impl DbmsManager {
                         for r in rows {
                             let mut row_vals = Vec::new();
                             for (idx, _col) in r.columns().iter().enumerate() {
+                                use sqlx::ValueRef;
+                                let is_null = r.try_get_raw(idx).map(|v| v.is_null()).unwrap_or(false);
+                                if is_null {
+                                    row_vals.push(Value::Null);
+                                    continue;
+                                }
                                 let val: Value = if let Ok(s) = r.try_get::<String, _>(idx) {
                                     Value::String(s)
                                 } else if let Ok(d) = r.try_get::<rust_decimal::Decimal, _>(idx) {
@@ -2091,13 +2475,12 @@ impl DbmsManager {
                                 } else if let Ok(bd) = r.try_get::<bigdecimal::BigDecimal, _>(idx) {
                                     decimal_to_json_number_or_string(bd.to_string())
                                 } else if let Ok(dt) = r.try_get::<chrono::NaiveDateTime, _>(idx) {
-                                    Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                                } else if let Ok(dt) = r.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
-                                    Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                                    // Connection uses server timezone (.timezone(None)), so decode NaiveDateTime directly.
+                                    Value::String(format_naive_datetime(dt))
                                 } else if let Ok(d) = r.try_get::<chrono::NaiveDate, _>(idx) {
                                     Value::String(d.format("%Y-%m-%d").to_string())
                                 } else if let Ok(t) = r.try_get::<chrono::NaiveTime, _>(idx) {
-                                    Value::String(t.format("%H:%M:%S").to_string())
+                                    Value::String(format_naive_time(t))
                                 } else if let Ok(i) = r.try_get::<i64, _>(idx) {
                                     Value::Number(i.into())
                                 } else if let Ok(i) = r.try_get::<i32, _>(idx) {
@@ -2157,7 +2540,15 @@ impl DbmsManager {
                                 return Err(format!("Execution error on '{}': {}", trimmed, e));
                             }
                             Err(()) => {
-                                pool.close().await;
+                                // Do not block returning the cancel response while sqlx finishes tearing down an active socket.
+                                let pool_to_close = pool;
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        pool_to_close.close(),
+                                    )
+                                    .await;
+                                });
                                 return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
@@ -2199,22 +2590,42 @@ impl DbmsManager {
                     .map_err(|e| format!("PostgreSQL connection error: {}", e))?;
 
                 if let Some(qid) = query_id {
-                    if let Ok((pid,)) =
+                    match run_cancellable(
                         sqlx::query_as::<_, (i64,)>("SELECT pg_backend_pid()::bigint")
-                            .fetch_one(&pool)
-                            .await
+                            .fetch_one(&pool),
+                        &cancel_flag,
+                    )
+                    .await
                     {
-                        if let Some(entry) = self.active_queries.lock().get_mut(qid) {
-                            entry.config = cfg.clone();
-                            entry.server_conn_id = Some(pid);
+                        Ok(Ok((pid,))) => {
+                            if let Some(entry) = self.active_queries.lock().get_mut(qid) {
+                                entry.config = cfg.clone();
+                                entry.server_conn_id = Some(pid);
+                            }
+                        }
+                        Ok(Err(_)) => {}
+                        Err(()) => {
+                            let pool_to_close = pool;
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pool_to_close.close()).await;
+                            });
+                            return Err("Query dibatalkan oleh pengguna.".to_string());
                         }
                     }
+                }
+
+                if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    let pool_to_close = pool;
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pool_to_close.close()).await;
+                    });
+                    return Err("Query dibatalkan oleh pengguna.".to_string());
                 }
 
                 for stmt in statements {
                     let start = Instant::now();
                     let trimmed = stmt.trim();
-                    let is_select = is_select_like(trimmed);
+                    let is_select = is_select_like_for_engine(trimmed, &engine_lower);
 
                     if is_select {
                         use sqlx::Row;
@@ -2230,7 +2641,15 @@ impl DbmsManager {
                                 return Err(format!("Query error on '{}': {}", trimmed, e));
                             }
                             Err(()) => {
-                                pool.close().await;
+                                // Do not block returning the cancel response while sqlx finishes tearing down an active socket.
+                                let pool_to_close = pool;
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        pool_to_close.close(),
+                                    )
+                                    .await;
+                                });
                                 return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
@@ -2257,6 +2676,12 @@ impl DbmsManager {
                         for r in rows {
                             let mut row_vals = Vec::new();
                             for (idx, _col) in r.columns().iter().enumerate() {
+                                use sqlx::ValueRef;
+                                let is_null = r.try_get_raw(idx).map(|v| v.is_null()).unwrap_or(false);
+                                if is_null {
+                                    row_vals.push(Value::Null);
+                                    continue;
+                                }
                                 let val: Value = if let Ok(s) = r.try_get::<String, _>(idx) {
                                     Value::String(s)
                                 } else if let Ok(d) = r.try_get::<rust_decimal::Decimal, _>(idx) {
@@ -2264,15 +2689,21 @@ impl DbmsManager {
                                 } else if let Ok(bd) = r.try_get::<bigdecimal::BigDecimal, _>(idx) {
                                     decimal_to_json_number_or_string(bd.to_string())
                                 } else if let Ok(dt) = r.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
-                                    Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                                    Value::String(format_utc_datetime_local(dt, true))
                                 } else if let Ok(dt) = r.try_get::<chrono::NaiveDateTime, _>(idx) {
-                                    Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                                    Value::String(format_naive_datetime(dt))
                                 } else if let Ok(d) = r.try_get::<chrono::NaiveDate, _>(idx) {
                                     Value::String(d.format("%Y-%m-%d").to_string())
                                 } else if let Ok(t) = r.try_get::<chrono::NaiveTime, _>(idx) {
-                                    Value::String(t.format("%H:%M:%S").to_string())
+                                    Value::String(format_naive_time(t))
                                 } else if let Ok(u) = r.try_get::<uuid::Uuid, _>(idx) {
                                     Value::String(u.to_string())
+                                } else if let Ok(arr) = r.try_get::<Vec<String>, _>(idx) {
+                                    Value::Array(arr.into_iter().map(Value::String).collect())
+                                } else if let Ok(arr) = r.try_get::<Vec<i64>, _>(idx) {
+                                    Value::Array(arr.into_iter().map(|n| Value::Number(n.into())).collect())
+                                } else if let Ok(arr) = r.try_get::<Vec<i32>, _>(idx) {
+                                    Value::Array(arr.into_iter().map(|n| Value::Number(n.into())).collect())
                                 } else if let Ok(i) = r.try_get::<i64, _>(idx) {
                                     Value::Number(i.into())
                                 } else if let Ok(i) = r.try_get::<i32, _>(idx) {
@@ -2324,7 +2755,15 @@ impl DbmsManager {
                                 return Err(format!("Execution error on '{}': {}", trimmed, e));
                             }
                             Err(()) => {
-                                pool.close().await;
+                                // Do not block returning the cancel response while sqlx finishes tearing down an active socket.
+                                let pool_to_close = pool;
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        pool_to_close.close(),
+                                    )
+                                    .await;
+                                });
                                 return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
@@ -2350,18 +2789,18 @@ impl DbmsManager {
                     .sqlite_path
                     .as_deref()
                     .ok_or_else(|| "Path SQLite belum ditentukan".to_string())?;
-                let url = format!("sqlite://{}", path);
+                let opts = Self::build_sqlite_connect_options(path);
                 let pool = sqlx::sqlite::SqlitePoolOptions::new()
                     .max_connections(1)
                     .acquire_timeout(std::time::Duration::from_secs(10))
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("SQLite connection error: {}", e))?;
 
                 for stmt in statements {
                     let start = Instant::now();
                     let trimmed = stmt.trim();
-                    let is_select = is_select_like(trimmed);
+                    let is_select = is_select_like_for_engine(trimmed, &engine_lower);
 
                     if is_select {
                         use sqlx::Row;
@@ -2377,7 +2816,15 @@ impl DbmsManager {
                                 return Err(format!("Query error on '{}': {}", trimmed, e));
                             }
                             Err(()) => {
-                                pool.close().await;
+                                // Do not block returning the cancel response while sqlx finishes tearing down an active socket.
+                                let pool_to_close = pool;
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        pool_to_close.close(),
+                                    )
+                                    .await;
+                                });
                                 return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
@@ -2404,32 +2851,47 @@ impl DbmsManager {
                         for r in rows {
                             let mut row_vals = Vec::new();
                             for (idx, _col) in r.columns().iter().enumerate() {
-                                let val: Value = if let Ok(s) = r.try_get::<String, _>(idx) {
-                                    Value::String(s)
-                                } else if let Ok(dt) = r.try_get::<chrono::NaiveDateTime, _>(idx) {
-                                    Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                                } else if let Ok(dt) = r.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
-                                    Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                                } else if let Ok(d) = r.try_get::<chrono::NaiveDate, _>(idx) {
-                                    Value::String(d.format("%Y-%m-%d").to_string())
-                                } else if let Ok(i) = r.try_get::<i64, _>(idx) {
-                                    Value::Number(i.into())
-                                } else if let Ok(i) = r.try_get::<i32, _>(idx) {
-                                    Value::Number(i.into())
-                                } else if let Ok(f) = r.try_get::<f64, _>(idx) {
-                                    serde_json::Number::from_f64(f)
-                                        .map(Value::Number)
-                                        .unwrap_or(Value::Null)
-                                } else if let Ok(f) = r.try_get::<f32, _>(idx) {
-                                    serde_json::Number::from_f64(f as f64)
-                                        .map(Value::Number)
-                                        .unwrap_or(Value::Null)
-                                } else if let Ok(b) = r.try_get::<bool, _>(idx) {
-                                    Value::Bool(b)
-                                } else if let Ok(bytes) = r.try_get::<Vec<u8>, _>(idx) {
-                                    Value::String(String::from_utf8_lossy(&bytes).to_string())
-                                } else {
-                                    Value::Null
+                                use sqlx::{TypeInfo, ValueRef};
+                                let val: Value = match r.try_get_raw(idx) {
+                                    Ok(raw) if raw.is_null() => Value::Null,
+                                    Ok(raw) => match raw.type_info().name() {
+                                        "INTEGER" => r
+                                            .try_get::<i64, _>(idx)
+                                            .map(|i| Value::Number(i.into()))
+                                            .unwrap_or(Value::Null),
+                                        "REAL" => r
+                                            .try_get::<f64, _>(idx)
+                                            .ok()
+                                            .and_then(serde_json::Number::from_f64)
+                                            .map(Value::Number)
+                                            .unwrap_or(Value::Null),
+                                        "TEXT" => r
+                                            .try_get::<String, _>(idx)
+                                            .map(Value::String)
+                                            .unwrap_or(Value::Null),
+                                        "BLOB" => r
+                                            .try_get::<Vec<u8>, _>(idx)
+                                            .map(|b| Value::String(String::from_utf8_lossy(&b).to_string()))
+                                            .unwrap_or(Value::Null),
+                                        _ => {
+                                            if let Ok(i) = r.try_get::<i64, _>(idx) {
+                                                Value::Number(i.into())
+                                            } else if let Ok(f) = r.try_get::<f64, _>(idx) {
+                                                serde_json::Number::from_f64(f)
+                                                    .map(Value::Number)
+                                                    .unwrap_or(Value::Null)
+                                            } else if let Ok(s) = r.try_get::<String, _>(idx) {
+                                                Value::String(s)
+                                            } else if let Ok(b) = r.try_get::<bool, _>(idx) {
+                                                Value::Bool(b)
+                                            } else if let Ok(bytes) = r.try_get::<Vec<u8>, _>(idx) {
+                                                Value::String(String::from_utf8_lossy(&bytes).to_string())
+                                            } else {
+                                                Value::Null
+                                            }
+                                        }
+                                    },
+                                    Err(_) => Value::Null,
                                 };
                                 row_vals.push(val);
                             }
@@ -2457,7 +2919,15 @@ impl DbmsManager {
                                 return Err(format!("Execution error on '{}': {}", trimmed, e));
                             }
                             Err(()) => {
-                                pool.close().await;
+                                // Do not block returning the cancel response while sqlx finishes tearing down an active socket.
+                                let pool_to_close = pool;
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        pool_to_close.close(),
+                                    )
+                                    .await;
+                                });
                                 return Err("Query dibatalkan oleh pengguna.".to_string());
                             }
                         };
@@ -2479,32 +2949,59 @@ impl DbmsManager {
                 Ok(results)
             }
             "redis" => {
+                if config.ssl == Some(true) {
+                    return Err("Redis TLS (rediss://) belum didukung pada build ini.".to_string());
+                }
                 let url = Self::build_redis_url(config);
 
                 let client = redis::Client::open(url).map_err(|e| format!("Redis Client error: {}", e))?;
-                let mut conn = client
-                    .get_multiplexed_async_connection()
-                    .await
-                    .map_err(|e| format!("Redis connection failed: {}", e))?;
+                let mut conn = match run_cancellable(
+                    client.get_multiplexed_async_connection(),
+                    &cancel_flag,
+                )
+                .await
+                {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => return Err(format!("Redis connection failed: {}", e)),
+                    Err(()) => return Err("Query dibatalkan oleh pengguna.".to_string()),
+                };
 
-                for stmt in statements {
+                if let Some(db_idx) = parse_redis_db_index(
+                    selected_db.as_deref(),
+                    config.database.as_deref(),
+                ) {
+                    let _: redis::Value = redis::cmd("SELECT")
+                        .arg(db_idx)
+                        .query_async(&mut conn)
+                        .await
+                        .map_err(|e| format!("Redis SELECT {} gagal: {}", db_idx, e))?;
+                }
+
+                for parts in split_redis_commands(query) {
                     let start = Instant::now();
-                    let trimmed = stmt.trim();
-                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
                     if parts.is_empty() {
                         continue;
                     }
+                    let trimmed = parts.join(" ");
 
                     let cmd_name = parts[0].to_uppercase();
                     let mut cmd = redis::cmd(&cmd_name);
                     for arg in &parts[1..] {
-                        cmd.arg(*arg);
+                        cmd.arg(arg);
                     }
 
-                    let raw_val: redis::Value = cmd
-                        .query_async(&mut conn)
-                        .await
-                        .map_err(|e| format!("Redis command error on '{}': {}", trimmed, e))?;
+                    let raw_val: redis::Value = match run_cancellable(
+                        cmd.query_async(&mut conn),
+                        &cancel_flag,
+                    )
+                    .await
+                    {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(e)) => {
+                            return Err(format!("Redis command error on '{}': {}", trimmed, e));
+                        }
+                        Err(()) => return Err("Query dibatalkan oleh pengguna.".to_string()),
+                    };
 
                     let execution_time_ms = start.elapsed().as_millis() as u64;
 
@@ -2568,10 +3065,10 @@ impl DbmsManager {
     pub async fn get_server_metrics(&self, config: &DbConnectionConfig) -> Result<DbServerMetrics, String> {
         match config.engine.to_lowercase().as_str() {
             "mysql" | "mariadb" => {
-                let url = Self::build_mysql_url(config);
+                let opts = Self::build_mysql_connect_options(config)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL error: {}", e))?;
 
@@ -2580,15 +3077,20 @@ impl DbmsManager {
                     .await
                     .unwrap_or_else(|_| ("Unknown".to_string(),));
 
-                let status_rows: Vec<(String, String)> = sqlx::query_as("SHOW GLOBAL STATUS")
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap_or_default();
+                let rows: Vec<(String, String)> = sqlx::query_as(
+                    "SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Threads_connected','Questions','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads')"
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default();
+                let status_rows = rows;
 
-                let var_rows: Vec<(String, String)> = sqlx::query_as("SHOW VARIABLES")
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap_or_default();
+                let var_rows: Vec<(String, String)> = sqlx::query_as(
+                    "SHOW VARIABLES WHERE Variable_name IN ('max_connections')"
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default();
 
                 let mut status_map = HashMap::new();
                 for (k, v) in status_rows {
@@ -2815,10 +3317,10 @@ impl DbmsManager {
                 if let Some(ref db) = selected_db {
                     cfg.database = Some(db.clone());
                 }
-                let url = Self::build_mysql_url(&cfg);
+                let opts = Self::build_mysql_connect_options(&cfg)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL error: {}", e))?;
 
@@ -2909,10 +3411,13 @@ impl DbmsManager {
                     .map_err(|e| format!("PostgreSQL error: {}", e))?;
 
                 let explain_sql = format!("EXPLAIN (ANALYZE false, VERBOSE, COSTS) {}", trimmed);
-                let rows: Vec<(String,)> = sqlx::query_as(&explain_sql)
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(|e| format!("EXPLAIN failed: {}", e))?;
+                let rows: Vec<(String,)> = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    sqlx::query_as(&explain_sql).fetch_all(&pool),
+                )
+                .await
+                .map_err(|_| "EXPLAIN timeout setelah 30 detik.".to_string())?
+                .map_err(|e| format!("EXPLAIN failed: {}", e))?;
 
                 let raw_output = rows.into_iter().map(|r| r.0).collect::<Vec<_>>().join("\n");
                 let mut warnings = Vec::new();
@@ -2924,7 +3429,13 @@ impl DbmsManager {
                     warnings.push("Ditemukan 'Seq Scan' (Sequential Scan menyeluruh terhadap tabel)".to_string());
                     suggestions.push("Buat B-Tree Index pada kolom filter WHERE/JOIN untuk mempercepat eksekusi".to_string());
                 }
-                if raw_output.contains("Sort") && !raw_output.contains("Index Scan") {
+                let has_sort_node = raw_output
+                    .lines()
+                    .any(|line| {
+                        let t = line.trim_start().trim_start_matches("->").trim_start();
+                        t.starts_with("Sort ") || t.starts_with("Sort(") || t == "Sort"
+                    });
+                if has_sort_node && !raw_output.contains("Index Scan") {
                     warnings.push("Query membutuhkan operasi Sort tambahan".to_string());
                 }
 
@@ -2940,10 +3451,11 @@ impl DbmsManager {
             }
             "sqlite" => {
                 let path = config.sqlite_path.as_deref().unwrap_or("");
-                let url = format!("sqlite://{}", path);
+                let opts = Self::build_sqlite_connect_options(path);
                 let pool = sqlx::sqlite::SqlitePoolOptions::new()
                     .max_connections(1)
-                    .connect(&url)
+                    .acquire_timeout(std::time::Duration::from_secs(10))
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("SQLite error: {}", e))?;
 
@@ -2990,15 +3502,15 @@ impl DbmsManager {
     pub async fn get_processlist(&self, config: &DbConnectionConfig) -> Result<Vec<DbProcessItem>, String> {
         match config.engine.to_lowercase().as_str() {
             "mysql" | "mariadb" => {
-                let url = Self::build_mysql_url(config);
+                let opts = Self::build_mysql_connect_options(config)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL error: {}", e))?;
 
                 let rows: Vec<(i64, String, String, Option<String>, String, i64, Option<String>, Option<String>)> = sqlx::query_as(
-                    "SELECT ID, USER, HOST, DB, COMMAND, TIME, STATE, INFO FROM information_schema.PROCESSLIST ORDER BY TIME DESC"
+                    "SELECT CAST(ID AS SIGNED), USER, HOST, DB, COMMAND, CAST(TIME AS SIGNED), STATE, INFO FROM information_schema.PROCESSLIST ORDER BY TIME DESC"
                 )
                 .fetch_all(&pool)
                 .await
@@ -3028,7 +3540,7 @@ impl DbmsManager {
                     .map_err(|e| format!("PostgreSQL error: {}", e))?;
 
                 let rows: Vec<(i32, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
-                    "SELECT pid, usename, client_addr::text, datname, state, COALESCE(EXTRACT(EPOCH FROM (now() - query_start))::bigint, 0), state, query FROM pg_stat_activity WHERE state IS NOT NULL ORDER BY query_start ASC"
+                    "SELECT pid, usename, client_addr::text, datname, state, CASE WHEN state = 'idle' THEN 0 ELSE GREATEST(COALESCE(EXTRACT(EPOCH FROM (now() - query_start))::bigint, 0), 0) END, state, query FROM pg_stat_activity WHERE state IS NOT NULL ORDER BY query_start ASC"
                 )
                 .fetch_all(&pool)
                 .await
@@ -3056,10 +3568,10 @@ impl DbmsManager {
     pub async fn kill_process(&self, config: &DbConnectionConfig, process_id: i64) -> Result<(), String> {
         match config.engine.to_lowercase().as_str() {
             "mysql" | "mariadb" => {
-                let url = Self::build_mysql_url(config);
+                let opts = Self::build_mysql_connect_options(config)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL error: {}", e))?;
 
@@ -3079,8 +3591,10 @@ impl DbmsManager {
                     .await
                     .map_err(|e| format!("PostgreSQL error: {}", e))?;
 
+                let pid = i32::try_from(process_id)
+                    .map_err(|_| format!("PID PostgreSQL tidak valid: {}", process_id))?;
                 let res: (bool,) = sqlx::query_as("SELECT pg_terminate_backend($1)")
-                    .bind(process_id as i32)
+                    .bind(pid)
                     .fetch_one(&pool)
                     .await
                     .map_err(|e| format!("Kill failed: {}", e))?;
@@ -3108,10 +3622,10 @@ impl DbmsManager {
                     cfg.database = Some(db.clone());
                 }
                 let target_db = cfg.database.clone().unwrap_or_else(|| "".to_string());
-                let url = Self::build_mysql_url(&cfg);
+                let opts = Self::build_mysql_connect_options(&cfg)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL error: {}", e))?;
 
@@ -3181,14 +3695,15 @@ impl DbmsManager {
             }
             "sqlite" => {
                 let path = config.sqlite_path.as_deref().unwrap_or("");
-                let url = format!("sqlite://{}", path);
+                let opts = Self::build_sqlite_connect_options(path);
                 let pool = sqlx::sqlite::SqlitePoolOptions::new()
                     .max_connections(1)
-                    .connect(&url)
+                    .acquire_timeout(std::time::Duration::from_secs(10))
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("SQLite error: {}", e))?;
 
-                let fk_rows: Vec<(String, String, String, String)> = sqlx::query_as(
+                let fk_rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
                     "SELECT m.name AS from_table,
                             fk.\"from\" AS from_column,
                             fk.\"table\" AS to_table,
@@ -3200,7 +3715,11 @@ impl DbmsManager {
                 )
                 .fetch_all(&pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| {
+                    let msg = format!("Gagal membaca foreign key SQLite: {}", e);
+                    crate::commands::log_msg(&msg);
+                    msg
+                })?;
 
                 let rels: Vec<DbForeignKeyRelation> = fk_rows
                     .into_iter()
@@ -3209,7 +3728,7 @@ impl DbmsManager {
                         from_table,
                         from_column,
                         to_table,
-                        to_column,
+                        to_column: to_column.unwrap_or_default(),
                         constraint_name: None,
                     })
                     .collect();
@@ -3224,10 +3743,10 @@ impl DbmsManager {
     pub async fn get_database_users(&self, config: &DbConnectionConfig) -> Result<Vec<DbUserItem>, String> {
         match config.engine.to_lowercase().as_str() {
             "mysql" | "mariadb" => {
-                let url = Self::build_mysql_url(config);
+                let opts = Self::build_mysql_connect_options(config)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
-                    .connect(&url)
+                    .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL error: {}", e))?;
 
@@ -3258,8 +3777,8 @@ impl DbmsManager {
                     .await
                     .map_err(|e| format!("PostgreSQL error: {}", e))?;
 
-                let rows: Vec<(String, bool, bool, bool)> = sqlx::query_as(
-                    "SELECT rolname, rolsuper, rolcreaterole, rolcreatedb FROM pg_roles ORDER BY rolname"
+                let rows: Vec<(String, bool, bool, bool, bool)> = sqlx::query_as(
+                    "SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolcanlogin FROM pg_roles ORDER BY rolname"
                 )
                 .fetch_all(&pool)
                 .await
@@ -3267,12 +3786,13 @@ impl DbmsManager {
 
                 pool.close().await;
 
-                Ok(rows.into_iter().map(|(rname, is_super, can_create_role, can_create_db)| {
+                Ok(rows.into_iter().map(|(rname, is_super, can_create_role, can_create_db, can_login)| {
                     let mut privs = Vec::new();
                     if is_super { privs.push("SUPERUSER".to_string()); }
                     if can_create_role { privs.push("CREATEROLE".to_string()); }
                     if can_create_db { privs.push("CREATEDB".to_string()); }
-                    if privs.is_empty() { privs.push("LOGIN".to_string()); }
+                    if can_login && !is_super { privs.push("LOGIN".to_string()); }
+                    if privs.is_empty() { privs.push("NOLOGIN".to_string()); }
 
                     DbUserItem {
                         username: rname,
@@ -3336,6 +3856,31 @@ mod tests {
     fn quote_mysql_identifier_escapes_backticks() {
         assert_eq!(quote_mysql_identifier("users"), "`users`");
         assert_eq!(quote_mysql_identifier("odd`name"), "`odd``name`");
+    }
+
+    #[test]
+    fn format_utc_datetime_local_matches_local_timezone() {
+        let utc = chrono::DateTime::parse_from_rfc3339("2026-12-22T08:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let expected_local = utc.with_timezone(&chrono::Local);
+        assert_eq!(
+            format_utc_datetime_local(utc, false),
+            expected_local.format("%Y-%m-%d %H:%M:%S").to_string()
+        );
+        assert_eq!(
+            format_utc_datetime_local(utc, true),
+            expected_local.format("%Y-%m-%d %H:%M:%S%:z").to_string()
+        );
+    }
+
+    #[test]
+    fn mysql_connect_options_parses_plain_and_ssl_urls() {
+        assert!(DbmsManager::mysql_connect_options("mysql://root:pass@127.0.0.1:3306/app").is_ok());
+        assert!(DbmsManager::mysql_connect_options(
+            "mysql://root:pass@127.0.0.1:3306/app?ssl-mode=REQUIRED"
+        )
+        .is_ok());
     }
 
     #[tokio::test]
@@ -3464,7 +4009,84 @@ mod tests {
         assert!(is_select_like("-- header comment\nSELECT * FROM users"));
         assert!(is_select_like("/* hint */ WITH cte AS (SELECT 1) SELECT * FROM cte"));
         assert!(is_select_like("(SELECT 1) UNION (SELECT 2)"));
+        assert!(is_select_like("SELECT(1)"));
         assert!(!is_select_like("UPDATE users SET a = 1"));
+        assert!(!is_select_like("UPDATE notes SET body = 'we are returning soon'"));
+        assert!(is_select_like("UPDATE users SET a = 1 RETURNING id"));
+        assert!(is_select_like_for_engine("CHECK TABLE users", "mysql"));
+    }
+
+    #[test]
+    fn split_sql_respects_engine_comments_and_operators() {
+        assert_eq!(
+            split_sql_statements_for_engine(
+                "SELECT data #>> '{a,b}' FROM t; SELECT 2;",
+                "postgres"
+            ),
+            vec!["SELECT data #>> '{a,b}' FROM t", "SELECT 2"]
+        );
+        assert_eq!(
+            split_sql_statements_for_engine("/* a /* b */ SELECT 1; SELECT 2;", "mysql"),
+            vec!["/* a /* b */ SELECT 1", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn split_redis_commands_handles_quotes_and_newlines() {
+        assert_eq!(
+            split_redis_commands("SET my:key \"hello world\"\nGET 'my:key'"),
+            vec![
+                vec!["SET", "my:key", "hello world"],
+                vec!["GET", "my:key"],
+            ]
+        );
+    }
+
+    #[test]
+    fn decimal_preserves_high_precision_as_string() {
+        assert_eq!(
+            decimal_to_json_number_or_string("123456789012345678.90".to_string()),
+            Value::String("123456789012345678.90".to_string())
+        );
+        assert_eq!(
+            decimal_to_json_number_or_string("123.45".to_string()),
+            Value::Number("123.45".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_execute_query_preserves_integer_and_real_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "boba_sqlite_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.to_string_lossy().to_string();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(DbmsManager::build_sqlite_connect_options(&path).create_if_missing(true))
+            .await
+            .expect("sqlite create");
+        sqlx::query("CREATE TABLE nums (id INTEGER PRIMARY KEY, val REAL, label TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO nums VALUES (1, 3.5, 'ok')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let mut c = cfg("sqlite");
+        c.sqlite_path = Some(path);
+        let mgr = DbmsManager::new();
+        let res = mgr
+            .execute_query(&c, None, "SELECT id, val, label FROM nums")
+            .await
+            .expect("query ok");
+        let row = &res[0].rows[0];
+        assert_eq!(row[0], Value::Number(1.into()));
+        assert_eq!(row[1], Value::Number(serde_json::Number::from_f64(3.5).unwrap()));
+        assert_eq!(row[2], Value::String("ok".to_string()));
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]

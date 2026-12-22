@@ -823,8 +823,30 @@ function handleKeyDown(e: KeyboardEvent) {
   }
 
   // Ctrl+Tab & Ctrl+Shift+Tab
-  if (e.ctrlKey && (e.key === 'Tab' || e.code === 'Tab')) {
+  // Di tab DBMS yang memiliki >1 sub-tab query, pindah antar sub-tab query terlebih dahulu.
+  const anyGlobalModalOpen =
+    isSyncOpen.value ||
+    isKeyManagerOpen.value ||
+    isNewSessionOpen.value ||
+    isUpdateOpen.value ||
+    isCommandPaletteOpen.value ||
+    isShortcutsOpen.value ||
+    isAutoLockOpen.value;
+  if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'Tab' || e.code === 'Tab')) {
+    if (anyGlobalModalOpen) return;
     e.preventDefault();
+    const direction = e.shiftKey ? 'prev' : 'next';
+    const curTab = sessionStore.activeTabId
+      ? sessionStore.tabs.find(t => t.id === sessionStore.activeTabId)
+      : null;
+    if (curTab && curTab.type === 'dbms') {
+      const ev = new CustomEvent('boba:dbms-switch-subtab', {
+        cancelable: true,
+        detail: { tabId: curTab.id, direction },
+      });
+      const notHandled = window.dispatchEvent(ev);
+      if (!notHandled) return;
+    }
     if (e.shiftKey) {
       sessionStore.prevTab();
     } else {

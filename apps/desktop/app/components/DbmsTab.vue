@@ -37,7 +37,7 @@
         <!-- Quick Action Buttons Grid (Arranged under Database Name) -->
         <div class="grid grid-cols-6 gap-1 pt-1.5 border-t border-boba-800/80">
           <button
-            @click="isTableDesignerOpen = true"
+            @click="openTableDesigner()"
             title="Visual Table Designer (Buat Tabel Baru)"
             class="min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-indigo-500/60 rounded text-slate-300 hover:text-indigo-300 transition"
           >
@@ -246,7 +246,7 @@
     <div class="flex-1 flex flex-col overflow-hidden bg-[#0a0d14]">
       <!-- Multi-Tab Query Editor Sub-Tabs Bar (Fitur 6 - Auto Open on Table Click) -->
       <div class="h-8 bg-[#0b0e17] border-b border-boba-800 flex items-center px-1 shrink-0 select-none overflow-x-auto justify-between">
-        <div class="flex items-center overflow-x-auto no-scrollbar">
+        <div ref="subTabBarRef" class="flex items-center overflow-x-auto no-scrollbar">
           <!-- Collapse/Expand DB Object Tree Sidebar Button -->
           <button
             @click="isSidebarCollapsed = !isSidebarCollapsed"
@@ -259,6 +259,7 @@
           <div
             v-for="qTab in queryTabs"
             :key="qTab.id"
+            :data-query-tab-id="qTab.id"
             @click="selectQueryTab(qTab)"
             @dblclick="startRenameTab(qTab)"
             @mousedown.middle.prevent="closeQueryTab(qTab.id)"
@@ -2776,7 +2777,7 @@ import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
 import { useDbImportQueueStore } from '../stores/dbImportQueueStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
-import { quoteIdent, sqlLiteral, isStrictNumericLiteral, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery } from '../utils/dbmsSql.js';
+import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery } from '../utils/dbmsSql.js';
 import DataImporterModal from './DataImporterModal.vue';
 import DatabaseDumpModal from './DatabaseDumpModal.vue';
 import ProcesslistModal from './ProcesslistModal.vue';
@@ -3500,8 +3501,10 @@ const gridSearchQuery = ref('');
 const selectedRowIndices = ref<number[]>([]);
 
 const isAllSelected = computed(() => {
-  if (!displayRows.value || displayRows.value.length === 0) return false;
-  return selectedRowIndices.value.length === displayRows.value.length;
+  const entries = displayRowEntries.value;
+  if (!entries || entries.length === 0) return false;
+  const selectedSet = new Set(selectedRowIndices.value);
+  return entries.every(e => selectedSet.has(e.origIdx));
 });
 
 const isIndeterminateSelected = computed(() => {
@@ -3561,14 +3564,21 @@ async function confirmBulkDeleteRows() {
 
   const targetTab = activeQueryTab.value;
   const page = currentPage.value;
+  const tableName = activeTable.value.name;
   const inList = pkValues.map(v => sqlLiteral(engine.value, v)).join(', ');
-  const sql = `DELETE FROM ${qi(activeTable.value.name)} WHERE ${qi(pk.name)} IN (${inList});`;
+  const sql = `DELETE FROM ${qi(tableName)} WHERE ${qi(pk.name)} IN (${inList});`;
 
-  currentQueryText.value = sql;
-  const ok = await executeQuery(sql);
-  selectedRowIndices.value = [];
-  if (ok && activeQueryTab.value?.id === targetTab?.id) {
-    handlePageChange(page);
+  if (targetTab) {
+    targetTab.text = sql;
+  } else {
+    currentQueryText.value = sql;
+  }
+  const ok = await executeQuery(sql, targetTab);
+  if (activeQueryTab.value?.id === targetTab?.id) {
+    selectedRowIndices.value = [];
+    if (ok) {
+      handlePageChange(page);
+    }
   }
 }
 
@@ -3793,6 +3803,19 @@ function addNewQueryTab(
   return newTab;
 }
 
+const subTabBarRef = ref<HTMLElement | null>(null);
+
+function scrollQueryTabIntoView(tabId: string) {
+  nextTick(() => {
+    const bar = subTabBarRef.value;
+    if (!bar) return;
+    const el = Array.from(bar.querySelectorAll<HTMLElement>('[data-query-tab-id]')).find(
+      node => node.dataset.queryTabId === tabId
+    );
+    el?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+  });
+}
+
 function selectQueryTab(qTab: SubQueryTab) {
   if (activeQueryTabId.value !== qTab.id) {
     selectedRowIndices.value = [];
@@ -3804,10 +3827,12 @@ function selectQueryTab(qTab: SubQueryTab) {
     }
   }
   activeQueryTabId.value = qTab.id;
+  pageInput.value = String(qTab.currentPage ?? 1);
   if (qTab.tableName && schemaOverview.value?.tables) {
     const target = schemaOverview.value.tables.find(t => t.name === qTab.tableName);
     if (target) qTab.activeTable = target;
   }
+  scrollQueryTabIntoView(qTab.id);
 }
 
 function closeQueryTab(id: string) {
@@ -3848,6 +3873,7 @@ const executing = ref(false);
 const runningTabCounts = ref<Record<string, number>>({});
 const activeQueryIdsByTab = ref<Record<string, string>>({});
 const cancellingTabId = ref<string | null>(null);
+const cancelledQueryIds = new Set<string>();
 const queryReqSeqByTab: Record<string, number> = {};
 const countReqSeqByTab: Record<string, number> = {};
 let explainReqSeq = 0;
@@ -3857,6 +3883,26 @@ const activeTabQueryId = computed<string | null>(() => {
   return id ? (activeQueryIdsByTab.value[id] ?? null) : null;
 });
 
+function clearActiveQueryState(tabId: string, queryId: string, showMessage: boolean) {
+  cancelledQueryIds.add(queryId);
+  // Invalidate the in-flight request sequence so a late resolve/reject cannot overwrite UI state.
+  queryReqSeqByTab[tabId] = (queryReqSeqByTab[tabId] ?? 0) + 1;
+  if (activeQueryIdsByTab.value[tabId] === queryId) {
+    const copy = { ...activeQueryIdsByTab.value };
+    delete copy[tabId];
+    activeQueryIdsByTab.value = copy;
+  }
+  if (queryTabs.value.some(t => t.id === tabId)) {
+    markTabExecuting(tabId, -1);
+    if (showMessage) {
+      const targetTab = queryTabs.value.find(t => t.id === tabId);
+      if (targetTab) {
+        targetTab.errorMessage = 'Query dibatalkan oleh pengguna.';
+      }
+    }
+  }
+}
+
 async function cancelActiveTabQuery() {
   const tabId = activeQueryTabId.value;
   const queryId = activeTabQueryId.value;
@@ -3865,7 +3911,13 @@ async function cancelActiveTabQuery() {
   dialogStore.showToast('Membatalkan query di server...', 'info', 2500);
   try {
     const cancelled = await tauriBridge.dbmsCancelQuery(queryId);
-    if (!cancelled) {
+    // Always stop the UI loading state for this exact query once backend acknowledges cancel or completion.
+    if (activeQueryIdsByTab.value[tabId] === queryId) {
+      clearActiveQueryState(tabId, queryId, cancelled);
+    }
+    if (cancelled) {
+      dialogStore.showToast('Query dibatalkan.', 'info', 2500);
+    } else {
       dialogStore.showToast('Query sudah selesai sebelum dibatalkan.', 'info', 2500);
     }
   } catch (err: any) {
@@ -5076,8 +5128,13 @@ function buildWhereClause(): string {
       expr = `${col} LIKE ${sqlLiteral(engine.value, `${val}%`)}`;
     } else if (r.operator === 'ENDS WITH') {
       expr = `${col} LIKE ${sqlLiteral(engine.value, `%${val}`)}`;
-    } else if (!isNaN(Number(val)) && val !== '') {
-      expr = `${col} ${r.operator} ${val}`;
+    } else if (
+      isStrictNumericLiteral(val) &&
+      /(INT|NUMERIC|DECIMAL|FLOAT|DOUBLE|REAL|SERIAL)/i.test(
+        activeTable.value?.columns.find(c => c.name === r.column)?.data_type || ''
+      )
+    ) {
+      expr = `${col} ${r.operator} ${val.trim()}`;
     } else {
       expr = `${col} ${r.operator} ${sqlLiteral(engine.value, val)}`;
     }
@@ -5205,7 +5262,7 @@ function executeStatementAtCursor() {
   }
 }
 
-async function executeQuery(customQuery?: string): Promise<boolean> {
+async function executeQuery(customQuery?: string, overrideTab?: SubQueryTab | null): Promise<boolean> {
   if (!props.tab.dbConnection) return false;
 
   let q = customQuery;
@@ -5225,7 +5282,7 @@ async function executeQuery(customQuery?: string): Promise<boolean> {
 
   if (!q.trim()) return false;
 
-  const targetTab = activeQueryTab.value;
+  const targetTab = overrideTab !== undefined ? overrideTab : activeQueryTab.value;
   const targetTabId = targetTab?.id;
   const reqKey = targetTabId || '__global__';
   const reqId = (queryReqSeqByTab[reqKey] = (queryReqSeqByTab[reqKey] ?? 0) + 1);
@@ -5284,16 +5341,18 @@ async function executeQuery(customQuery?: string): Promise<boolean> {
     }
     return false;
   } finally {
-    if (targetTabId && activeQueryIdsByTab.value[targetTabId] === queryId) {
-      const copy = { ...activeQueryIdsByTab.value };
-      delete copy[targetTabId];
-      activeQueryIdsByTab.value = copy;
-    }
-    if (targetTabId && cancellingTabId.value === targetTabId) {
-      cancellingTabId.value = null;
-    }
-    if (!targetTabId || queryTabs.value.some(t => t.id === targetTabId)) {
-      markTabExecuting(targetTabId, -1);
+    if (!cancelledQueryIds.delete(queryId)) {
+      if (targetTabId && activeQueryIdsByTab.value[targetTabId] === queryId) {
+        const copy = { ...activeQueryIdsByTab.value };
+        delete copy[targetTabId];
+        activeQueryIdsByTab.value = copy;
+      }
+      if (targetTabId && cancellingTabId.value === targetTabId) {
+        cancellingTabId.value = null;
+      }
+      if (!targetTabId || queryTabs.value.some(t => t.id === targetTabId)) {
+        markTabExecuting(targetTabId, -1);
+      }
     }
   }
 }
@@ -5750,8 +5809,8 @@ async function copyRowAsMarkdown(row: any[]) {
 async function copyRowAsCsv(row: any[]) {
   if (!queryResult.value?.columns) return;
   const cols = queryResult.value.columns;
-  const header = cols.map(c => `"${c}"`).join(',');
-  const rowStr = row.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',');
+  const header = cols.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',');
+  const rowStr = row.map(v => `"${formatCellValue(v).replace(/"/g, '""')}"`).join(',');
   const csv = `${header}\n${rowStr}`;
   await navigator.clipboard.writeText(csv);
   dialogStore.showToast('1 Baris (CSV) disalin ke clipboard!', 'success', 2000);
@@ -6133,6 +6192,25 @@ async function commitPendingEdits() {
   const dbConfig = props.tab.dbConnection;
   if (!result || !table || !dbConfig) return;
   const targetTab = activeQueryTab.value;
+  const targetDb = activeDatabase.value || undefined;
+  const editsSnapshot = Object.values(pendingEdits.value).map(e => ({ ...e }));
+  const draftRowsSnapshot = pendingNewRows.value.map(r => ({
+    ...r,
+    values: { ...r.values },
+  }));
+  const defaultExprsByCol = new Map<string, string>();
+  for (const col of table.columns) {
+    if (col.default_value !== null && col.default_value !== undefined) {
+      defaultExprsByCol.set(col.name, String(col.default_value).trim());
+    }
+  }
+  const SAFE_SQL_DEFAULT_KEYWORDS = new Set([
+    'CURRENT_TIMESTAMP',
+    'CURRENT_TIMESTAMP()',
+    'NOW()',
+    'CURRENT_DATE',
+    'CURRENT_TIME',
+  ]);
   committingEdits.value = true;
   if (targetTab) {
     targetTab.errorMessage = null;
@@ -6145,7 +6223,7 @@ async function commitPendingEdits() {
 
     // 1. Process modified existing rows (UPDATE)
     const editsByRow: Record<number, PendingCellEdit[]> = {};
-    Object.values(pendingEdits.value).forEach(edit => {
+    editsSnapshot.forEach(edit => {
       const rowEdits = editsByRow[edit.rIdx] ?? [];
       rowEdits.push(edit);
       editsByRow[edit.rIdx] = rowEdits;
@@ -6193,23 +6271,30 @@ async function commitPendingEdits() {
 
         await tauriBridge.dbmsExecuteQuery(
           dbConfig,
-          activeDatabase.value || undefined,
+          targetDb,
           updateSql
         );
       }
     }
 
     // 2. Process new / cloned draft rows (INSERT)
-    for (const draftRow of pendingNewRows.value) {
+    for (const draftRow of draftRowsSnapshot) {
       const cols: string[] = [];
       const vals: string[] = [];
 
       for (const [colName, rawVal] of Object.entries(draftRow.values)) {
         if (rawVal !== undefined && String(rawVal).trim() !== '') {
           const valStr = String(rawVal).trim();
+          const colDefault = defaultExprsByCol.get(colName);
+          if (colDefault !== undefined && valStr === colDefault) {
+            continue;
+          }
           cols.push(qi(colName));
-          if (valStr.toUpperCase() === 'NULL') {
+          const upperVal = valStr.toUpperCase();
+          if (upperVal === 'NULL') {
             vals.push('NULL');
+          } else if (SAFE_SQL_DEFAULT_KEYWORDS.has(upperVal)) {
+            vals.push(upperVal);
           } else {
             vals.push(sqlLiteral(engine.value, valStr));
           }
@@ -6220,7 +6305,7 @@ async function commitPendingEdits() {
         const insertSql = `INSERT INTO ${qi(table.name)} (${cols.join(', ')}) VALUES (${vals.join(', ')});`;
         await tauriBridge.dbmsExecuteQuery(
           dbConfig,
-          activeDatabase.value || undefined,
+          targetDb,
           insertSql
         );
       }
@@ -6297,6 +6382,9 @@ async function handleDeleteRow(row: any[]) {
 
   const pkClause = `${qi(pk.name)} = ${sqlLiteral(engine.value, pkVal)}`;
 
+  const targetTab = activeQueryTab.value;
+  const page = currentPage.value;
+  const tableName = activeTable.value.name;
   const confirm = await dialogStore.confirm({
     title: 'Hapus Baris Data?',
     description: `Baris dengan ${pk.name} = "${pkVal}" akan dihapus dari tabel.`,
@@ -6305,10 +6393,16 @@ async function handleDeleteRow(row: any[]) {
   });
 
   if (confirm) {
-    const sql = `DELETE FROM ${qi(activeTable.value.name)} WHERE ${pkClause};`;
-    currentQueryText.value = sql;
-    await executeQuery(sql);
-    handlePageChange(currentPage.value);
+    const sql = `DELETE FROM ${qi(tableName)} WHERE ${pkClause};`;
+    if (targetTab) {
+      targetTab.text = sql;
+    } else {
+      currentQueryText.value = sql;
+    }
+    const ok = await executeQuery(sql, targetTab);
+    if (ok && activeQueryTab.value?.id === targetTab?.id) {
+      handlePageChange(page);
+    }
   }
 }
 
@@ -6325,7 +6419,7 @@ function exportData(type: 'csv' | 'json' | 'sql' | 'excel') {
 
     if (type === 'csv') {
       content = cols.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',') + '\n';
-      content += rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
+      content += rows.map(r => r.map(v => `"${formatCellValue(v).replace(/"/g, '""')}"`).join(',')).join('\n');
       filename += '.csv';
     } else if (type === 'json') {
       const objects = rows.map(r => {
@@ -6356,7 +6450,8 @@ function exportData(type: 'csv' | 'json' | 'sql' | 'excel') {
       rows.forEach(r => {
         html += `<tr>`;
         r.forEach(v => {
-          html += `<td>${v !== null && v !== undefined ? escapeHtml(String(v)) : ''}</td>`;
+          const text = v !== null && v !== undefined ? formatCellValue(v) : '';
+          html += `<td style="mso-number-format:'\\@';">${escapeHtml(text)}</td>`;
         });
         html += `</tr>`;
       });
@@ -6451,6 +6546,28 @@ function handleNewSubTabEvent(e: any) {
   addNewQueryTab();
 }
 
+function handleSwitchSubTabEvent(e: CustomEvent<{ tabId?: string; direction?: 'next' | 'prev' }>) {
+  if (e.detail?.tabId !== props.tab.id) return;
+  const list = queryTabs.value;
+  if (list.length <= 1) return;
+  if (
+    isTableDesignerOpen.value ||
+    isProcesslistOpen.value ||
+    isUserManagerOpen.value
+  ) {
+    return;
+  }
+  e.preventDefault();
+  editingTabId.value = null;
+  const curIdx = list.findIndex(t => t.id === activeQueryTabId.value);
+  const step = e.detail?.direction === 'prev' ? -1 : 1;
+  const nextIdx = curIdx < 0 ? 0 : (curIdx + step + list.length) % list.length;
+  const target = list[nextIdx];
+  if (target) {
+    selectQueryTab(target);
+  }
+}
+
 function handleWindowKeyDown(e: KeyboardEvent) {
   if (sessionStore.activeTabId !== props.tab.id) return;
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R')) {
@@ -6483,6 +6600,7 @@ onMounted(() => {
   window.addEventListener('keydown', handleWindowKeyDown);
   window.addEventListener('boba:dbms-close-subtab', handleCloseSubTabEvent as EventListener);
   window.addEventListener('boba:dbms-new-subtab', handleNewSubTabEvent as EventListener);
+  window.addEventListener('boba:dbms-switch-subtab', handleSwitchSubTabEvent as EventListener);
 });
 
 onUnmounted(() => {
@@ -6497,5 +6615,6 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleWindowKeyDown);
   window.removeEventListener('boba:dbms-close-subtab', handleCloseSubTabEvent as EventListener);
   window.removeEventListener('boba:dbms-new-subtab', handleNewSubTabEvent as EventListener);
+  window.removeEventListener('boba:dbms-switch-subtab', handleSwitchSubTabEvent as EventListener);
 });
 </script>

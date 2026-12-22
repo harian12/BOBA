@@ -130,11 +130,18 @@ export const useDbImportQueueStore = defineStore('dbImportQueue', () => {
     const job = jobs.value.find(j => j.id === evt.importId);
     if (!job) return undefined;
 
-    // Guard against stale async events regressing terminal or newer running snapshots
+    // Guard against stale async events regressing terminal, paused, or newer running snapshots
     if (TERMINAL_STATUSES.has(job.status) && !TERMINAL_STATUSES.has(evt.status)) {
       return undefined;
     }
-    if (evt.status === 'running' && job.status === 'running' && evt.elapsedMs < job.elapsedMs && evt.bytesRead < job.bytesRead) {
+    if (job.status === 'paused' && evt.status === 'running') {
+      return undefined;
+    }
+    if (
+      evt.status === 'running' &&
+      job.status === 'running' &&
+      (evt.elapsedMs < job.elapsedMs || (evt.elapsedMs === job.elapsedMs && evt.bytesRead < job.bytesRead))
+    ) {
       return undefined;
     }
 
@@ -209,8 +216,8 @@ export const useDbImportQueueStore = defineStore('dbImportQueue', () => {
           await refreshJobs();
           job = jobs.value.find(j => j.id === evt.importId);
           if (!job) return;
-          // Job appeared for the first time right as it reached a terminal/running state
-          prevStatus = undefined;
+          // Use the refreshed status so late duplicate terminal events don't re-fire toasts
+          prevStatus = lastSeenStatus.get(evt.importId) ?? job.status;
         } else {
           prevStatus = prevStatus ?? job.status;
         }

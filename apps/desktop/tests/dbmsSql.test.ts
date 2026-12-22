@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   quoteIdent,
   sqlLiteral,
+  formatCellValue,
+  normalizeSqlDataType,
   isStrictNumericLiteral,
   escapeHtml,
   supportsTruncate,
@@ -77,6 +79,20 @@ test('sqlLiteral escapes backslashes and control chars for MySQL/MariaDB only', 
   assert.equal(sqlLiteral('mariadb', "a\nb\rc\0"), "'a\\nb\\rc\\0'");
   assert.equal(sqlLiteral('postgres', 'C:\\dir\\'), "'C:\\dir\\'");
   assert.equal(sqlLiteral('sqlite', 'C:\\dir\\'), "'C:\\dir\\'");
+});
+
+test('sqlLiteral and formatCellValue serialize objects as JSON instead of [object Object]', () => {
+  assert.equal(formatCellValue({ a: 1, b: 'x' }), '{"a":1,"b":"x"}');
+  assert.equal(sqlLiteral('postgres', { a: 1 }), '\'{"a":1}\'');
+  assert.equal(sqlLiteral('mysql', [1, 'a']), "'[1,\"a\"]'");
+});
+
+test('normalizeSqlDataType uppercases keywords while preserving ENUM literal case', () => {
+  assert.equal(
+    normalizeSqlDataType("enum('active', 'inActive')"),
+    "ENUM('active', 'inActive')"
+  );
+  assert.equal(normalizeSqlDataType('varchar(255)'), 'VARCHAR(255)');
 });
 
 test('isStrictNumericLiteral rejects whitespace, hex, scientific, and Infinity', () => {

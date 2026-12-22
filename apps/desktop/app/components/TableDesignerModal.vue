@@ -256,7 +256,7 @@ import { ref, computed, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { tauriBridge } from '../services/tauriBridge.js';
-import { quoteIdent, normalizeEngine, sqlLiteral } from '../utils/dbmsSql.js';
+import { quoteIdent, normalizeEngine, sqlLiteral, normalizeSqlDataType } from '../utils/dbmsSql.js';
 import type { DbConnectionConfig, DbTableMeta, DbColumnMeta } from '../types/index.js';
 
 interface DesignerColumn extends DbColumnMeta {
@@ -515,7 +515,7 @@ function qi(name: string): string {
 }
 
 function columnClause(c: DbColumnMeta): string {
-  let def = `${qi(c.name.trim())} ${c.data_type.trim().toUpperCase()}`;
+  let def = `${qi(c.name.trim())} ${normalizeSqlDataType(c.data_type)}`;
   if (!c.is_nullable) def += ' NOT NULL';
   if (c.default_value && String(c.default_value).trim()) def += ` DEFAULT ${String(c.default_value).trim()}`;
   if (c.is_primary_key) def += ' PRIMARY KEY';
@@ -597,8 +597,8 @@ function alterStatements(): string[] {
       if (renamed) {
         stmts.push(`ALTER TABLE ${table} RENAME COLUMN ${qi(before.name)} TO ${qi(after.name.trim())};`);
       }
-      if (before.data_type.toUpperCase() !== after.data_type.toUpperCase()) {
-        stmts.push(`ALTER TABLE ${table} ALTER COLUMN ${qi(after.name.trim())} TYPE ${after.data_type.trim().toUpperCase()};`);
+      if (normalizeSqlDataType(before.data_type) !== normalizeSqlDataType(after.data_type)) {
+        stmts.push(`ALTER TABLE ${table} ALTER COLUMN ${qi(after.name.trim())} TYPE ${normalizeSqlDataType(after.data_type)};`);
       }
       if (before.is_nullable !== after.is_nullable) {
         stmts.push(`ALTER TABLE ${table} ALTER COLUMN ${qi(after.name.trim())} ${after.is_nullable ? 'DROP NOT NULL' : 'SET NOT NULL'};`);

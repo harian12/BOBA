@@ -484,7 +484,7 @@ impl Splitter {
                 self.has_content = true;
                 self.esc = false;
             }
-            b'`' => {
+            b'`' if self.dialect != Dialect::Postgres => {
                 self.st = St::Backtick;
                 self.has_content = true;
             }
@@ -596,7 +596,7 @@ pub fn split_stream<R: BufRead>(
             let rest = &chunk[i..];
             let jumped = match sp.st {
                 St::Single if !sp.esc => {
-                    let hit = if dialect == Dialect::MySql {
+                    let hit = if dialect == Dialect::MySql || sp.pg_escape_str {
                         memchr::memchr2(b'\'', b'\\', rest)
                     } else {
                         memchr::memchr(b'\'', rest)
@@ -855,6 +855,9 @@ async fn connect(cfg: &DbConnectionConfig, selected_db: &Option<String>) -> Resu
     let fut = async {
         match dialect {
             Dialect::MySql => {
+                // Keep sqlx's default +00:00 UTC session timezone so imports match
+                // dbms_dump/mysqldump preambles (/*!40103 SET TIME_ZONE='+00:00' */)
+                // and stay consistent across parallel workers and reconnects/resumes.
                 let url = DbmsManager::build_mysql_url(&cfg);
                 sqlx::MySqlConnection::connect(&url)
                     .await
@@ -919,6 +922,21 @@ fn first_keyword(sql: &str) -> String {
                 None => return String::new(),
             }
         } else if rest.starts_with("/*") {
+            // Unwrap MySQL executable comments /*!NNNNN ... */ so directives like
+            // SET TIME_ZONE / SET NAMES / SET SQL_MODE / SET FOREIGN_KEY_CHECKS
+            // are recognized and broadcast to all parallel workers.
+            if rest.starts_with("/*!") {
+                let after = &rest[3..];
+                let digit_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+                let inner = after[digit_len..].trim_start();
+                if let Some(kw) = inner
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .next()
+                    .filter(|s| !s.is_empty())
+                {
+                    return kw.to_ascii_uppercase();
+                }
+            }
             match rest.find("*/") {
                 Some(i) => rest = rest[i + 2..].trim_start(),
                 None => return String::new(),
@@ -1885,12 +1903,12 @@ struct Watermark {
 }
 
 impl Watermark {
-    fn new(start_offset: u64) -> Self {
+    fn new_with_snapshot(start_offset: u64, committed_snap: Snapshot) -> Self {
         Self {
             next_seq: 0,
             next_commit_seq: 0,
             committed_off: start_offset,
-            committed_snap: Snapshot::default(),
+            committed_snap,
             done: std::collections::BTreeMap::new(),
         }
     }
@@ -2107,7 +2125,7 @@ fn fill_parallel_sql_batch<'a>(batch: &'a [Stmt], buf: &'a mut String) -> &'a st
 #[allow(clippy::too_many_arguments)]
 async fn drive_sql_parallel(
     conns: Vec<Conn>,
-    _dialect: Dialect,
+    dialect: Dialect,
     stop: &AtomicU8,
     prog: &Progress,
     skip_errors: bool,
@@ -2116,7 +2134,7 @@ async fn drive_sql_parallel(
     rx: &mut mpsc::Receiver<ReaderMsg>,
 ) -> Result<(), Outcome> {
     let worker_count = conns.len();
-    let mut watermark = Watermark::new(resume);
+    let mut watermark = Watermark::new_with_snapshot(resume, prog.committed_snapshot());
     let committed_off_shared = Arc::new(AtomicU64::new(resume));
     let err_log = Arc::new(Mutex::new(SharedErrorLog {
         path: prog.error_log.clone(),
@@ -2229,6 +2247,16 @@ async fn drive_sql_parallel(
                                             delta.stmts += 1;
                                         }
                                         Ok(Err(se)) => {
+                                            if is_mysql_tx_rollback_err(dialect, &se) {
+                                                fatal = Some(Outcome::ConnError {
+                                                    msg: format!(
+                                                        "MySQL deadlock/lock timeout saat replay batch paralel: {}",
+                                                        se
+                                                    ),
+                                                    offset: cur_off,
+                                                });
+                                                break;
+                                            }
                                             let idx = prog.stmts.load(Ordering::Relaxed)
                                                 + prog.failed.load(Ordering::Relaxed)
                                                 + 1;
@@ -2266,6 +2294,7 @@ async fn drive_sql_parallel(
     }
     drop(done_tx);
 
+    let committed_off_for_select = committed_off_shared.clone();
     let coord = async move {
         let mut carry: Option<ReaderMsg> = None;
         let mut table_locked = false;
@@ -2510,16 +2539,21 @@ async fn drive_sql_parallel(
         }
     };
 
-    let (coord_res, _) = tokio::join!(
-        coord,
-        futures_util::future::join_all(worker_futures)
-    );
+    let coord_res = tokio::select! {
+        res = coord => res,
+        _ = futures_util::future::join_all(worker_futures) => {
+            Err(Outcome::ConnError {
+                msg: "Semua worker paralel berhenti tak terduga.".to_string(),
+                offset: committed_off_for_select.load(Ordering::Relaxed),
+            })
+        }
+    };
     coord_res
 }
 
 async fn drive_csv_parallel(
     conns: Vec<Conn>,
-    _dialect: Dialect,
+    dialect: Dialect,
     stop: &AtomicU8,
     prog: &Progress,
     skip_errors: bool,
@@ -2527,7 +2561,7 @@ async fn drive_csv_parallel(
     rx: &mut mpsc::Receiver<CsvReaderMsg>,
 ) -> Result<(), Outcome> {
     let worker_count = conns.len();
-    let mut watermark = Watermark::new(resume);
+    let mut watermark = Watermark::new_with_snapshot(resume, prog.committed_snapshot());
     let committed_off_shared = Arc::new(AtomicU64::new(resume));
     let err_log = Arc::new(Mutex::new(SharedErrorLog {
         path: prog.error_log.clone(),
@@ -2583,6 +2617,16 @@ async fn drive_csv_parallel(
                                             delta.stmts += 1;
                                         }
                                         Ok(Err(re)) => {
+                                            if is_mysql_tx_rollback_err(dialect, &re) {
+                                                fatal = Some(Outcome::ConnError {
+                                                    msg: format!(
+                                                        "MySQL deadlock/lock timeout saat replay CSV paralel: {}",
+                                                        re
+                                                    ),
+                                                    offset: cur_off,
+                                                });
+                                                break;
+                                            }
                                             prog.failed.fetch_add(1, Ordering::Relaxed);
                                             delta.failed += 1;
                                             err_log.lock().write(row_num, &one_sql, &re.to_string());
@@ -2629,6 +2673,7 @@ async fn drive_csv_parallel(
     }
     drop(done_tx);
 
+    let committed_off_for_select = committed_off_shared.clone();
     let coord = async move {
         loop {
             while let Ok(done) = done_rx.try_recv() {
@@ -2772,10 +2817,15 @@ async fn drive_csv_parallel(
         }
     };
 
-    let (coord_res, _) = tokio::join!(
-        coord,
-        futures_util::future::join_all(worker_futures)
-    );
+    let coord_res = tokio::select! {
+        res = coord => res,
+        _ = futures_util::future::join_all(worker_futures) => {
+            Err(Outcome::ConnError {
+                msg: "Semua worker paralel berhenti tak terduga.".to_string(),
+                offset: committed_off_for_select.load(Ordering::Relaxed),
+            })
+        }
+    };
     coord_res
 }
 
@@ -4650,7 +4700,7 @@ mod tests {
 
     #[test]
     fn watermark_advances_only_on_contiguous_completion() {
-        let mut wm = Watermark::new(100);
+        let mut wm = Watermark::new_with_snapshot(100, Snapshot::default());
         let s0 = wm.alloc_seq();
         let s1 = wm.alloc_seq();
         let s2 = wm.alloc_seq();

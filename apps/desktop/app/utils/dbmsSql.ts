@@ -25,6 +25,46 @@ export function isStrictNumericLiteral(value: string): boolean {
   return /^-?\d+(?:\.\d+)?$/.test(value.trim());
 }
 
+export function formatCellValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+/** Uppercases SQL type keywords while preserving quoted literals (e.g. ENUM('active','inactive')). */
+export function normalizeSqlDataType(rawType: string): string {
+  const input = rawType.trim();
+  let out = '';
+  let inSingle = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inSingle) {
+      out += ch;
+      if (ch === '\\' && i + 1 < input.length) {
+        out += input[++i];
+      } else if (ch === "'") {
+        if (input[i + 1] === "'") {
+          out += input[++i];
+        } else {
+          inSingle = false;
+        }
+      }
+    } else if (ch === "'") {
+      inSingle = true;
+      out += ch;
+    } else {
+      out += ch.toUpperCase();
+    }
+  }
+  return out;
+}
+
 export function sqlLiteral(engine: string | undefined | null, value: unknown): string {
   const e = normalizeEngine(engine);
   if (value === null || value === undefined) return 'NULL';
@@ -33,7 +73,7 @@ export function sqlLiteral(engine: string | undefined | null, value: unknown): s
     if (e === 'postgres' || e === 'postgresql') return value ? 'TRUE' : 'FALSE';
     return value ? '1' : '0';
   }
-  const str = String(value);
+  const str = typeof value === 'object' ? formatCellValue(value) : String(value);
   if (e === 'mysql' || e === 'mariadb') {
     return `'${str
       .replace(/\\/g, '\\\\')
