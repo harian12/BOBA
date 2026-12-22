@@ -258,31 +258,188 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn split_sql_statements(sql: &str) -> Vec<String> {
+    split_sql_statements_for_engine(sql, "mysql")
+}
+
+fn split_sql_statements_for_engine(sql: &str, engine: &str) -> Vec<String> {
+    let eng = engine.to_ascii_lowercase();
+    let is_mysql = eng == "mysql" || eng == "mariadb";
+    let is_pg = eng == "postgres" || eng == "postgresql";
     let mut statements = Vec::new();
     let mut current = String::new();
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_single_escape = false;
+    let mut in_double = false;
     let mut in_backtick = false;
+    let mut dollar_tag: Option<Vec<u8>> = None;
 
-    for c in sql.chars() {
-        if c == '\'' && !in_double_quote && !in_backtick {
-            in_single_quote = !in_single_quote;
-            current.push(c);
-        } else if c == '"' && !in_single_quote && !in_backtick {
-            in_double_quote = !in_double_quote;
-            current.push(c);
-        } else if c == '`' && !in_single_quote && !in_double_quote {
-            in_backtick = !in_backtick;
-            current.push(c);
-        } else if c == ';' && !in_single_quote && !in_double_quote && !in_backtick {
+    while i < len {
+        let b = bytes[i];
+        let next = if i + 1 < len { Some(bytes[i + 1]) } else { None };
+
+        if let Some(ref tag) = dollar_tag {
+            if b == b'$' && bytes[i..].starts_with(tag) {
+                if let Ok(s) = std::str::from_utf8(tag) {
+                    current.push_str(s);
+                }
+                i += tag.len();
+                dollar_tag = None;
+                continue;
+            }
+            let ch = sql[i..].chars().next().unwrap();
+            current.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if in_single {
+            let ch = sql[i..].chars().next().unwrap();
+            current.push(ch);
+            i += ch.len_utf8();
+            if in_single_escape && b == b'\\' && i < len {
+                let esc_ch = sql[i..].chars().next().unwrap();
+                current.push(esc_ch);
+                i += esc_ch.len_utf8();
+            } else if b == b'\'' {
+                if next == Some(b'\'') {
+                    current.push('\'');
+                    i += 1;
+                } else {
+                    in_single = false;
+                    in_single_escape = false;
+                }
+            }
+            continue;
+        }
+
+        if in_double {
+            let ch = sql[i..].chars().next().unwrap();
+            current.push(ch);
+            i += ch.len_utf8();
+            if is_mysql && b == b'\\' && i < len {
+                let esc_ch = sql[i..].chars().next().unwrap();
+                current.push(esc_ch);
+                i += esc_ch.len_utf8();
+            } else if b == b'"' {
+                if next == Some(b'"') {
+                    current.push('"');
+                    i += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+
+        if in_backtick {
+            let ch = sql[i..].chars().next().unwrap();
+            current.push(ch);
+            i += ch.len_utf8();
+            if b == b'`' {
+                if next == Some(b'`') {
+                    current.push('`');
+                    i += 1;
+                } else {
+                    in_backtick = false;
+                }
+            }
+            continue;
+        }
+
+        // Line comments: -- or #
+        if (b == b'-' && next == Some(b'-')) || b == b'#' {
+            while i < len {
+                let ch = sql[i..].chars().next().unwrap();
+                current.push(ch);
+                i += ch.len_utf8();
+                if ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Block comment: /* ... */
+        if b == b'/' && next == Some(b'*') {
+            current.push_str("/*");
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    current.push_str("/*");
+                    i += 2;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    current.push_str("*/");
+                    i += 2;
+                    depth -= 1;
+                } else {
+                    let ch = sql[i..].chars().next().unwrap();
+                    current.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+
+        // PostgreSQL dollar-quoting: $$...$$ or $tag$...$tag$
+        if b == b'$' {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = i + 1;
+                let first_ok = j < len && (bytes[j] == b'$' || bytes[j].is_ascii_alphabetic() || bytes[j] == b'_');
+                if first_ok {
+                    while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'$' {
+                        let tag_bytes = bytes[i..=j].to_vec();
+                        if let Ok(s) = std::str::from_utf8(&tag_bytes) {
+                            current.push_str(s);
+                        }
+                        dollar_tag = Some(tag_bytes);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if b == b'\'' {
+            in_single = true;
+            in_single_escape = is_mysql
+                || (is_pg
+                    && i > 0
+                    && matches!(bytes[i - 1], b'E' | b'e')
+                    && (i < 2
+                        || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_')));
+            current.push('\'');
+            i += 1;
+        } else if b == b'"' {
+            in_double = true;
+            current.push('"');
+            i += 1;
+        } else if b == b'`' {
+            in_backtick = true;
+            current.push('`');
+            i += 1;
+        } else if b == b';' {
             let stmt = current.trim().to_string();
             if !stmt.is_empty() {
                 statements.push(stmt);
             }
             current.clear();
+            i += 1;
         } else {
-            current.push(c);
+            let ch = sql[i..].chars().next().unwrap();
+            current.push(ch);
+            i += ch.len_utf8();
         }
     }
 
@@ -328,10 +485,28 @@ fn is_select_like(stmt: &str) -> bool {
         .next()
         .unwrap_or("")
         .to_ascii_uppercase();
-    matches!(
+    if matches!(
         upper.as_str(),
-        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "PRAGMA" | "WITH" | "VALUES" | "TABLE"
-    )
+        "SELECT"
+            | "SHOW"
+            | "DESCRIBE"
+            | "DESC"
+            | "EXPLAIN"
+            | "PRAGMA"
+            | "WITH"
+            | "VALUES"
+            | "TABLE"
+            | "CALL"
+    ) {
+        return true;
+    }
+    if matches!(upper.as_str(), "INSERT" | "UPDATE" | "DELETE") {
+        let up_full = rest.to_ascii_uppercase();
+        if up_full.contains(" RETURNING ") || up_full.ends_with(" RETURNING") {
+            return true;
+        }
+    }
+    false
 }
 
 const SQLITE_SCHEMA_QUERY: &str = "SELECT m.name,
@@ -603,13 +778,28 @@ impl DbmsManager {
 
     pub fn prepare_resume_import_job(&self, import_id: &str) -> Result<DbImportJobInfo, String> {
         let mut guard = self.import_jobs.lock();
-        let job = guard
-            .iter_mut()
-            .find(|j| j.info.id == import_id)
+        let target_idx = guard
+            .iter()
+            .position(|j| j.info.id == import_id)
             .ok_or_else(|| "Job import tidak ditemukan".to_string())?;
-        if matches!(job.info.status.as_str(), "running" | "reconnecting" | "queued") {
+        if matches!(
+            guard[target_idx].info.status.as_str(),
+            "running" | "reconnecting" | "queued"
+        ) {
             return Err("Job import sudah aktif atau sedang antri".to_string());
         }
+        let target_window = guard[target_idx].info.window_key.clone();
+        let target_file = guard[target_idx].info.file_path.to_ascii_lowercase();
+        let has_active_dup = guard.iter().enumerate().any(|(i, j)| {
+            i != target_idx
+                && j.info.window_key == target_window
+                && j.info.file_path.to_ascii_lowercase() == target_file
+                && matches!(j.info.status.as_str(), "queued" | "running" | "reconnecting")
+        });
+        if has_active_dup {
+            return Err("File ini sudah sedang diimpor atau ada di antrian aktif.".to_string());
+        }
+        let job = &mut guard[target_idx];
         let next_offset = if job.info.can_resume && job.info.resume_offset > 0 {
             Some(job.info.resume_offset)
         } else {
@@ -776,6 +966,50 @@ impl DbmsManager {
         });
     }
 
+    pub fn try_register_dump_signal(
+        &self,
+        dump_id: &str,
+        output_path: &str,
+    ) -> Result<Arc<std::sync::atomic::AtomicU8>, String> {
+        let mut guard = self.active_dumps.lock();
+        if guard.contains_key(dump_id) {
+            return Err("Job dump ini sudah sedang berjalan.".to_string());
+        }
+        let norm_out = output_path.trim().to_ascii_lowercase();
+        if !norm_out.is_empty() {
+            let jobs = self.dump_jobs.lock();
+            let dup_out = jobs.iter().any(|j| {
+                j.info.id != dump_id
+                    && guard.contains_key(&j.info.id)
+                    && j.info.output_path.trim().to_ascii_lowercase() == norm_out
+            });
+            if dup_out {
+                return Err(
+                    "Sudah ada proses dump aktif yang menulis ke lokasi file/folder yang sama."
+                        .to_string(),
+                );
+            }
+        }
+        let sig = Arc::new(std::sync::atomic::AtomicU8::new(crate::dbms_dump::STOP_NONE));
+        guard.insert(dump_id.to_string(), sig.clone());
+        Ok(sig)
+    }
+
+    pub async fn start_streaming_dump_with_signal(
+        &self,
+        resolve_config: crate::dbms_dump::ConfigResolver,
+        req: crate::dbms_dump::DbDumpRequest,
+        stop_signal: Arc<std::sync::atomic::AtomicU8>,
+        on_progress: Option<crate::dbms_dump::ProgressCallback>,
+    ) -> Result<crate::dbms_dump::DbDumpSummary, String> {
+        let dump_id = req.dump_id.clone();
+        let result =
+            crate::dbms_dump::run_streaming_dump(resolve_config, req, stop_signal, on_progress)
+                .await;
+        self.active_dumps.lock().remove(&dump_id);
+        result
+    }
+
     pub async fn start_streaming_dump(
         &self,
         resolve_config: crate::dbms_dump::ConfigResolver,
@@ -783,16 +1017,9 @@ impl DbmsManager {
         on_progress: Option<crate::dbms_dump::ProgressCallback>,
     ) -> Result<crate::dbms_dump::DbDumpSummary, String> {
         let dump_id = req.dump_id.clone();
-        let stop_signal = Arc::new(std::sync::atomic::AtomicU8::new(crate::dbms_dump::STOP_NONE));
-        self.active_dumps
-            .lock()
-            .insert(dump_id.clone(), stop_signal.clone());
-
-        let result =
-            crate::dbms_dump::run_streaming_dump(resolve_config, req, stop_signal, on_progress)
-                .await;
-        self.active_dumps.lock().remove(&dump_id);
-        result
+        let stop_signal = self.try_register_dump_signal(&dump_id, &req.output_path)?;
+        self.start_streaming_dump_with_signal(resolve_config, req, stop_signal, on_progress)
+            .await
     }
 
     pub fn pause_streaming_dump(&self, dump_id: &str) -> bool {
@@ -832,10 +1059,19 @@ impl DbmsManager {
         }
     }
 
+    fn format_url_host(host: &str) -> String {
+        let h = host.trim();
+        if h.contains(':') && !h.starts_with('[') && !h.ends_with(']') {
+            format!("[{}]", h)
+        } else {
+            h.to_string()
+        }
+    }
+
     pub fn build_mysql_url(config: &DbConnectionConfig) -> String {
         let user = config.username.as_deref().unwrap_or("root");
         let pass = config.password.as_deref().unwrap_or("");
-        let host = config.host.as_deref().unwrap_or("127.0.0.1");
+        let host = Self::format_url_host(config.host.as_deref().unwrap_or("127.0.0.1"));
         let port = config.port.unwrap_or(3306);
         let db = config.database.as_deref().unwrap_or("");
 
@@ -860,7 +1096,7 @@ impl DbmsManager {
     pub fn build_pg_url(config: &DbConnectionConfig) -> String {
         let user = config.username.as_deref().unwrap_or("postgres");
         let pass = config.password.as_deref().unwrap_or("");
-        let host = config.host.as_deref().unwrap_or("127.0.0.1");
+        let host = Self::format_url_host(config.host.as_deref().unwrap_or("127.0.0.1"));
         let port = config.port.unwrap_or(5432);
         let db = config.database.as_deref().unwrap_or("postgres");
 
@@ -879,7 +1115,7 @@ impl DbmsManager {
     }
 
     pub fn build_redis_url(config: &DbConnectionConfig) -> String {
-        let host = config.host.as_deref().unwrap_or("127.0.0.1");
+        let host = Self::format_url_host(config.host.as_deref().unwrap_or("127.0.0.1"));
         let port = config.port.unwrap_or(6379);
         let pass = config.password.as_deref().unwrap_or("");
         let user = config.username.as_deref().unwrap_or("");
@@ -1370,31 +1606,36 @@ impl DbmsManager {
                     Option<String>,
                     bool,
                 )> = sqlx::query_as(
-                    "SELECT t.table_schema,
-                            t.table_name,
-                            t.table_type,
-                            c.column_name,
-                            c.data_type,
-                            c.is_nullable,
-                            c.column_default,
-                            EXISTS (
-                                SELECT 1
-                                FROM information_schema.table_constraints tc
-                                JOIN information_schema.key_column_usage kcu
-                                  ON tc.constraint_catalog = kcu.constraint_catalog
-                                 AND tc.constraint_schema = kcu.constraint_schema
-                                 AND tc.constraint_name = kcu.constraint_name
-                                WHERE tc.constraint_type = 'PRIMARY KEY'
-                                  AND tc.table_schema = t.table_schema
-                                  AND tc.table_name = t.table_name
-                                  AND kcu.column_name = c.column_name
-                            ) AS is_primary_key
-                     FROM information_schema.tables t
-                     LEFT JOIN information_schema.columns c
-                       ON c.table_schema = t.table_schema
-                      AND c.table_name = t.table_name
-                     WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')
-                     ORDER BY t.table_name, t.table_schema, c.ordinal_position",
+                    "WITH pk_cols AS (
+                        SELECT DISTINCT n.nspname AS table_schema,
+                               c.relname AS table_name,
+                               a.attname AS column_name
+                        FROM pg_catalog.pg_index i
+                        JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        JOIN pg_catalog.pg_attribute a
+                          ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+                        WHERE i.indisprimary
+                          AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                    )
+                    SELECT t.table_schema,
+                           t.table_name,
+                           t.table_type,
+                           c.column_name,
+                           c.data_type,
+                           c.is_nullable,
+                           c.column_default,
+                           (pk.column_name IS NOT NULL) AS is_primary_key
+                    FROM information_schema.tables t
+                    LEFT JOIN information_schema.columns c
+                      ON c.table_schema = t.table_schema
+                     AND c.table_name = t.table_name
+                    LEFT JOIN pk_cols pk
+                      ON pk.table_schema = t.table_schema
+                     AND pk.table_name = t.table_name
+                     AND pk.column_name = c.column_name
+                    WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')
+                    ORDER BY t.table_name, t.table_schema, c.ordinal_position",
                 )
                 .fetch_all(&pool)
                 .await
@@ -1536,13 +1777,24 @@ impl DbmsManager {
 
                 let keys = Self::scan_keys(&mut conn, 200).await?;
 
-                let mut tables = Vec::new();
-                for k in keys {
-                    let k_type: String = redis::cmd("TYPE")
-                        .arg(&k)
-                        .query_async(&mut conn)
+                let types: Vec<String> = if keys.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut pipe = redis::pipe();
+                    for k in &keys {
+                        pipe.cmd("TYPE").arg(k);
+                    }
+                    pipe.query_async::<Vec<String>>(&mut conn)
                         .await
-                        .unwrap_or_else(|_| "string".to_string());
+                        .unwrap_or_else(|_| vec!["string".to_string(); keys.len()])
+                };
+
+                let mut tables = Vec::with_capacity(keys.len());
+                for (i, k) in keys.into_iter().enumerate() {
+                    let k_type = types
+                        .get(i)
+                        .map(|s| s.as_str())
+                        .unwrap_or("string");
 
                     tables.push(DbTableMeta {
                         name: k,
@@ -1587,7 +1839,7 @@ impl DbmsManager {
         selected_db: Option<String>,
         query: &str,
     ) -> Result<Vec<DbQueryResult>, String> {
-        let statements = split_sql_statements(query);
+        let statements = split_sql_statements_for_engine(query, &config.engine);
         if statements.is_empty() {
             return Ok(vec![]);
         }
@@ -2035,14 +2287,7 @@ impl DbmsManager {
                 Ok(results)
             }
             "redis" => {
-                let host = config.host.as_deref().unwrap_or("127.0.0.1");
-                let port = config.port.unwrap_or(6379);
-                let pass = config.password.as_deref().unwrap_or("");
-                let url = if pass.is_empty() {
-                    format!("redis://{}:{}", host, port)
-                } else {
-                    format!("redis://:{}@{}:{}", pass, host, port)
-                };
+                let url = Self::build_redis_url(config);
 
                 let client = redis::Client::open(url).map_err(|e| format!("Redis Client error: {}", e))?;
                 let mut conn = client
@@ -2168,12 +2413,11 @@ impl DbmsManager {
                 let max_conn: i64 = var_map.get("max_connections").and_then(|v| v.parse().ok()).unwrap_or(151);
                 let queries: i64 = status_map.get("Questions").and_then(|v| v.parse().ok()).unwrap_or(0);
 
-                let read_req: f64 = status_map.get("Innodb_buffer_pool_read_requests").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                let read_req: Option<f64> = status_map.get("Innodb_buffer_pool_read_requests").and_then(|v| v.parse().ok());
                 let reads: f64 = status_map.get("Innodb_buffer_pool_reads").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let hit_rate = if read_req > 0.0 {
-                    Some(100.0 - (reads * 100.0 / read_req))
-                } else {
-                    None
+                let hit_rate = match read_req {
+                    Some(req) if req > 0.0 => Some((100.0 - (reads * 100.0 / req)).clamp(0.0, 100.0)),
+                    _ => None,
                 };
 
                 let mut extra = HashMap::new();
@@ -2304,14 +2548,7 @@ impl DbmsManager {
                 })
             }
             "redis" => {
-                let host = config.host.as_deref().unwrap_or("127.0.0.1");
-                let port = config.port.unwrap_or(6379);
-                let pass = config.password.as_deref().unwrap_or("");
-                let url = if pass.is_empty() {
-                    format!("redis://{}:{}", host, port)
-                } else {
-                    format!("redis://:{}@{}:{}", pass, host, port)
-                };
+                let url = Self::build_redis_url(config);
 
                 let client = redis::Client::open(url).map_err(|e| format!("Redis error: {}", e))?;
                 let mut conn = client
@@ -2394,14 +2631,30 @@ impl DbmsManager {
                     .map_err(|e| format!("MySQL error: {}", e))?;
 
                 if let Some(ref db) = cfg.database {
-                    let _ = sqlx::query(&format!("USE `{}`", db)).execute(&pool).await;
+                    if !db.trim().is_empty() {
+                        let _ = sqlx::query(&format!("USE {}", quote_mysql_identifier(db)))
+                            .execute(&pool)
+                            .await;
+                    }
                 }
 
                 let explain_sql = format!("EXPLAIN {}", trimmed);
-                let rows = sqlx::query(&explain_sql)
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(|e| format!("EXPLAIN failed: {}", e))?;
+                let rows = match tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    sqlx::query(&explain_sql).fetch_all(&pool),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        pool.close().await;
+                        return Err(format!("EXPLAIN failed: {}", e));
+                    }
+                    Err(_) => {
+                        pool.close().await;
+                        return Err("EXPLAIN timed out after 30s".to_string());
+                    }
+                };
 
                 let mut raw_lines = Vec::new();
                 let mut has_full_scan = false;
@@ -2413,7 +2666,10 @@ impl DbmsManager {
                     let tbl: String = r.try_get("table").unwrap_or_default();
                     let select_type: String = r.try_get("type").unwrap_or_default();
                     let key: Option<String> = r.try_get("key").ok();
-                    let rows_examined: Option<i64> = r.try_get("rows").ok();
+                    let rows_examined: Option<u64> = r
+                        .try_get::<u64, _>("rows")
+                        .ok()
+                        .or_else(|| r.try_get::<i64, _>("rows").ok().map(|v| v.max(0) as u64));
                     let extra: String = r.try_get("Extra").unwrap_or_default();
 
                     raw_lines.push(format!(
@@ -2515,7 +2771,10 @@ impl DbmsManager {
                     let detail: String = r.try_get("detail").unwrap_or_default();
                     raw_lines.push(detail.clone());
 
-                    if detail.contains("SCAN") && !detail.contains("USING INDEX") {
+                    if detail.contains("SCAN")
+                        && !detail.contains("USING INDEX")
+                        && !detail.contains("USING COVERING INDEX")
+                    {
                         has_full_scan = true;
                         warnings.push(format!("Full Scan terdeteksi: {}", detail));
                         suggestions.push("Tambahkan Index pada tabel tersebut untuk menggantikan SCAN menjadi SEARCH".to_string());
@@ -2697,19 +2956,21 @@ impl DbmsManager {
                     .map_err(|e| format!("PostgreSQL error: {}", e))?;
 
                 let sql = "SELECT
-                    tc.table_name AS from_table, 
-                    kcu.column_name AS from_column, 
-                    ccu.table_name AS to_table,
-                    ccu.column_name AS to_column,
-                    tc.constraint_name
-                FROM information_schema.table_constraints AS tc 
-                JOIN information_schema.key_column_usage AS kcu
-                  ON tc.constraint_name = kcu.constraint_name
-                  AND tc.table_schema = kcu.table_schema
-                JOIN information_schema.constraint_column_usage AS ccu
-                  ON ccu.constraint_name = tc.constraint_name
-                  AND ccu.table_schema = tc.table_schema
-                WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')";
+                    src.relname AS from_table,
+                    sa.attname AS from_column,
+                    dst.relname AS to_table,
+                    da.attname AS to_column,
+                    con.conname AS constraint_name
+                FROM pg_catalog.pg_constraint con
+                JOIN pg_catalog.pg_class src ON src.oid = con.conrelid
+                JOIN pg_catalog.pg_namespace sn ON sn.oid = src.relnamespace
+                JOIN pg_catalog.pg_class dst ON dst.oid = con.confrelid
+                CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS cols(src_attnum, dst_attnum)
+                JOIN pg_catalog.pg_attribute sa ON sa.attrelid = src.oid AND sa.attnum = cols.src_attnum
+                JOIN pg_catalog.pg_attribute da ON da.attrelid = dst.oid AND da.attnum = cols.dst_attnum
+                WHERE con.contype = 'f'
+                  AND sn.nspname NOT IN ('pg_catalog', 'information_schema')
+                ORDER BY src.relname, con.conname";
 
                 let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(sql)
                     .fetch_all(&pool)
@@ -2735,34 +2996,31 @@ impl DbmsManager {
                     .await
                     .map_err(|e| format!("SQLite error: {}", e))?;
 
-                let tables: Vec<(String,)> = sqlx::query_as(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                let fk_rows: Vec<(String, String, String, String)> = sqlx::query_as(
+                    "SELECT m.name AS from_table,
+                            fk.\"from\" AS from_column,
+                            fk.\"table\" AS to_table,
+                            fk.\"to\" AS to_column
+                     FROM sqlite_master m
+                     JOIN pragma_foreign_key_list(m.name) fk
+                     WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
+                     ORDER BY m.name, fk.id, fk.seq",
                 )
                 .fetch_all(&pool)
                 .await
                 .unwrap_or_default();
 
-                let mut rels = Vec::new();
-                for (t_name,) in tables {
-                    let pragma_sql = format!("PRAGMA foreign_key_list(\"{}\")", t_name);
-                    if let Ok(rows) = sqlx::query(&pragma_sql).fetch_all(&pool).await {
-                        use sqlx::Row;
-                        for r in rows {
-                            let to_table: String = r.try_get("table").unwrap_or_default();
-                            let from_col: String = r.try_get("from").unwrap_or_default();
-                            let to_col: String = r.try_get("to").unwrap_or_default();
-                            if !to_table.is_empty() {
-                                rels.push(DbForeignKeyRelation {
-                                    from_table: t_name.clone(),
-                                    from_column: from_col,
-                                    to_table,
-                                    to_column: to_col,
-                                    constraint_name: None,
-                                });
-                            }
-                        }
-                    }
-                }
+                let rels: Vec<DbForeignKeyRelation> = fk_rows
+                    .into_iter()
+                    .filter(|(_, _, to_table, _)| !to_table.is_empty())
+                    .map(|(from_table, from_column, to_table, to_column)| DbForeignKeyRelation {
+                        from_table,
+                        from_column,
+                        to_table,
+                        to_column,
+                        constraint_name: None,
+                    })
+                    .collect();
 
                 pool.close().await;
                 Ok(rels)
@@ -2976,6 +3234,16 @@ mod tests {
         assert_eq!(
             split_sql_statements("SELECT \"a;b\" FROM t"),
             vec!["SELECT \"a;b\" FROM t"]
+        );
+        // Postgres standard strings treat trailing backslash literally (do not swallow ';')
+        assert_eq!(
+            split_sql_statements_for_engine("SELECT 'C:\\dir\\'; SELECT 2;", "postgres"),
+            vec!["SELECT 'C:\\dir\\'", "SELECT 2"]
+        );
+        // Postgres E'...' escape strings honor backslash-escaped quotes
+        assert_eq!(
+            split_sql_statements_for_engine("SELECT E'it\\'s;ok'; SELECT 2;", "postgres"),
+            vec!["SELECT E'it\\'s;ok'", "SELECT 2"]
         );
     }
 

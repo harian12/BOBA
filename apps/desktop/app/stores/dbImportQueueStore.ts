@@ -124,9 +124,19 @@ export const useDbImportQueueStore = defineStore('dbImportQueue', () => {
     return pendingRefresh;
   }
 
+  const TERMINAL_STATUSES = new Set<DbImportStatus>(['completed', 'cancelled', 'error']);
+
   function applyProgressEvent(evt: DbImportProgressEvent): DbImportJobInfo | undefined {
     const job = jobs.value.find(j => j.id === evt.importId);
     if (!job) return undefined;
+
+    // Guard against stale async events regressing terminal or newer running snapshots
+    if (TERMINAL_STATUSES.has(job.status) && !TERMINAL_STATUSES.has(evt.status)) {
+      return undefined;
+    }
+    if (evt.status === 'running' && job.status === 'running' && evt.elapsedMs < job.elapsedMs && evt.bytesRead < job.bytesRead) {
+      return undefined;
+    }
 
     job.status = evt.status;
     job.bytesRead = evt.bytesRead;
@@ -205,8 +215,10 @@ export const useDbImportQueueStore = defineStore('dbImportQueue', () => {
           prevStatus = prevStatus ?? job.status;
         }
 
-        applyProgressEvent(evt);
-        handleTransition(job, prevStatus, evt);
+        const applied = applyProgressEvent(evt);
+        if (applied) {
+          handleTransition(applied, prevStatus, evt);
+        }
       });
     } catch (err) {
       listenerInitialized = false;

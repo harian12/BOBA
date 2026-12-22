@@ -311,9 +311,11 @@ struct Splitter {
     st: St,
     has_content: bool,
     esc: bool,
+    pg_escape_str: bool,
     cand: u8,
     star: bool,
     block_first: bool,
+    block_depth: u32,
     tag: Vec<u8>,
     closing: Vec<u8>,
     body_start: usize,
@@ -328,9 +330,11 @@ impl Splitter {
             st: St::Normal,
             has_content: false,
             esc: false,
+            pg_escape_str: false,
             cand: 0,
             star: false,
             block_first: false,
+            block_depth: 0,
             tag: Vec::new(),
             closing: Vec::new(),
             body_start: 0,
@@ -351,14 +355,17 @@ impl Splitter {
         match self.st {
             St::Normal => self.normal(b),
             St::Single | St::Double => {
+                let allows_backslash = self.dialect == Dialect::MySql
+                    || (self.st == St::Single && self.pg_escape_str);
                 if self.esc {
                     self.esc = false;
-                } else if self.dialect == Dialect::MySql && b == b'\\' {
+                } else if allows_backslash && b == b'\\' {
                     self.esc = true;
                 } else if (self.st == St::Single && b == b'\'')
                     || (self.st == St::Double && b == b'"')
                 {
                     self.st = St::Normal;
+                    self.pg_escape_str = false;
                 }
                 false
             }
@@ -382,10 +389,20 @@ impl Splitter {
                         self.has_content = true;
                     }
                     self.star = b == b'*';
-                } else if self.star && b == b'/' {
-                    self.st = St::Normal;
+                } else if self.dialect == Dialect::Postgres && self.cand == b'/' && b == b'*' {
+                    self.cand = 0;
+                    self.block_depth += 1;
                     self.star = false;
+                } else if self.star && b == b'/' {
+                    self.star = false;
+                    if self.dialect == Dialect::Postgres && self.block_depth > 1 {
+                        self.block_depth -= 1;
+                    } else {
+                        self.st = St::Normal;
+                        self.block_depth = 0;
+                    }
                 } else {
+                    self.cand = if b == b'/' { b'/' } else { 0 };
                     self.star = b == b'*';
                 }
                 false
@@ -393,8 +410,9 @@ impl Splitter {
             St::DollarTag => {
                 if b == b'$' {
                     self.closing.clear();
+                    self.closing.reserve(self.tag.len() + 2);
                     self.closing.push(b'$');
-                    self.closing.extend_from_slice(&self.tag.clone());
+                    self.closing.extend_from_slice(&self.tag);
                     self.closing.push(b'$');
                     self.body_start = self.buf.len();
                     self.st = St::DollarBody;
@@ -435,6 +453,7 @@ impl Splitter {
             if c == b'/' && b == b'*' {
                 self.st = St::Block;
                 self.block_first = true;
+                self.block_depth = 1;
                 self.star = false;
                 return false;
             }
@@ -443,12 +462,25 @@ impl Splitter {
         match b {
             b';' => return true,
             b'\'' => {
+                // Detect PostgreSQL E'...' / e'...' escape string literal
+                let is_pg_e = self.dialect == Dialect::Postgres && {
+                    let len = self.buf.len();
+                    if len >= 2 && matches!(self.buf[len - 2], b'E' | b'e') {
+                        len < 3
+                            || !(self.buf[len - 3].is_ascii_alphanumeric()
+                                || self.buf[len - 3] == b'_')
+                    } else {
+                        false
+                    }
+                };
                 self.st = St::Single;
+                self.pg_escape_str = is_pg_e;
                 self.has_content = true;
                 self.esc = false;
             }
             b'"' => {
                 self.st = St::Double;
+                self.pg_escape_str = false;
                 self.has_content = true;
                 self.esc = false;
             }
@@ -459,8 +491,14 @@ impl Splitter {
             b'-' | b'/' => self.cand = b,
             b'#' if self.dialect == Dialect::MySql => self.st = St::LineComment,
             b'$' if self.dialect == Dialect::Postgres => {
-                self.st = St::DollarTag;
-                self.tag.clear();
+                // Do not start dollar-quoting in the middle of an identifier like col$a$b
+                let prev_is_ident = self.buf.len() >= 2
+                    && (self.buf[self.buf.len() - 2].is_ascii_alphanumeric()
+                        || self.buf[self.buf.len() - 2] == b'_');
+                if !prev_is_ident {
+                    self.st = St::DollarTag;
+                    self.tag.clear();
+                }
                 self.has_content = true;
             }
             0xEF | 0xBB | 0xBF if self.at_file_start && self.buf.len() <= 3 => {}
@@ -477,9 +515,11 @@ impl Splitter {
         self.st = St::Normal;
         self.has_content = false;
         self.esc = false;
+        self.pg_escape_str = false;
         self.cand = 0;
         self.star = false;
         self.block_first = false;
+        self.block_depth = 0;
         self.tag.clear();
         self.closing.clear();
         self.at_file_start = false;
@@ -904,8 +944,29 @@ fn is_tx_control(kw: &str) -> bool {
 fn is_ddl(kw: &str) -> bool {
     matches!(
         kw,
-        "CREATE" | "DROP" | "ALTER" | "TRUNCATE" | "RENAME" | "LOCK" | "UNLOCK" | "VACUUM"
+        "CREATE"
+            | "DROP"
+            | "ALTER"
+            | "TRUNCATE"
+            | "RENAME"
+            | "LOCK"
+            | "UNLOCK"
+            | "VACUUM"
+            | "PRAGMA"
     )
+}
+
+fn is_mysql_tx_rollback_err(dialect: Dialect, err: &sqlx::Error) -> bool {
+    if dialect != Dialect::MySql {
+        return false;
+    }
+    if let sqlx::Error::Database(db) = err {
+        if let Some(code) = db.code() {
+            return matches!(code.as_ref(), "40001" | "1213" | "1205");
+        }
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("deadlock found") || msg.contains("lock wait timeout")
 }
 
 fn preview(sql: &str) -> String {
@@ -1316,6 +1377,18 @@ impl<'a> Exec<'a> {
                     + self.prog.failed.load(Ordering::Relaxed)
                     + 1;
                 if self.skip_errors {
+                    if is_mysql_tx_rollback_err(self.dialect, &e) {
+                        self.rollback_quiet().await;
+                        return Err(Outcome::ConnError {
+                            msg: format!(
+                                "MySQL rollback otomatis (deadlock/lock timeout) pada statement #{}: {} | {}",
+                                idx,
+                                e,
+                                preview(&st.sql)
+                            ),
+                            offset: self.committed_off,
+                        });
+                    }
                     if sp_ok {
                         self.rollback_to_savepoint("boba_sp").await?;
                     }
@@ -1421,38 +1494,41 @@ impl<'a> Exec<'a> {
             }
         };
         let started = Instant::now();
-        let mut copy = match tokio::time::timeout(STATEMENT_TIMEOUT, pg.copy_in_raw(copy_sql)).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                return if is_conn_error(&e) {
-                    Err(Outcome::ConnError {
-                        msg: e.to_string(),
-                        offset: self.committed_off,
-                    })
-                } else {
-                    Ok(Err(e))
-                };
-            }
-            Err(_) => {
-                return Err(Outcome::ConnError {
-                    msg: format!("COPY tidak merespons selama {} menit", STATEMENT_TIMEOUT.as_secs() / 60),
-                    offset: self.committed_off,
-                });
-            }
-        };
-
-        for slice in data.chunks(PG_COPY_SEND_SLICE_BYTES) {
+        let copy_in_fut = pg.copy_in_raw(copy_sql);
+        tokio::pin!(copy_in_fut);
+        let mut copy = loop {
             let sig = self.stop.load(Ordering::SeqCst);
             if sig != STOP_NONE {
-                let _ = copy.abort("stopped by user").await;
                 return Err(Outcome::Stopped {
                     cancel: sig == STOP_CANCEL,
                     offset: self.committed_off,
                 });
             }
+            if started.elapsed() >= STATEMENT_TIMEOUT {
+                return Err(Outcome::ConnError {
+                    msg: format!("COPY tidak merespons selama {} menit", STATEMENT_TIMEOUT.as_secs() / 60),
+                    offset: self.committed_off,
+                });
+            }
+            match tokio::time::timeout(STOP_POLL, &mut copy_in_fut).await {
+                Ok(Ok(c)) => break c,
+                Ok(Err(e)) => {
+                    return if is_conn_error(&e) {
+                        Err(Outcome::ConnError {
+                            msg: e.to_string(),
+                            offset: self.committed_off,
+                        })
+                    } else {
+                        Ok(Err(e))
+                    };
+                }
+                Err(_) => continue,
+            }
+        };
+
+        for slice in data.chunks(PG_COPY_SEND_SLICE_BYTES) {
             let elapsed = started.elapsed();
-            let remaining = STATEMENT_TIMEOUT.saturating_sub(elapsed);
-            if remaining.is_zero() {
+            if elapsed >= STATEMENT_TIMEOUT {
                 let _ = copy.abort("statement timeout").await;
                 return Err(Outcome::ConnError {
                     msg: format!("COPY tidak merespons selama {} menit", STATEMENT_TIMEOUT.as_secs() / 60),
@@ -1460,8 +1536,32 @@ impl<'a> Exec<'a> {
                 });
             }
             self.prog.emit_tick(self.committed_off, elapsed.as_secs(), false);
-            match tokio::time::timeout(remaining, copy.send(slice)).await {
-                Ok(Ok(_)) => {}
+            let send_outcome = {
+                let send_fut = copy.send(slice);
+                tokio::pin!(send_fut);
+                loop {
+                    let sig = self.stop.load(Ordering::SeqCst);
+                    if sig != STOP_NONE {
+                        break Err(Outcome::Stopped {
+                            cancel: sig == STOP_CANCEL,
+                            offset: self.committed_off,
+                        });
+                    }
+                    if started.elapsed() >= STATEMENT_TIMEOUT {
+                        break Err(Outcome::ConnError {
+                            msg: "COPY timeout saat mengirim data".to_string(),
+                            offset: self.committed_off,
+                        });
+                    }
+                    match tokio::time::timeout(STOP_POLL, &mut send_fut).await {
+                        Ok(Ok(_)) => break Ok(Ok(())),
+                        Ok(Err(e)) => break Ok(Err(e)),
+                        Err(_) => continue,
+                    }
+                }
+            };
+            match send_outcome {
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     let _ = copy.abort("send failed").await;
                     return if is_conn_error(&e) {
@@ -1473,40 +1573,43 @@ impl<'a> Exec<'a> {
                         Ok(Err(e))
                     };
                 }
-                Err(_) => {
-                    let _ = copy.abort("send timeout").await;
-                    return Err(Outcome::ConnError {
-                        msg: format!("COPY timeout saat mengirim data"),
-                        offset: self.committed_off,
-                    });
+                Err(o) => {
+                    let _ = copy.abort("stopped or timeout").await;
+                    return Err(o);
                 }
             }
         }
 
-        let remaining = STATEMENT_TIMEOUT.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            let _ = copy.abort("statement timeout").await;
-            return Err(Outcome::ConnError {
-                msg: format!("COPY tidak merespons selama {} menit", STATEMENT_TIMEOUT.as_secs() / 60),
-                offset: self.committed_off,
-            });
-        }
-        match tokio::time::timeout(remaining, copy.finish()).await {
-            Ok(Ok(n)) => Ok(Ok(n)),
-            Ok(Err(e)) => {
-                if is_conn_error(&e) {
-                    Err(Outcome::ConnError {
-                        msg: e.to_string(),
-                        offset: self.committed_off,
-                    })
-                } else {
-                    Ok(Err(e))
-                }
+        let finish_fut = copy.finish();
+        tokio::pin!(finish_fut);
+        loop {
+            let sig = self.stop.load(Ordering::SeqCst);
+            if sig != STOP_NONE {
+                return Err(Outcome::Stopped {
+                    cancel: sig == STOP_CANCEL,
+                    offset: self.committed_off,
+                });
             }
-            Err(_) => Err(Outcome::ConnError {
-                msg: format!("COPY finish timeout"),
-                offset: self.committed_off,
-            }),
+            if started.elapsed() >= STATEMENT_TIMEOUT {
+                return Err(Outcome::ConnError {
+                    msg: "COPY finish timeout".to_string(),
+                    offset: self.committed_off,
+                });
+            }
+            match tokio::time::timeout(STOP_POLL, &mut finish_fut).await {
+                Ok(Ok(n)) => return Ok(Ok(n)),
+                Ok(Err(e)) => {
+                    return if is_conn_error(&e) {
+                        Err(Outcome::ConnError {
+                            msg: e.to_string(),
+                            offset: self.committed_off,
+                        })
+                    } else {
+                        Ok(Err(e))
+                    };
+                }
+                Err(_) => continue,
+            }
         }
     }
 }
@@ -1538,7 +1641,7 @@ fn effective_batch_max_bytes(base: usize, max_packet: Option<usize>, bulk_load: 
             } else {
                 safe.min(base)
             };
-            target.max(1024 * 1024)
+            target.max(16 * 1024)
         }
         _ => base,
     }
@@ -1777,7 +1880,8 @@ struct Watermark {
     next_seq: u64,
     next_commit_seq: u64,
     committed_off: u64,
-    done: std::collections::BTreeMap<u64, u64>,
+    committed_snap: Snapshot,
+    done: std::collections::BTreeMap<u64, (u64, Snapshot)>,
 }
 
 impl Watermark {
@@ -1786,6 +1890,7 @@ impl Watermark {
             next_seq: 0,
             next_commit_seq: 0,
             committed_off: start_offset,
+            committed_snap: Snapshot::default(),
             done: std::collections::BTreeMap::new(),
         }
     }
@@ -1798,18 +1903,34 @@ impl Watermark {
 
     /// Marks `seq` as durably committed at `end_offset`. Returns `Some(new_offset)`
     /// when the contiguous committed watermark advances.
+    #[allow(dead_code)]
     fn mark_done(&mut self, seq: u64, end_offset: u64) -> Option<u64> {
-        self.done.insert(seq, end_offset);
+        self.mark_done_delta(seq, end_offset, Snapshot::default())
+            .map(|(off, _)| off)
+    }
+
+    /// Marks `seq` as durably committed with its exact `(stmts, rows, failed)` deltas.
+    /// Contiguous advancement ensures reconnect restores exact committed stats without double-counting.
+    fn mark_done_delta(
+        &mut self,
+        seq: u64,
+        end_offset: u64,
+        delta: Snapshot,
+    ) -> Option<(u64, Snapshot)> {
+        self.done.insert(seq, (end_offset, delta));
         let mut advanced = false;
-        while let Some(off) = self.done.remove(&self.next_commit_seq) {
+        while let Some((off, d)) = self.done.remove(&self.next_commit_seq) {
             if off > self.committed_off {
                 self.committed_off = off;
                 advanced = true;
             }
+            self.committed_snap.stmts += d.stmts;
+            self.committed_snap.rows += d.rows;
+            self.committed_snap.failed += d.failed;
             self.next_commit_seq += 1;
         }
         if advanced {
-            Some(self.committed_off)
+            Some((self.committed_off, self.committed_snap))
         } else {
             None
         }
@@ -1909,7 +2030,12 @@ enum ParallelWorkerCmd {
 }
 
 enum ParallelWorkerDone {
-    Ok { worker_id: usize, seq: u64, end_offset: u64 },
+    Ok {
+        worker_id: usize,
+        seq: u64,
+        end_offset: u64,
+        delta: Snapshot,
+    },
     BarrierOk { worker_id: usize },
     Err { err: Outcome },
 }
@@ -1927,12 +2053,13 @@ fn handle_parallel_done(
             worker_id,
             seq,
             end_offset,
+            delta,
         } => {
             *in_flight = in_flight.saturating_sub(1);
             free_workers.push_back(worker_id);
-            if let Some(new_off) = watermark.mark_done(seq, end_offset) {
+            if let Some((new_off, snap)) = watermark.mark_done_delta(seq, end_offset, delta) {
                 committed_off_shared.store(new_off, Ordering::Relaxed);
-                prog.mark_committed(new_off, prog.snapshot());
+                prog.mark_committed(new_off, snap);
             }
             prog.emit_tick(watermark.committed_off, 0, false);
             Ok(())
@@ -2051,12 +2178,18 @@ async fn drive_sql_parallel(
                         let joined = fill_parallel_sql_batch(&batch, &mut batch_buf);
                         match exec_on_worker(&mut conn, joined, stop, cur_off).await {
                             Ok(Ok(n)) => {
+                                let sc = batch.len() as u64;
                                 prog.rows.fetch_add(n, Ordering::Relaxed);
-                                prog.stmts.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                                prog.stmts.fetch_add(sc, Ordering::Relaxed);
                                 let _ = done_tx.send(ParallelWorkerDone::Ok {
                                     worker_id,
                                     seq,
                                     end_offset,
+                                    delta: Snapshot {
+                                        stmts: sc,
+                                        rows: n,
+                                        failed: 0,
+                                    },
                                 });
                             }
                             Ok(Err(e)) => {
@@ -2086,17 +2219,21 @@ async fn drive_sql_parallel(
                                     break;
                                 }
                                 let mut fatal = None;
+                                let mut delta = Snapshot::default();
                                 for s in &batch {
                                     match exec_on_worker(&mut conn, &s.sql, stop, cur_off).await {
                                         Ok(Ok(n)) => {
                                             prog.rows.fetch_add(n, Ordering::Relaxed);
                                             prog.stmts.fetch_add(1, Ordering::Relaxed);
+                                            delta.rows += n;
+                                            delta.stmts += 1;
                                         }
                                         Ok(Err(se)) => {
                                             let idx = prog.stmts.load(Ordering::Relaxed)
                                                 + prog.failed.load(Ordering::Relaxed)
                                                 + 1;
                                             prog.failed.fetch_add(1, Ordering::Relaxed);
+                                            delta.failed += 1;
                                             err_log.lock().write(idx, &s.sql, &se.to_string());
                                         }
                                         Err(o) => {
@@ -2113,6 +2250,7 @@ async fn drive_sql_parallel(
                                     worker_id,
                                     seq,
                                     end_offset,
+                                    delta,
                                 });
                             }
                             Err(o) => {
@@ -2362,8 +2500,9 @@ async fn drive_sql_parallel(
                             }
                         }
                         watermark.advance_barrier(first.end_offset);
+                        watermark.committed_snap = prog.snapshot();
                         committed_off_shared.store(watermark.committed_off, Ordering::Relaxed);
-                        prog.mark_committed(watermark.committed_off, prog.snapshot());
+                        prog.mark_committed(watermark.committed_off, watermark.committed_snap);
                         prog.emit_tick(watermark.committed_off, 0, false);
                     }
                 }
@@ -2420,22 +2559,32 @@ async fn drive_csv_parallel(
                                 worker_id,
                                 seq,
                                 end_offset: batch.end_offset,
+                                delta: Snapshot {
+                                    stmts: 1,
+                                    rows: affected,
+                                    failed: 0,
+                                },
                             });
                         }
                         Ok(Err(e)) => {
                             if skip_errors && !batch.row_ranges.is_empty() {
                                 let mut fatal = None;
+                                let mut delta = Snapshot::default();
                                 for &(row_num, tup_start, tup_end) in &batch.row_ranges {
                                     one_sql.clear();
                                     one_sql.push_str(&batch.insert_prefix);
                                     one_sql.push_str(&batch.sql[tup_start..tup_end]);
                                     match exec_on_worker(&mut conn, &one_sql, stop, cur_off).await {
                                         Ok(Ok(n)) => {
-                                            prog.rows.fetch_add(if n > 0 { n } else { 1 }, Ordering::Relaxed);
+                                            let affected = if n > 0 { n } else { 1 };
+                                            prog.rows.fetch_add(affected, Ordering::Relaxed);
                                             prog.stmts.fetch_add(1, Ordering::Relaxed);
+                                            delta.rows += affected;
+                                            delta.stmts += 1;
                                         }
                                         Ok(Err(re)) => {
                                             prog.failed.fetch_add(1, Ordering::Relaxed);
+                                            delta.failed += 1;
                                             err_log.lock().write(row_num, &one_sql, &re.to_string());
                                         }
                                         Err(o) => {
@@ -2452,6 +2601,7 @@ async fn drive_csv_parallel(
                                     worker_id,
                                     seq,
                                     end_offset: batch.end_offset,
+                                    delta,
                                 });
                             } else {
                                 let _ = done_tx.send(ParallelWorkerDone::Err {
@@ -3703,6 +3853,9 @@ fn spawn_csv_reader(
                         .join(",");
                     pending_skips.push((row_num, msg, snippet));
                     last_end = rec.end_offset;
+                    if pending_skips.len() >= 128 && !flush_pending_skips(&mut pending_skips) {
+                        return;
+                    }
                     continue;
                 } else {
                     if use_pg_copy {
@@ -3949,6 +4102,16 @@ async fn drive_csv(
                                         ex.prog.stmts.fetch_add(1, Ordering::Relaxed);
                                     }
                                     Err(row_err) => {
+                                        if is_mysql_tx_rollback_err(ex.dialect, &row_err) {
+                                            ex.rollback_quiet().await;
+                                            return Err(Outcome::ConnError {
+                                                msg: format!(
+                                                    "MySQL rollback otomatis (deadlock/lock timeout) pada baris #{}: {}",
+                                                    row_num, row_err
+                                                ),
+                                                offset: ex.committed_off,
+                                            });
+                                        }
                                         if row_sp {
                                             ex.rollback_to_savepoint("boba_row").await?;
                                         }
@@ -4481,7 +4644,8 @@ mod tests {
         assert_eq!(effective_batch_max_bytes(4 * mb, Some(64 * mb), true), 16 * mb);
         assert_eq!(effective_batch_max_bytes(4 * mb, Some(64 * mb), false), 4 * mb);
         assert_eq!(effective_batch_max_bytes(2 * mb, Some(4 * mb), false), 2 * mb);
-        assert_eq!(effective_batch_max_bytes(4 * mb, Some(512 * 1024), true), mb);
+        assert_eq!(effective_batch_max_bytes(4 * mb, Some(512 * 1024), true), 384 * 1024);
+        assert_eq!(effective_batch_max_bytes(4 * mb, Some(8 * 1024), true), 16 * 1024);
     }
 
     #[test]

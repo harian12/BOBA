@@ -266,12 +266,19 @@
               'group flex items-center space-x-1.5 px-3 py-1 text-xs font-mono rounded-t-md cursor-pointer border-t-2 transition mr-1 max-w-[190px]',
               activeQueryTabId === qTab.id
                 ? 'bg-[#121724] text-sky-300 border-t-sky-500 font-bold'
+                : isTabExecuting(qTab.id)
+                ? 'bg-sky-950/30 text-sky-200 border-t-sky-400/70'
                 : 'text-slate-400 hover:bg-boba-850 hover:text-slate-200 border-t-transparent'
             ]"
-            :title="qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`"
-            :data-tip="qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`"
+            :title="`${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
+            :data-tip="`${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
           >
-            <svg v-if="qTab.tableName" class="w-3 h-3 text-sky-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <Icon
+              v-if="isTabExecuting(qTab.id)"
+              icon="lucide:loader-2"
+              class="w-3 h-3 text-sky-400 animate-spin shrink-0"
+            />
+            <svg v-else-if="qTab.tableName" class="w-3 h-3 text-sky-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18M9 3v18M3 4a1 1 0 011-1h16a1 1 0 011 1v16a1 1 0 01-1 1H4a1 1 0 01-1-1V4z" />
             </svg>
             <svg v-else class="w-3 h-3 text-emerald-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -333,20 +340,20 @@
           <div class="flex items-center space-x-2">
             <button
               @click="executeQuery()"
-              :disabled="executing"
+              :disabled="isActiveTabExecuting"
               class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded font-medium text-xs shadow transition flex items-center space-x-1.5"
             >
-              <span v-if="executing" class="w-3 h-3 border border-white border-t-transparent rounded-full animate-spin"></span>
+              <span v-if="isActiveTabExecuting" class="w-3 h-3 border border-white border-t-transparent rounded-full animate-spin"></span>
               <svg v-else class="w-3 h-3 fill-current" viewBox="0 0 24 24">
                 <path d="M8 5v14l11-7z"/>
               </svg>
-              <span>{{ executing ? 'Menjalankan...' : 'Jalankan (Ctrl+Enter)' }}</span>
+              <span>{{ isActiveTabExecuting ? 'Menjalankan...' : 'Jalankan (Ctrl+Enter)' }}</span>
             </button>
 
             <!-- Fitur 4: Visual EXPLAIN Button -->
             <button
               @click="handleExplainQuery"
-              :disabled="executing || !currentQueryText.trim()"
+              :disabled="isActiveTabExecuting || !currentQueryText.trim()"
               class="px-2.5 py-1 bg-sky-950/80 hover:bg-sky-800 text-sky-300 hover:text-white rounded border border-sky-700/50 text-xs font-medium transition flex items-center space-x-1.5"
               title="Analisis Rencana Eksekusi Query (EXPLAIN / Bottleneck Detector)"
             >
@@ -561,11 +568,11 @@
             <button
               v-if="activeViewTab === 'data'"
               @click="refreshData()"
-              :disabled="executing"
+              :disabled="isActiveTabExecuting"
               class="px-2.5 py-1 bg-boba-800 hover:bg-boba-700 text-slate-200 hover:text-white rounded text-[11px] font-medium transition flex items-center space-x-1 border border-boba-700/60 shadow-sm disabled:opacity-50"
               title="Muat ulang data (Ctrl+R)"
             >
-              <Icon icon="lucide:refresh-cw" :class="['w-3 h-3 text-sky-400', executing ? 'animate-spin' : '']" />
+              <Icon icon="lucide:refresh-cw" :class="['w-3 h-3 text-sky-400', isActiveTabExecuting ? 'animate-spin' : '']" />
               <span>Refresh</span>
             </button>
 
@@ -887,10 +894,30 @@
           </div>
         </div>
 
-        <!-- Query Error Banner -->
+        <!-- Schema Load Error Banner (independent of per-tab query errors) -->
+        <div v-if="schemaError" class="p-3 bg-amber-950/60 border-b border-amber-800 text-amber-200 text-xs font-mono select-text flex items-start space-x-2">
+          <span class="text-xs text-amber-400 font-bold shrink-0">[SCHEMA]</span>
+          <div class="flex-1 break-all">{{ schemaError }}</div>
+          <button
+            @click="schemaError = null"
+            title="Tutup pesan error skema"
+            class="text-amber-300/80 hover:text-amber-100 px-1 rounded shrink-0"
+          >
+            ✕
+          </button>
+        </div>
+
+        <!-- Query Error Banner (per-tab) -->
         <div v-if="errorMessage" class="p-3 bg-rose-950/60 border-b border-rose-800 text-rose-300 text-xs font-mono select-text flex items-start space-x-2">
           <span class="text-xs text-rose-400 font-bold shrink-0">[ERR]</span>
           <div class="flex-1 break-all">{{ errorMessage }}</div>
+          <button
+            @click="errorMessage = null"
+            title="Tutup pesan error tab ini"
+            class="text-rose-300/80 hover:text-rose-100 px-1 rounded shrink-0"
+          >
+            ✕
+          </button>
         </div>
 
         <!-- VIEW 1: Interactive Data Table Grid -->
@@ -949,7 +976,7 @@
               <tbody class="divide-y divide-boba-850">
                 <!-- Existing Saved Rows -->
                 <tr
-                  v-for="(row, rIdx) in displayRows"
+                  v-for="({ row, origIdx: rIdx }, displayIdx) in displayRowEntries"
                   :key="rIdx"
                   :class="[
                     'hover:bg-boba-800/40 transition group',
@@ -965,7 +992,7 @@
                     />
                   </td>
                   <td class="px-2 py-1 text-[10px] text-slate-600 border-r border-boba-850 text-center select-none">
-                    {{ (currentPage - 1) * pageSize + rIdx + 1 }}
+                    {{ (currentPage - 1) * pageSize + displayIdx + 1 }}
                   </td>
                   <td
                     v-for="(val, cIdx) in row"
@@ -1054,7 +1081,7 @@
                   :key="nRow.tempId"
                   class="bg-emerald-950/30 hover:bg-emerald-950/50 transition border-b border-emerald-800/60 ring-1 ring-emerald-500/40"
                 >
-                  <td class="px-2 py-1 text-[9px] text-emerald-300 border-r border-emerald-800/60 text-center select-none font-bold font-sans">
+                  <td colspan="2" class="px-2 py-1 text-[9px] text-emerald-300 border-r border-emerald-800/60 text-center select-none font-bold font-sans">
                     + BARU
                   </td>
                   <td
@@ -1081,9 +1108,18 @@
               </tbody>
             </table>
 
+            <!-- Loading State while current tab query is running -->
+            <div
+              v-else-if="isActiveTabExecuting"
+              class="h-full flex flex-col items-center justify-center p-8 text-center space-y-2.5 select-none"
+            >
+              <Icon icon="lucide:loader-2" class="w-6 h-6 text-sky-400 animate-spin" />
+              <div class="text-xs text-slate-300 font-medium">Menjalankan query...</div>
+            </div>
+
             <!-- Empty State / DDL Execution Success State Grid -->
             <div
-              v-else-if="!executing && !errorMessage"
+              v-else-if="!isActiveTabExecuting && !errorMessage"
               class="h-full flex flex-col items-center justify-center p-8 text-center space-y-2 select-none"
             >
               <template v-if="queryResults && queryResults.length > 0">
@@ -2709,7 +2745,7 @@ import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
 import { useDbImportQueueStore } from '../stores/dbImportQueueStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
-import { quoteIdent, sqlLiteral, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery } from '../utils/dbmsSql.js';
+import { quoteIdent, sqlLiteral, isStrictNumericLiteral, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery } from '../utils/dbmsSql.js';
 import DataImporterModal from './DataImporterModal.vue';
 import DatabaseDumpModal from './DatabaseDumpModal.vue';
 import ProcesslistModal from './ProcesslistModal.vue';
@@ -2941,7 +2977,7 @@ const addColumnSqlPreview = computed(() => {
       defaultConstraint = ' DEFAULT NULL';
     } else if (defVal.toUpperCase() === 'CURRENT_TIMESTAMP' || defVal.toUpperCase() === 'NOW()') {
       defaultConstraint = ` DEFAULT ${defVal}`;
-    } else if (!isNaN(Number(defVal))) {
+    } else if (isStrictNumericLiteral(defVal)) {
       defaultConstraint = ` DEFAULT ${defVal}`;
     } else {
       defaultConstraint = ` DEFAULT ${sqlLiteral(engine.value, defVal)}`;
@@ -3020,6 +3056,31 @@ async function executeAddColumn() {
 // Custom Column Widths State & Resize
 const columnWidths = ref<Record<string, number>>({});
 const isResizingGridCol = ref<string | null>(null);
+let activeResizeCleanup: (() => void) | null = null;
+
+function registerResizeListeners(onMove: (e: MouseEvent) => void, onUp: () => void, cursor: string) {
+  if (activeResizeCleanup) {
+    activeResizeCleanup();
+  }
+  document.body.style.cursor = cursor;
+  document.body.style.userSelect = 'none';
+  const cleanup = () => {
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', handleUp);
+    if (activeResizeCleanup === cleanup) {
+      activeResizeCleanup = null;
+    }
+  };
+  const handleUp = () => {
+    onUp();
+    cleanup();
+  };
+  activeResizeCleanup = cleanup;
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', handleUp);
+}
 
 function startResizeGridColumn(e: MouseEvent, colName: string) {
   e.preventDefault();
@@ -3028,28 +3089,20 @@ function startResizeGridColumn(e: MouseEvent, colName: string) {
   const th = (e.target as HTMLElement).closest('th');
   const startWidth = th ? th.offsetWidth : (columnWidths.value[colName] || 150);
 
-  document.body.style.cursor = 'col-resize';
-  document.body.style.userSelect = 'none';
-
-  function onMouseMove(moveEvent: MouseEvent) {
-    const deltaX = moveEvent.clientX - startX;
-    const newWidth = Math.max(60, Math.min(800, startWidth + deltaX));
-    columnWidths.value = {
-      ...columnWidths.value,
-      [colName]: Math.round(newWidth),
-    };
-  }
-
-  function onMouseUp() {
-    isResizingGridCol.value = null;
-    document.body.style.cursor = '';
-    document.body.style.userSelect = '';
-    window.removeEventListener('mousemove', onMouseMove);
-    window.removeEventListener('mouseup', onMouseUp);
-  }
-
-  window.addEventListener('mousemove', onMouseMove);
-  window.addEventListener('mouseup', onMouseUp);
+  registerResizeListeners(
+    (moveEvent: MouseEvent) => {
+      const deltaX = moveEvent.clientX - startX;
+      const newWidth = Math.max(60, Math.min(800, startWidth + deltaX));
+      columnWidths.value = {
+        ...columnWidths.value,
+        [colName]: Math.round(newWidth),
+      };
+    },
+    () => {
+      isResizingGridCol.value = null;
+    },
+    'col-resize'
+  );
 }
 
 function resetGridColumnWidth(colName: string) {
@@ -3072,31 +3125,23 @@ function startResizeSidebar(e: MouseEvent) {
   const startX = e.clientX;
   const startWidth = sidebarWidth.value;
 
-  document.body.style.cursor = 'col-resize';
-  document.body.style.userSelect = 'none';
-
-  function onMouseMove(moveEvent: MouseEvent) {
-    const deltaX = moveEvent.clientX - startX;
-    const maxWidth = Math.min(window.innerWidth * 0.7, MAX_SIDEBAR_WIDTH);
-    const newWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxWidth, startWidth + deltaX));
-    sidebarWidth.value = Math.round(newWidth);
-  }
-
-  function onMouseUp() {
-    isResizingSidebar.value = false;
-    document.body.style.cursor = '';
-    document.body.style.userSelect = '';
-    try {
-      localStorage.setItem('boba_dbms_sidebar_width', String(sidebarWidth.value));
-    } catch {
-      // Ignore storage errors
-    }
-    window.removeEventListener('mousemove', onMouseMove);
-    window.removeEventListener('mouseup', onMouseUp);
-  }
-
-  window.addEventListener('mousemove', onMouseMove);
-  window.addEventListener('mouseup', onMouseUp);
+  registerResizeListeners(
+    (moveEvent: MouseEvent) => {
+      const deltaX = moveEvent.clientX - startX;
+      const maxWidth = Math.min(window.innerWidth * 0.7, MAX_SIDEBAR_WIDTH);
+      const newWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxWidth, startWidth + deltaX));
+      sidebarWidth.value = Math.round(newWidth);
+    },
+    () => {
+      isResizingSidebar.value = false;
+      try {
+        localStorage.setItem('boba_dbms_sidebar_width', String(sidebarWidth.value));
+      } catch {
+        // Ignore storage errors
+      }
+    },
+    'col-resize'
+  );
 }
 
 function resetSidebarWidth() {
@@ -3121,30 +3166,22 @@ function startResizeQueryEditor(e: MouseEvent) {
   const startY = e.clientY;
   const startHeight = queryEditorHeight.value;
 
-  document.body.style.cursor = 'row-resize';
-  document.body.style.userSelect = 'none';
-
-  function onMouseMove(moveEvent: MouseEvent) {
-    const deltaY = moveEvent.clientY - startY;
-    const newHeight = Math.max(MIN_QUERY_EDITOR_HEIGHT, Math.min(MAX_QUERY_EDITOR_HEIGHT, startHeight + deltaY));
-    queryEditorHeight.value = Math.round(newHeight);
-  }
-
-  function onMouseUp() {
-    isResizingQueryEditor.value = false;
-    document.body.style.cursor = '';
-    document.body.style.userSelect = '';
-    try {
-      localStorage.setItem('boba_dbms_query_height', String(queryEditorHeight.value));
-    } catch {
-      // Ignore storage errors
-    }
-    window.removeEventListener('mousemove', onMouseMove);
-    window.removeEventListener('mouseup', onMouseUp);
-  }
-
-  window.addEventListener('mousemove', onMouseMove);
-  window.addEventListener('mouseup', onMouseUp);
+  registerResizeListeners(
+    (moveEvent: MouseEvent) => {
+      const deltaY = moveEvent.clientY - startY;
+      const newHeight = Math.max(MIN_QUERY_EDITOR_HEIGHT, Math.min(MAX_QUERY_EDITOR_HEIGHT, startHeight + deltaY));
+      queryEditorHeight.value = Math.round(newHeight);
+    },
+    () => {
+      isResizingQueryEditor.value = false;
+      try {
+        localStorage.setItem('boba_dbms_query_height', String(queryEditorHeight.value));
+      } catch {
+        // Ignore storage errors
+      }
+    },
+    'row-resize'
+  );
 }
 
 function resetQueryEditorHeight() {
@@ -3453,7 +3490,7 @@ function toggleSelectAllRows() {
   if (isAllSelected.value) {
     selectedRowIndices.value = [];
   } else {
-    selectedRowIndices.value = displayRows.value.map((_, idx) => idx);
+    selectedRowIndices.value = displayRowEntries.value.map(e => e.origIdx);
   }
 }
 
@@ -3470,7 +3507,7 @@ async function confirmBulkDeleteRows() {
   }
 
   const pkIdx = queryResult.value.columns.indexOf(pk.name);
-  const selectedRows = selectedRowIndices.value.map(idx => displayRows.value[idx]).filter((r): r is any[] => Boolean(r));
+  const selectedRows = selectedRowIndices.value.map(idx => queryResult.value?.rows[idx]).filter((r): r is any[] => Boolean(r));
   const pkValues = selectedRows.map(r => r[pkIdx]).filter(v => v !== null && v !== undefined);
 
   if (pkValues.length === 0) {
@@ -3491,13 +3528,17 @@ async function confirmBulkDeleteRows() {
 
   if (!confirmed) return;
 
+  const targetTab = activeQueryTab.value;
+  const page = currentPage.value;
   const inList = pkValues.map(v => sqlLiteral(engine.value, v)).join(', ');
   const sql = `DELETE FROM ${qi(activeTable.value.name)} WHERE ${qi(pk.name)} IN (${inList});`;
 
   currentQueryText.value = sql;
-  await executeQuery(sql);
+  const ok = await executeQuery(sql);
   selectedRowIndices.value = [];
-  handlePageChange(currentPage.value);
+  if (ok && activeQueryTab.value?.id === targetTab?.id) {
+    handlePageChange(page);
+  }
 }
 
 const sortState = computed({
@@ -3515,7 +3556,7 @@ function isColSorted(cIdx: number, col: string): boolean {
 }
 
 function toggleSortColumn(cIdx: number) {
-  if (executing.value) return;
+  if (isActiveTabExecuting.value) return;
 
   const colName = queryResult.value?.columns?.[cIdx] || activeTable.value?.columns?.[cIdx]?.name || null;
   const current = sortState.value;
@@ -3550,21 +3591,23 @@ function toggleSortColumn(cIdx: number) {
   }
 }
 
-const displayRows = computed(() => {
+const displayRowEntries = computed<{ row: any[]; origIdx: number }[]>(() => {
   if (!queryResult.value || !queryResult.value.rows) return [];
-  let rows = [...queryResult.value.rows];
+  let entries = queryResult.value.rows.map((row, origIdx) => ({ row, origIdx }));
   const q = gridSearchQuery.value.trim().toLowerCase();
   if (q) {
-    rows = rows.filter(r => r.some(v => v !== null && v !== undefined && String(v).toLowerCase().includes(q)));
+    entries = entries.filter(({ row }) =>
+      row.some(v => v !== null && v !== undefined && String(v).toLowerCase().includes(q))
+    );
   }
 
   // In-memory sort fallback jika query tidak berasal dari tabel SQL aktif
   if (!activeTable.value || !isSqlEngine(engine.value)) {
     const { colIdx, direction } = sortState.value;
     if (colIdx !== null) {
-      rows.sort((a, b) => {
-        const valA = a[colIdx];
-        const valB = b[colIdx];
+      entries.sort((a, b) => {
+        const valA = a.row[colIdx];
+        const valB = b.row[colIdx];
 
         if (valA === null || valA === undefined) return direction === 'asc' ? 1 : -1;
         if (valB === null || valB === undefined) return direction === 'asc' ? -1 : 1;
@@ -3580,8 +3623,10 @@ const displayRows = computed(() => {
     }
   }
 
-  return rows;
+  return entries;
 });
+
+const displayRows = computed(() => displayRowEntries.value.map(e => e.row));
 
 const lastExecutionTime = computed({
   get: () => activeQueryTab.value?.lastExecutionTime ?? null,
@@ -3710,11 +3755,23 @@ function addNewQueryTab(
   const title = customTitle || `SQL ${queryTabs.value.length + 1}`;
   const newTab = createDefaultTab(newId, title, customText || '', tableName, targetTable, showEditor);
   queryTabs.value.push(newTab);
+  selectedRowIndices.value = [];
+  editingCell.value = null;
+  gridSearchQuery.value = '';
   activeQueryTabId.value = newId;
   return newTab;
 }
 
 function selectQueryTab(qTab: SubQueryTab) {
+  if (activeQueryTabId.value !== qTab.id) {
+    selectedRowIndices.value = [];
+    editingCell.value = null;
+    gridSearchQuery.value = '';
+    if (explainResult.value && explainTabId.value !== qTab.id) {
+      explainResult.value = null;
+      explainTabId.value = null;
+    }
+  }
   activeQueryTabId.value = qTab.id;
   if (qTab.tableName && schemaOverview.value?.tables) {
     const target = schemaOverview.value.tables.find(t => t.name === qTab.tableName);
@@ -3723,6 +3780,17 @@ function selectQueryTab(qTab: SubQueryTab) {
 }
 
 function closeQueryTab(id: string) {
+  delete queryReqSeqByTab[id];
+  delete countReqSeqByTab[id];
+  if (explainTabId.value === id) {
+    explainResult.value = null;
+    explainTabId.value = null;
+  }
+  if (id in runningTabCounts.value) {
+    const copy = { ...runningTabCounts.value };
+    delete copy[id];
+    runningTabCounts.value = copy;
+  }
   if (queryTabs.value.length <= 1) {
     queryTabs.value = [createDefaultTab('qtab_1', 'SQL 1', '')];
     activeQueryTabId.value = 'qtab_1';
@@ -3737,6 +3805,29 @@ function closeQueryTab(id: string) {
 }
 
 const executing = ref(false);
+const runningTabCounts = ref<Record<string, number>>({});
+const queryReqSeqByTab: Record<string, number> = {};
+const countReqSeqByTab: Record<string, number> = {};
+let explainReqSeq = 0;
+
+function isTabExecuting(tabId: string | undefined): boolean {
+  if (!tabId) return false;
+  return (runningTabCounts.value[tabId] ?? 0) > 0;
+}
+
+function markTabExecuting(tabId: string | undefined, delta: 1 | -1) {
+  if (!tabId) return;
+  const next = (runningTabCounts.value[tabId] ?? 0) + delta;
+  if (next <= 0) {
+    const copy = { ...runningTabCounts.value };
+    delete copy[tabId];
+    runningTabCounts.value = copy;
+  } else {
+    runningTabCounts.value = { ...runningTabCounts.value, [tabId]: next };
+  }
+}
+
+const isActiveTabExecuting = computed(() => isTabExecuting(activeQueryTabId.value));
 
 const showHistory = ref(false);
 const queryHistory = ref<string[]>([]);
@@ -3745,6 +3836,8 @@ const selectedCell = ref<{ column: string; value: any } | null>(null);
 
 // Fitur 4: EXPLAIN Plan Result
 const explainResult = ref<DbExplainResult | null>(null);
+const explainTabId = ref<string | null>(null);
+const schemaError = ref<string | null>(null);
 
 // Fitur 5: Server Health Metrics
 const isHealthModalOpen = ref(false);
@@ -4034,7 +4127,7 @@ const editColumnSqlPreview = computed(() => {
       defaultConstraint = ' DEFAULT NULL';
     } else if (defVal.toUpperCase() === 'CURRENT_TIMESTAMP' || defVal.toUpperCase() === 'NOW()') {
       defaultConstraint = ` DEFAULT ${defVal}`;
-    } else if (!isNaN(Number(defVal))) {
+    } else if (isStrictNumericLiteral(defVal)) {
       defaultConstraint = ` DEFAULT ${defVal}`;
     } else {
       defaultConstraint = ` DEFAULT ${sqlLiteral(engine.value, defVal)}`;
@@ -4650,7 +4743,7 @@ function qi(name: string): string {
 async function loadSchemaOverview() {
   if (!props.tab.dbConnection) return;
   loadingSchema.value = true;
-  errorMessage.value = null;
+  schemaError.value = null;
 
   try {
     const overview = await tauriBridge.dbmsGetSchemaOverview(
@@ -4677,7 +4770,7 @@ async function loadSchemaOverview() {
       }
     }
   } catch (err: any) {
-    errorMessage.value = String(err?.message || err);
+    schemaError.value = String(err?.message || err);
   } finally {
     loadingSchema.value = false;
   }
@@ -4687,8 +4780,10 @@ function handleDatabaseChange() {
   loadSchemaOverview();
 }
 
-async function fetchTableCount(tableName: string) {
+async function fetchTableCount(tableName: string, targetTab: SubQueryTab | undefined = activeQueryTab.value) {
   if (!props.tab.dbConnection) return;
+  const tabId = targetTab?.id || '__global__';
+  const reqId = (countReqSeqByTab[tabId] = (countReqSeqByTab[tabId] ?? 0) + 1);
   if (isSqlEngine(engine.value)) {
     try {
       const res = await tauriBridge.dbmsExecuteQuery(
@@ -4696,12 +4791,28 @@ async function fetchTableCount(tableName: string) {
         activeDatabase.value || undefined,
         `SELECT COUNT(*) AS total FROM ${qi(tableName)};`
       );
+      if (countReqSeqByTab[tabId] !== reqId) return;
+      if (targetTab && !queryTabs.value.some(t => t.id === targetTab.id)) return;
       if (res && res[0]?.rows?.[0]?.[0] !== undefined) {
-        totalTableRows.value = Number(res[0].rows[0][0]);
+        const val = Number(res[0].rows[0][0]);
+        if (targetTab) {
+          targetTab.totalTableRows = val;
+        } else {
+          totalTableRows.value = val;
+        }
       }
     } catch {
-      totalTableRows.value = null;
+      if (countReqSeqByTab[tabId] !== reqId) return;
+      if (targetTab) {
+        if (queryTabs.value.some(t => t.id === targetTab.id)) {
+          targetTab.totalTableRows = null;
+        }
+      } else {
+        totalTableRows.value = null;
+      }
     }
+  } else if (targetTab) {
+    targetTab.totalTableRows = null;
   } else {
     totalTableRows.value = null;
   }
@@ -4721,14 +4832,14 @@ function handleSelectTable(tbl: DbTableMeta) {
         offset: 0,
       });
 
-  fetchTableCount(tbl.name);
-
   // Cek apakah tab untuk tabel ini sudah terbuka
   const existingTab = queryTabs.value.find(t => t.tableName === tbl.name || t.title === tbl.name);
+  let targetTab: SubQueryTab;
   if (existingTab) {
     activeQueryTabId.value = existingTab.id;
     existingTab.activeTable = tbl;
     if (!existingTab.tableName) existingTab.tableName = tbl.name;
+    targetTab = existingTab;
     if (existingTab.queryResults.length === 0) {
       if (!existingTab.text.trim()) existingTab.text = generatedSql;
       executeQuery(generatedSql);
@@ -4744,19 +4855,21 @@ function handleSelectTable(tbl: DbTableMeta) {
       firstTab.sortState = { colIdx: null, colName: null, direction: 'asc' };
       firstTab.showQueryEditor = false; // Sembunyikan query jika dibuka dari tabel
       activeQueryTabId.value = firstTab.id;
+      targetTab = firstTab;
       executeQuery(generatedSql);
     } else {
       // Buka tab query baru otomatis dengan nama tabel & sembunyikan query editor
-      addNewQueryTab(tbl.name, generatedSql, tbl.name, tbl, false);
+      targetTab = addNewQueryTab(tbl.name, generatedSql, tbl.name, tbl, false);
       executeQuery(generatedSql);
     }
   }
 
+  fetchTableCount(tbl.name, targetTab);
   activeViewTab.value = 'data';
 }
 
 async function refreshData() {
-  if (executing.value) return;
+  if (isActiveTabExecuting.value) return;
 
   if (activeViewTab.value === 'structure') {
     if (activeTable.value) {
@@ -5025,8 +5138,8 @@ function executeStatementAtCursor() {
   }
 }
 
-async function executeQuery(customQuery?: string) {
-  if (!props.tab.dbConnection) return;
+async function executeQuery(customQuery?: string): Promise<boolean> {
+  if (!props.tab.dbConnection) return false;
 
   let q = customQuery;
   if (!q) {
@@ -5043,10 +5156,18 @@ async function executeQuery(customQuery?: string) {
     q = currentQueryText.value;
   }
 
-  if (!q.trim()) return;
+  if (!q.trim()) return false;
 
-  executing.value = true;
-  errorMessage.value = null;
+  const targetTab = activeQueryTab.value;
+  const targetTabId = targetTab?.id;
+  const reqKey = targetTabId || '__global__';
+  const reqId = (queryReqSeqByTab[reqKey] = (queryReqSeqByTab[reqKey] ?? 0) + 1);
+  markTabExecuting(targetTabId, 1);
+  if (targetTab) {
+    targetTab.errorMessage = null;
+  } else {
+    errorMessage.value = null;
+  }
 
   try {
     const resList = await tauriBridge.dbmsExecuteQuery(
@@ -5054,42 +5175,88 @@ async function executeQuery(customQuery?: string) {
       activeDatabase.value || undefined,
       q
     );
-    queryResults.value = resList;
-    // Auto pilih result query terakhir
-    activeResultIndex.value = Math.max(0, resList.length - 1);
-    if (resList.length > 0) {
-      const totalTime = resList.reduce((acc, r) => acc + (r.execution_time_ms || 0), 0);
-      lastExecutionTime.value = totalTime;
+    // Ignore stale response if a newer query ran on this tab or tab was closed
+    if (queryReqSeqByTab[reqKey] !== reqId) return false;
+    if (targetTabId && !queryTabs.value.some(t => t.id === targetTabId)) return false;
+
+    if (targetTab) {
+      targetTab.queryResults = resList;
+      targetTab.activeResultIndex = Math.max(0, resList.length - 1);
+      if (resList.length > 0) {
+        const totalTime = resList.reduce((acc, r) => acc + (r.execution_time_ms || 0), 0);
+        targetTab.lastExecutionTime = totalTime;
+      }
+    } else {
+      queryResults.value = resList;
+      activeResultIndex.value = Math.max(0, resList.length - 1);
+      if (resList.length > 0) {
+        const totalTime = resList.reduce((acc, r) => acc + (r.execution_time_ms || 0), 0);
+        lastExecutionTime.value = totalTime;
+      }
     }
 
     if (!queryHistory.value.includes(q.trim())) {
       queryHistory.value.unshift(q.trim());
       if (queryHistory.value.length > 20) queryHistory.value.pop();
     }
+    return true;
   } catch (err: any) {
-    errorMessage.value = String(err?.message || err);
-    queryResults.value = [];
+    if (queryReqSeqByTab[reqKey] !== reqId) return false;
+    if (targetTabId && !queryTabs.value.some(t => t.id === targetTabId)) return false;
+
+    const msg = String(err?.message || err);
+    if (targetTab) {
+      targetTab.errorMessage = msg;
+    } else {
+      errorMessage.value = msg;
+    }
+    return false;
   } finally {
-    executing.value = false;
+    if (!targetTabId || queryTabs.value.some(t => t.id === targetTabId)) {
+      markTabExecuting(targetTabId, -1);
+    }
   }
 }
 
 async function handleExplainQuery() {
   if (!props.tab.dbConnection || !currentQueryText.value.trim()) return;
-  executing.value = true;
-  errorMessage.value = null;
+  const targetTab = activeQueryTab.value;
+  const targetTabId = targetTab?.id;
+  const queryText = currentQueryText.value;
+  const reqId = ++explainReqSeq;
+  markTabExecuting(targetTabId, 1);
+  if (targetTab) {
+    targetTab.errorMessage = null;
+  } else {
+    errorMessage.value = null;
+  }
 
   try {
     const res = await tauriBridge.dbmsExplainQuery(
       props.tab.dbConnection,
       activeDatabase.value || undefined,
-      currentQueryText.value
+      queryText
     );
+    // Only pop the EXPLAIN modal if this is still the latest request and the originating tab is still active
+    if (reqId !== explainReqSeq) return;
+    if (targetTabId && (!queryTabs.value.some(t => t.id === targetTabId) || activeQueryTabId.value !== targetTabId)) {
+      return;
+    }
     explainResult.value = res;
+    explainTabId.value = targetTabId ?? null;
   } catch (err: any) {
-    errorMessage.value = `EXPLAIN gagal: ${String(err?.message || err)}`;
+    if (reqId !== explainReqSeq) return;
+    if (targetTabId && !queryTabs.value.some(t => t.id === targetTabId)) return;
+    const msg = `EXPLAIN gagal: ${String(err?.message || err)}`;
+    if (targetTab) {
+      targetTab.errorMessage = msg;
+    } else {
+      errorMessage.value = msg;
+    }
   } finally {
-    executing.value = false;
+    if (!targetTabId || queryTabs.value.some(t => t.id === targetTabId)) {
+      markTabExecuting(targetTabId, -1);
+    }
   }
 }
 
@@ -5102,7 +5269,8 @@ async function openHealthMonitor() {
     const metrics = await tauriBridge.dbmsGetServerMetrics(props.tab.dbConnection);
     serverMetrics.value = metrics;
   } catch (err: any) {
-    console.error('Failed to get db health:', err);
+    serverMetrics.value = null;
+    dialogStore.showToast(`Gagal memuat metrik server: ${err?.message || err}`, 'error', 3500);
   } finally {
     loadingHealth.value = false;
   }
@@ -5429,11 +5597,14 @@ function saveInlineCellEdit(rIdx: number, cIdx: number) {
     return;
   }
 
-  // Parse new value
+  // Parse new value respecting column type (keeps leading-zero strings like phone/ZIP intact)
+  const colMeta = activeTable.value.columns.find(c => c.name === colName);
+  const colType = (colMeta?.data_type || '').toUpperCase();
+  const isNumericCol = /(INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|BIT|BOOL|SERIAL)/.test(colType);
   let parsedVal: any = tempValue;
   if (tempValue.trim().toUpperCase() === 'NULL' || tempValue.trim() === '') {
     parsedVal = null;
-  } else if (!isNaN(Number(tempValue)) && tempValue.trim() !== '') {
+  } else if (isNumericCol && isStrictNumericLiteral(tempValue)) {
     parsedVal = Number(tempValue);
   }
 
@@ -5789,10 +5960,13 @@ async function handleCommitInsert() {
   for (const [colName, val] of Object.entries(rowFormValues.value)) {
     if (val !== undefined && val !== '') {
       cols.push(qi(colName));
+      const colMeta = activeTable.value.columns.find(c => c.name === colName);
+      const colType = (colMeta?.data_type || '').toUpperCase();
+      const isNumericCol = /(INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|BIT|BOOL|SERIAL)/.test(colType);
       if (val.trim().toUpperCase() === 'NULL') {
         vals.push('NULL');
-      } else if (!isNaN(Number(val))) {
-        vals.push(val);
+      } else if (isNumericCol && isStrictNumericLiteral(val)) {
+        vals.push(val.trim());
       } else {
         vals.push(sqlLiteral(engine.value, val));
       }
@@ -5808,11 +5982,15 @@ async function handleCommitInsert() {
     return;
   }
 
+  const targetTab = activeQueryTab.value;
+  const page = currentPage.value;
   const sql = `INSERT INTO ${qi(activeTable.value.name)} (${cols.join(', ')}) VALUES (${vals.join(', ')});`;
   closeRowModals();
   currentQueryText.value = sql;
-  await executeQuery(sql);
-  handlePageChange(currentPage.value);
+  const ok = await executeQuery(sql);
+  if (ok && activeQueryTab.value?.id === targetTab?.id) {
+    handlePageChange(page);
+  }
 }
 
 function handleCommitEdit() {
@@ -5834,10 +6012,13 @@ function handleCommitEdit() {
       const orig = originalRow[cIdx];
       const origStr = orig === null ? 'NULL' : String(orig);
       if (entered !== origStr) {
+        const colMeta = activeTable.value?.columns.find(c => c.name === colName);
+        const colType = (colMeta?.data_type || '').toUpperCase();
+        const isNumericCol = /(INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|BIT|BOOL|SERIAL)/.test(colType);
         let parsedVal: any = entered;
         if (entered.trim().toUpperCase() === 'NULL' || entered.trim() === '') {
           parsedVal = null;
-        } else if (!isNaN(Number(entered)) && entered.trim() !== '') {
+        } else if (isNumericCol && isStrictNumericLiteral(entered)) {
           parsedVal = Number(entered);
         }
 
@@ -5871,8 +6052,13 @@ async function commitPendingEdits() {
   const table = activeTable.value;
   const dbConfig = props.tab.dbConnection;
   if (!result || !table || !dbConfig) return;
+  const targetTab = activeQueryTab.value;
   committingEdits.value = true;
-  errorMessage.value = null;
+  if (targetTab) {
+    targetTab.errorMessage = null;
+  } else {
+    errorMessage.value = null;
+  }
 
   try {
     const pk = getTablePrimaryKey(table);
@@ -5960,12 +6146,19 @@ async function commitPendingEdits() {
       }
     }
 
-    // Clear staging buffers on success
-    pendingEdits.value = {};
-    pendingNewRows.value = [];
+    // Clear staging buffers on the originating tab
+    if (targetTab) {
+      targetTab.pendingEdits = {};
+      targetTab.pendingNewRows = [];
+    } else {
+      pendingEdits.value = {};
+      pendingNewRows.value = [];
+    }
 
-    // Reload table data
-    handlePageChange(currentPage.value);
+    // Reload table data only if the originating tab is still active
+    if (activeQueryTab.value?.id === targetTab?.id) {
+      handlePageChange(currentPage.value);
+    }
 
     await dialogStore.alert({
       title: 'Perubahan Berhasil Disimpan',
@@ -6045,13 +6238,13 @@ function exportData(type: 'csv' | 'json' | 'sql' | 'excel') {
 
   try {
     const cols = queryResult.value.columns;
-    const rows = displayRows.value?.length ? displayRows.value : queryResult.value.rows;
+    const rows = gridSearchQuery.value.trim() ? displayRows.value : queryResult.value.rows;
     let content = '';
     let mimeType = 'text/plain;charset=utf-8;';
     let filename = `${activeTable.value?.name || 'export'}_${Date.now()}`;
 
     if (type === 'csv') {
-      content = cols.map(c => `"${c}"`).join(',') + '\n';
+      content = cols.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',') + '\n';
       content += rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
       filename += '.csv';
     } else if (type === 'json') {
@@ -6072,18 +6265,18 @@ function exportData(type: 'csv' | 'json' | 'sql' | 'excel') {
       }).join('\n');
       filename += '.sql';
     } else if (type === 'excel') {
-      const tableName = activeTable.value?.name || 'Data';
+      const tableName = escapeHtml(activeTable.value?.name || 'Data');
       let html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
       <head><meta charset="utf-8"><!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>${tableName}</x:Name><x:WorksheetOptions><x:DisplayGridlines/></x:WorksheetOptions></x:ExcelWorksheet></x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]--></head>
       <body><table border="1"><thead><tr>`;
       cols.forEach(c => {
-        html += `<th style="background-color:#1e293b;color:#ffffff;font-weight:bold;">${c}</th>`;
+        html += `<th style="background-color:#1e293b;color:#ffffff;font-weight:bold;">${escapeHtml(String(c))}</th>`;
       });
       html += `</tr></thead><tbody>`;
       rows.forEach(r => {
         html += `<tr>`;
         r.forEach(v => {
-          html += `<td>${v !== null && v !== undefined ? String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : ''}</td>`;
+          html += `<td>${v !== null && v !== undefined ? escapeHtml(String(v)) : ''}</td>`;
         });
         html += `</tr>`;
       });
@@ -6112,7 +6305,7 @@ async function copyDataToClipboard(type: 'excel' | 'json') {
 
   try {
     const cols = queryResult.value.columns;
-    const rows = displayRows.value?.length ? displayRows.value : queryResult.value.rows;
+    const rows = gridSearchQuery.value.trim() ? displayRows.value : queryResult.value.rows;
 
     if (type === 'excel') {
       const header = cols.join('\t');
@@ -6213,6 +6406,9 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (activeResizeCleanup) {
+    activeResizeCleanup();
+  }
   if (importRefreshTimer) {
     clearTimeout(importRefreshTimer);
     importRefreshTimer = null;

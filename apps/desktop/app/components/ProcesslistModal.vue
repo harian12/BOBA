@@ -36,6 +36,16 @@
           Memuat daftar proses aktif...
         </div>
 
+        <div v-else-if="loadError" class="py-8 px-4 text-center space-y-2 font-sans">
+          <div class="text-xs text-rose-300">Gagal memuat processlist: {{ loadError }}</div>
+          <button
+            @click="loadProcesslist"
+            class="px-3 py-1 bg-boba-800 hover:bg-boba-700 text-slate-200 rounded text-xs transition"
+          >
+            Coba Lagi
+          </button>
+        </div>
+
         <div v-else-if="processes.length === 0" class="py-12 text-center text-slate-500 text-xs">
           Tidak ada proses aktif yang berjalan.
         </div>
@@ -111,6 +121,7 @@ defineEmits(['close']);
 const dialogStore = useDialogStore();
 
 const loading = ref(false);
+const loadError = ref<string | null>(null);
 const processes = ref<DbProcessItem[]>([]);
 
 watch(
@@ -125,12 +136,14 @@ watch(
 async function loadProcesslist() {
   if (!props.dbConfig) return;
   loading.value = true;
+  loadError.value = null;
 
   try {
     const list = await tauriBridge.dbmsGetProcesslist(props.dbConfig);
     processes.value = list;
   } catch (err: any) {
-    console.error('Failed to load processlist:', err);
+    loadError.value = String(err?.message || err);
+    processes.value = [];
   } finally {
     loading.value = false;
   }

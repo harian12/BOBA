@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   quoteIdent,
   sqlLiteral,
+  isStrictNumericLiteral,
+  escapeHtml,
   supportsTruncate,
   isSqlEngine,
   normalizeEngine,
@@ -68,6 +70,23 @@ test('sqlLiteral escapes single quotes for every SQL engine', () => {
   for (const e of ['mysql', 'mariadb', 'postgres', 'sqlite']) {
     assert.equal(sqlLiteral(e, "it's"), "'it''s'", e);
   }
+});
+
+test('sqlLiteral escapes backslashes and control chars for MySQL/MariaDB only', () => {
+  assert.equal(sqlLiteral('mysql', 'C:\\dir\\'), "'C:\\\\dir\\\\'");
+  assert.equal(sqlLiteral('mariadb', "a\nb\rc\0"), "'a\\nb\\rc\\0'");
+  assert.equal(sqlLiteral('postgres', 'C:\\dir\\'), "'C:\\dir\\'");
+  assert.equal(sqlLiteral('sqlite', 'C:\\dir\\'), "'C:\\dir\\'");
+});
+
+test('isStrictNumericLiteral rejects whitespace, hex, scientific, and Infinity', () => {
+  assert.equal(isStrictNumericLiteral('0'), true);
+  assert.equal(isStrictNumericLiteral('-42.5'), true);
+  assert.equal(isStrictNumericLiteral('   '), false);
+  assert.equal(isStrictNumericLiteral('0x10'), false);
+  assert.equal(isStrictNumericLiteral('1e5'), false);
+  assert.equal(isStrictNumericLiteral('Infinity'), false);
+  assert.equal(escapeHtml('<b>"x"&\'y\'</b>'), '&lt;b&gt;&quot;x&quot;&amp;&#39;y&#39;&lt;/b&gt;');
 });
 
 test('supportsTruncate is true only where TRUNCATE exists', () => {

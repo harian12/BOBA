@@ -956,16 +956,24 @@ function moveDraftItem(idx: number, delta: number) {
   draftItems.value = copy;
 }
 
+let csvPreviewSeq = 0;
+
 async function loadCsvPreview(item: DraftImportItem) {
+  const seq = ++csvPreviewSeq;
   previewLoading.value = true;
   try {
     const delim = item.delimiter === '\\t' ? '\t' : item.delimiter;
-    csvPreview.value = await tauriBridge.dbmsImportPreviewCsv(item.path, delim);
+    const preview = await tauriBridge.dbmsImportPreviewCsv(item.path, delim);
+    if (seq !== csvPreviewSeq) return;
+    csvPreview.value = preview;
     csvPreviewPath.value = item.path;
   } catch (err: any) {
+    if (seq !== csvPreviewSeq) return;
     dialogStore.showToast(`Gagal membaca preview CSV: ${err?.message || err}`, 'error', 3500);
   } finally {
-    previewLoading.value = false;
+    if (seq === csvPreviewSeq) {
+      previewLoading.value = false;
+    }
   }
 }
 

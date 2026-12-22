@@ -2352,6 +2352,7 @@ fn spawn_dump_worker_task(
     dbms_manager: Arc<DbmsManager>,
     raw_config: crate::dbms::DbConnectionConfig,
     request: crate::dbms_dump::DbDumpRequest,
+    stop_signal: Arc<std::sync::atomic::AtomicU8>,
     reveal_when_done: bool,
 ) {
     use tauri::Emitter;
@@ -2378,7 +2379,7 @@ fn spawn_dump_worker_task(
 
     tokio::spawn(async move {
         let res = dbms_manager
-            .start_streaming_dump(resolver, request, Some(cb))
+            .start_streaming_dump_with_signal(resolver, request, stop_signal, Some(cb))
             .await;
 
         if let Ok(summary) = res {
@@ -2595,6 +2596,10 @@ pub async fn dbms_dispatch_dump(
         started_at_ms: now_ms,
     };
 
+    let stop_signal = state
+        .dbms_manager
+        .try_register_dump_signal(&request.dump_id, &request.output_path)?;
+
     state
         .dbms_manager
         .upsert_dump_job(info.clone(), config.clone(), request.clone());
@@ -2606,6 +2611,7 @@ pub async fn dbms_dispatch_dump(
         state.dbms_manager.clone(),
         config,
         request,
+        stop_signal,
         reveal_when_done,
     );
 
@@ -2633,6 +2639,10 @@ pub async fn dbms_resume_dump(
     info.message = "Melanjutkan proses dump dari checkpoint terakhir...".to_string();
 
     let reveal = info.reveal_when_done;
+    let stop_signal = state
+        .dbms_manager
+        .try_register_dump_signal(&request.dump_id, &request.output_path)?;
+
     state
         .dbms_manager
         .upsert_dump_job(info.clone(), config.clone(), request.clone());
@@ -2644,6 +2654,7 @@ pub async fn dbms_resume_dump(
         state.dbms_manager.clone(),
         config,
         request,
+        stop_signal,
         reveal,
     );
 

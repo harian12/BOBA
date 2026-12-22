@@ -17,6 +17,8 @@ export const useDbDumpQueueStore = defineStore('dbDumpQueue', () => {
   const isMinimized = ref(false);
 
   let listenerInitialized = false;
+  let pendingRefresh: Promise<void> | null = null;
+  const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'error']);
 
   const runningJobs = computed(() =>
     jobs.value.filter(j => j.status === 'running' || j.status === 'reconnecting')
@@ -43,12 +45,18 @@ export const useDbDumpQueueStore = defineStore('dbDumpQueue', () => {
   });
 
   async function refreshJobs() {
-    try {
-      const list = await tauriBridge.dbmsListDumpJobs();
-      jobs.value = list;
-    } catch {
-      // Ignored outside Tauri runtime
-    }
+    if (pendingRefresh) return pendingRefresh;
+    pendingRefresh = (async () => {
+      try {
+        const list = await tauriBridge.dbmsListDumpJobs();
+        jobs.value = list;
+      } catch {
+        // Ignored outside Tauri runtime
+      } finally {
+        pendingRefresh = null;
+      }
+    })();
+    return pendingRefresh;
   }
 
   async function ensureListener() {
@@ -65,6 +73,14 @@ export const useDbDumpQueueStore = defineStore('dbDumpQueue', () => {
           job = jobs.value.find(j => j.id === evt.dumpId);
         }
         if (!job) return;
+
+        // Guard against stale non-terminal events overwriting a terminal state after async refresh
+        if (TERMINAL_STATUSES.has(job.status) && !TERMINAL_STATUSES.has(evt.status)) {
+          return;
+        }
+        if (evt.status === job.status && evt.dumpedRows < job.dumpedRows && evt.status === 'running') {
+          return;
+        }
 
         const prevStatus = job.status;
         if (evt.currentTable) {
@@ -103,6 +119,14 @@ export const useDbDumpQueueStore = defineStore('dbDumpQueue', () => {
           dialogStore.showToast(
             `Koneksi dump "${job.databaseName}" terputus — progress tersimpan di checkpoint, siap dilanjutkan kapan saja.`,
             'warning',
+            5000
+          );
+        } else if (prevStatus !== 'error' && evt.status === 'error') {
+          isTrayVisible.value = true;
+          isMinimized.value = false;
+          dialogStore.showToast(
+            `Dump "${job.databaseName}" gagal: ${evt.message}`,
+            'error',
             5000
           );
         }

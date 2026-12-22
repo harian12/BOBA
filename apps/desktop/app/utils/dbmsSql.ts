@@ -11,13 +11,18 @@ export function isSqlEngine(engine: string | undefined | null): boolean {
 
 export function quoteIdent(engine: string | undefined | null, name: string): string {
   const e = normalizeEngine(engine);
+  const clean = String(name).replace(/\0/g, '');
   if (e === 'postgres' || e === 'postgresql') {
-    return `"${String(name).replace(/"/g, '""')}"`;
+    return `"${clean.replace(/"/g, '""')}"`;
   }
   if (['mysql', 'mariadb', 'sqlite'].includes(e)) {
-    return `\`${String(name).replace(/`/g, '``')}\``;
+    return `\`${clean.replace(/`/g, '``')}\``;
   }
-  return String(name);
+  return clean;
+}
+
+export function isStrictNumericLiteral(value: string): boolean {
+  return /^-?\d+(?:\.\d+)?$/.test(value.trim());
 }
 
 export function sqlLiteral(engine: string | undefined | null, value: unknown): string {
@@ -29,10 +34,16 @@ export function sqlLiteral(engine: string | undefined | null, value: unknown): s
     return value ? '1' : '0';
   }
   const str = String(value);
-  if (e === 'postgres' || e === 'postgresql') {
-    return `'${str.replace(/'/g, "''")}'`;
+  if (e === 'mysql' || e === 'mariadb') {
+    return `'${str
+      .replace(/\\/g, '\\\\')
+      .replace(/\0/g, '\\0')
+      .replace(/\n/g, '\\n')
+      .replace(/\r/g, '\\r')
+      .replace(/\x1a/g, '\\Z')
+      .replace(/'/g, "''")}'`;
   }
-  return `'${str.replace(/'/g, "''")}'`;
+  return `'${str.replace(/\0/g, '').replace(/'/g, "''")}'`;
 }
 
 /** Only MySQL/MariaDB and PostgreSQL implement TRUNCATE. */
@@ -92,7 +103,7 @@ export function buildSelectTableQuery(options: BuildSelectQueryOptions): string 
   return parts.join(' ') + ';';
 }
 
-function escapeHtml(str: string): string {
+export function escapeHtml(str: string): string {
   return str
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')

@@ -733,8 +733,11 @@ watch(
   }
 );
 
+let ckptCheckSeq = 0;
+
 watch(targetOutputPath, (newPath) => {
   if (ckptCheckTimer) clearTimeout(ckptCheckTimer);
+  const seq = ++ckptCheckSeq;
   const trimmed = newPath.trim();
   if (!trimmed) {
     detectedCheckpoint.value = null;
@@ -743,6 +746,7 @@ watch(targetOutputPath, (newPath) => {
   ckptCheckTimer = setTimeout(async () => {
     try {
       const info = await tauriBridge.dbmsInspectDumpCheckpoint(trimmed);
+      if (seq !== ckptCheckSeq) return;
       detectedCheckpoint.value = info.exists ? info : null;
       if (info.exists) {
         if (info.splitMode === 'single' || info.splitMode === 'per_table') {
@@ -755,6 +759,7 @@ watch(targetOutputPath, (newPath) => {
         }
       }
     } catch {
+      if (seq !== ckptCheckSeq) return;
       detectedCheckpoint.value = null;
     }
   }, 250);

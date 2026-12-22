@@ -63,7 +63,7 @@
             <tbody class="divide-y divide-boba-850">
               <tr
                 v-for="(col, idx) in columns"
-                :key="idx"
+                :key="col._uid"
                 draggable="true"
                 @dragstart="onColDragStart(idx, $event)"
                 @dragover.prevent="onColDragOver(idx)"
@@ -256,8 +256,18 @@ import { ref, computed, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { tauriBridge } from '../services/tauriBridge.js';
-import { quoteIdent, normalizeEngine } from '../utils/dbmsSql.js';
+import { quoteIdent, normalizeEngine, sqlLiteral } from '../utils/dbmsSql.js';
 import type { DbConnectionConfig, DbTableMeta, DbColumnMeta } from '../types/index.js';
+
+interface DesignerColumn extends DbColumnMeta {
+  _uid: string;
+  _origName?: string;
+}
+
+let designerUidSeq = 1;
+function nextDesignerUid(): string {
+  return `col_uid_${designerUidSeq++}`;
+}
 
 const props = defineProps<{
   isOpen: boolean;
@@ -271,8 +281,8 @@ const emit = defineEmits(['close', 'saved']);
 const dialogStore = useDialogStore();
 
 const tableName = ref('');
-const columns = ref<DbColumnMeta[]>([]);
-const originalColumns = ref<DbColumnMeta[]>([]);
+const columns = ref<DesignerColumn[]>([]);
+const originalColumns = ref<DesignerColumn[]>([]);
 const executing = ref(false);
 
 // Drag and drop column reordering
@@ -362,7 +372,7 @@ function syncEnumBuilder() {
   const formatted = enumBuilderOptions.value
     .map(v => v.trim())
     .filter(v => v.length > 0)
-    .map(v => `'${v.replace(/'/g, "\\'")}'`)
+    .map(v => sqlLiteral(engine.value, v))
     .join(', ');
   enumBuilderCol.value.data_type = `${tag}(${formatted || "''"})`;
 }
@@ -460,16 +470,24 @@ watch(
   () => props.isOpen,
   (open) => {
     if (open) {
+      enumBuilderCol.value = null;
+      draggedColIdx.value = null;
+      dragOverColIdx.value = null;
       if (props.tableToEdit) {
         tableName.value = props.tableToEdit.name;
-        columns.value = JSON.parse(JSON.stringify(props.tableToEdit.columns));
-        originalColumns.value = JSON.parse(JSON.stringify(props.tableToEdit.columns));
+        const cloned: DesignerColumn[] = props.tableToEdit.columns.map(c => ({
+          ...JSON.parse(JSON.stringify(c)),
+          _uid: nextDesignerUid(),
+          _origName: c.name,
+        }));
+        columns.value = cloned;
+        originalColumns.value = cloned.map(c => ({ ...c }));
       } else {
         tableName.value = '';
         columns.value = [
-          { name: 'id', data_type: 'BIGINT', is_nullable: false, is_primary_key: true, default_value: null },
-          { name: 'created_at', data_type: 'DATETIME', is_nullable: true, is_primary_key: false, default_value: 'CURRENT_TIMESTAMP' },
-          { name: 'updated_at', data_type: 'DATETIME', is_nullable: true, is_primary_key: false, default_value: 'CURRENT_TIMESTAMP' },
+          { _uid: nextDesignerUid(), name: 'id', data_type: 'BIGINT', is_nullable: false, is_primary_key: true, default_value: null },
+          { _uid: nextDesignerUid(), name: 'created_at', data_type: 'DATETIME', is_nullable: true, is_primary_key: false, default_value: 'CURRENT_TIMESTAMP' },
+          { _uid: nextDesignerUid(), name: 'updated_at', data_type: 'DATETIME', is_nullable: true, is_primary_key: false, default_value: 'CURRENT_TIMESTAMP' },
         ];
         originalColumns.value = [];
       }
@@ -479,6 +497,7 @@ watch(
 
 function addColumn() {
   columns.value.push({
+    _uid: nextDesignerUid(),
     name: `col_${columns.value.length + 1}`,
     data_type: 'VARCHAR(255)',
     is_nullable: true,
@@ -496,36 +515,38 @@ function qi(name: string): string {
 }
 
 function columnClause(c: DbColumnMeta): string {
-  let def = `${qi(c.name)} ${c.data_type.toUpperCase()}`;
+  let def = `${qi(c.name.trim())} ${c.data_type.trim().toUpperCase()}`;
   if (!c.is_nullable) def += ' NOT NULL';
-  if (c.default_value) def += ` DEFAULT ${c.default_value}`;
+  if (c.default_value && String(c.default_value).trim()) def += ` DEFAULT ${String(c.default_value).trim()}`;
   if (c.is_primary_key) def += ' PRIMARY KEY';
   return def;
 }
 
 interface ColumnDiff {
-  added: DbColumnMeta[];
-  removed: DbColumnMeta[];
-  modified: { before: DbColumnMeta; after: DbColumnMeta }[];
+  added: DesignerColumn[];
+  removed: DesignerColumn[];
+  modified: { before: DesignerColumn; after: DesignerColumn; renamed: boolean }[];
 }
 
 function diffColumns(): ColumnDiff {
-  const before = new Map(originalColumns.value.map(c => [c.name, c]));
-  const after = new Map(columns.value.map(c => [c.name, c]));
+  const beforeByUid = new Map(originalColumns.value.map(c => [c._uid, c]));
+  const afterByUid = new Map(columns.value.map(c => [c._uid, c]));
 
-  const added = columns.value.filter(c => !before.has(c.name));
-  const removed = originalColumns.value.filter(c => !after.has(c.name));
+  const added = columns.value.filter(c => !beforeByUid.has(c._uid));
+  const removed = originalColumns.value.filter(c => !afterByUid.has(c._uid));
   const modified: ColumnDiff['modified'] = [];
 
-  for (const [name, prev] of before) {
-    const next = after.get(name);
+  for (const [uid, prev] of beforeByUid) {
+    const next = afterByUid.get(uid);
     if (!next) continue;
+    const renamed = prev.name.trim() !== next.name.trim();
     const changed =
+      renamed ||
       prev.data_type.toUpperCase() !== next.data_type.toUpperCase() ||
       prev.is_nullable !== next.is_nullable ||
       (prev.default_value ?? null) !== (next.default_value ?? null) ||
       prev.is_primary_key !== next.is_primary_key;
-    if (changed) modified.push({ before: prev, after: next });
+    if (changed) modified.push({ before: prev, after: next, renamed });
   }
 
   return { added, removed, modified };
@@ -536,11 +557,19 @@ const unsupportedChanges = computed<string[]>(() => {
   const { modified } = diffColumns();
   const problems: string[] = [];
 
-  if (isSqlite.value && modified.length > 0) {
-    problems.push(
-      'SQLite tidak mendukung ALTER COLUMN, sehingga tipe data, nullability, dan default pada kolom yang sudah ada tidak dapat diubah. Kolom: ' +
-        modified.map(m => m.after.name).join(', ')
+  if (isSqlite.value) {
+    const sqliteUnsupported = modified.filter(
+      m =>
+        m.before.data_type.toUpperCase() !== m.after.data_type.toUpperCase() ||
+        m.before.is_nullable !== m.after.is_nullable ||
+        (m.before.default_value ?? null) !== (m.after.default_value ?? null)
     );
+    if (sqliteUnsupported.length > 0) {
+      problems.push(
+        'SQLite tidak mendukung ALTER COLUMN, sehingga tipe data, nullability, dan default pada kolom yang sudah ada tidak dapat diubah. Kolom: ' +
+          sqliteUnsupported.map(m => m.after.name).join(', ')
+      );
+    }
   }
 
   const pkChanges = modified.filter(m => m.before.is_primary_key !== m.after.is_primary_key);
@@ -563,17 +592,32 @@ function alterStatements(): string[] {
     stmts.push(`ALTER TABLE ${table} ADD COLUMN ${columnClause(c)};`);
   }
 
-  for (const { after } of modified) {
+  for (const { before, after, renamed } of modified) {
     if (engine.value === 'postgres' || engine.value === 'postgresql') {
-      stmts.push(`ALTER TABLE ${table} ALTER COLUMN ${qi(after.name)} TYPE ${after.data_type.toUpperCase()};`);
-      stmts.push(`ALTER TABLE ${table} ALTER COLUMN ${qi(after.name)} ${after.is_nullable ? 'DROP NOT NULL' : 'SET NOT NULL'};`);
-      stmts.push(
-        after.default_value
-          ? `ALTER TABLE ${table} ALTER COLUMN ${qi(after.name)} SET DEFAULT ${after.default_value};`
-          : `ALTER TABLE ${table} ALTER COLUMN ${qi(after.name)} DROP DEFAULT;`
-      );
+      if (renamed) {
+        stmts.push(`ALTER TABLE ${table} RENAME COLUMN ${qi(before.name)} TO ${qi(after.name.trim())};`);
+      }
+      if (before.data_type.toUpperCase() !== after.data_type.toUpperCase()) {
+        stmts.push(`ALTER TABLE ${table} ALTER COLUMN ${qi(after.name.trim())} TYPE ${after.data_type.trim().toUpperCase()};`);
+      }
+      if (before.is_nullable !== after.is_nullable) {
+        stmts.push(`ALTER TABLE ${table} ALTER COLUMN ${qi(after.name.trim())} ${after.is_nullable ? 'DROP NOT NULL' : 'SET NOT NULL'};`);
+      }
+      if ((before.default_value ?? null) !== (after.default_value ?? null)) {
+        stmts.push(
+          after.default_value && String(after.default_value).trim()
+            ? `ALTER TABLE ${table} ALTER COLUMN ${qi(after.name.trim())} SET DEFAULT ${String(after.default_value).trim()};`
+            : `ALTER TABLE ${table} ALTER COLUMN ${qi(after.name.trim())} DROP DEFAULT;`
+        );
+      }
     } else if (engine.value === 'mysql' || engine.value === 'mariadb') {
-      stmts.push(`ALTER TABLE ${table} MODIFY COLUMN ${columnClause(after)};`);
+      if (renamed) {
+        stmts.push(`ALTER TABLE ${table} CHANGE COLUMN ${qi(before.name)} ${columnClause(after)};`);
+      } else {
+        stmts.push(`ALTER TABLE ${table} MODIFY COLUMN ${columnClause(after)};`);
+      }
+    } else if (isSqlite.value && renamed) {
+      stmts.push(`ALTER TABLE ${table} RENAME COLUMN ${qi(before.name)} TO ${qi(after.name.trim())};`);
     }
   }
 
@@ -602,6 +646,29 @@ const generatedDdl = computed(() => {
 async function handleExecuteDdl() {
   if (!props.dbConfig) return;
 
+  const trimmedNames = columns.value.map(c => c.name.trim());
+  if (trimmedNames.some(n => !n)) {
+    await dialogStore.alert({
+      title: 'Nama Kolom Kosong',
+      description: 'Semua kolom harus memiliki nama yang valid.',
+      variant: 'error',
+    });
+    return;
+  }
+  const lowerSet = new Set<string>();
+  for (const n of trimmedNames) {
+    const key = n.toLowerCase();
+    if (lowerSet.has(key)) {
+      await dialogStore.alert({
+        title: 'Nama Kolom Duplikat',
+        description: `Nama kolom "${n}" muncul lebih dari sekali.`,
+        variant: 'error',
+      });
+      return;
+    }
+    lowerSet.add(key);
+  }
+
   if (unsupportedChanges.value.length > 0) {
     await dialogStore.alert({
       title: 'Perubahan Tidak Didukung Engine',
@@ -611,7 +678,7 @@ async function handleExecuteDdl() {
     return;
   }
 
-  const statements = props.tableToEdit ? alterStatements() : [];
+  const statements = props.tableToEdit ? alterStatements() : [generatedDdl.value];
   if (statements.length === 0 && props.tableToEdit) {
     await dialogStore.alert({
       title: 'Tidak Ada Perubahan',
@@ -624,7 +691,9 @@ async function handleExecuteDdl() {
   executing.value = true;
 
   try {
-    await tauriBridge.dbmsExecuteQuery(props.dbConfig, props.activeDb, generatedDdl.value);
+    for (const stmt of statements) {
+      await tauriBridge.dbmsExecuteQuery(props.dbConfig, props.activeDb, stmt);
+    }
     dialogStore.showToast(`Tabel ${tableName.value} berhasil diproses!`, 'success', 2500);
     emit('saved');
     emit('close');

@@ -206,9 +206,28 @@ fn save_checkpoint_manifest(ckpt_path: &Path, manifest: &DumpCheckpointManifest)
     }
     if let Ok(json) = serde_json::to_vec(manifest) {
         let tmp_path = ckpt_path.with_extension("json.tmp");
-        if std::fs::write(&tmp_path, &json).is_ok() {
-            if std::fs::rename(&tmp_path, ckpt_path).is_err() {
-                let _ = std::fs::write(ckpt_path, &json);
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if write_ok.is_ok() {
+            let mut renamed = false;
+            for attempt in 0..5 {
+                if std::fs::rename(&tmp_path, ckpt_path).is_ok() {
+                    renamed = true;
+                    break;
+                }
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+                }
+            }
+            if !renamed {
+                crate::commands::log_msg(&format!(
+                    "[dbms_dump] Gagal rename atomik checkpoint '{}' setelah 5 percobaan",
+                    ckpt_path.display()
+                ));
                 let _ = std::fs::remove_file(&tmp_path);
             }
         }
@@ -428,6 +447,34 @@ pub fn sanitize_filename_part(s: &str) -> String {
 fn write_int<T: itoa::Integer>(v: T, out: &mut String) {
     let mut buf = itoa::Buffer::new();
     out.push_str(buf.format(v));
+}
+
+#[inline]
+fn write_pg_f64(v: f64, out: &mut String) {
+    if v.is_finite() {
+        let mut buf = ryu::Buffer::new();
+        out.push_str(buf.format_finite(v));
+    } else if v.is_nan() {
+        out.push_str("'NaN'::float8");
+    } else if v.is_sign_positive() {
+        out.push_str("'Infinity'::float8");
+    } else {
+        out.push_str("'-Infinity'::float8");
+    }
+}
+
+#[inline]
+fn write_pg_f32(v: f32, out: &mut String) {
+    if v.is_finite() {
+        let mut buf = ryu::Buffer::new();
+        out.push_str(buf.format_finite(v));
+    } else if v.is_nan() {
+        out.push_str("'NaN'::float4");
+    } else if v.is_sign_positive() {
+        out.push_str("'Infinity'::float4");
+    } else {
+        out.push_str("'-Infinity'::float4");
+    }
 }
 
 #[inline]
@@ -691,8 +738,8 @@ fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out:
         ColKind::Uint32 => row.try_get::<u32, _>(idx).map(|v| write_int(v, out)).is_ok(),
         ColKind::Uint16 => row.try_get::<u16, _>(idx).map(|v| write_int(v, out)).is_ok(),
         ColKind::Uint8 => row.try_get::<u8, _>(idx).map(|v| write_int(v, out)).is_ok(),
-        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_f64(v, out)).is_ok(),
-        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_f32(v, out)).is_ok(),
+        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_pg_f64(v, out)).is_ok(),
+        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_pg_f32(v, out)).is_ok(),
         ColKind::Decimal => row.try_get::<rust_decimal::Decimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::BigDecimal => row.try_get::<bigdecimal::BigDecimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Str => row.try_get::<&str, _>(idx).map(|s| write_mysql_escaped_str(s, out)).is_ok(),
@@ -793,8 +840,8 @@ fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &m
         ColKind::Int64 => row.try_get::<i64, _>(idx).map(|v| write_int(v, out)).is_ok(),
         ColKind::Int32 => row.try_get::<i32, _>(idx).map(|v| write_int(v, out)).is_ok(),
         ColKind::Int16 => row.try_get::<i16, _>(idx).map(|v| write_int(v, out)).is_ok(),
-        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_f64(v, out)).is_ok(),
-        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_f32(v, out)).is_ok(),
+        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_pg_f64(v, out)).is_ok(),
+        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_pg_f32(v, out)).is_ok(),
         ColKind::BigDecimal => row.try_get::<bigdecimal::BigDecimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Decimal => row.try_get::<rust_decimal::Decimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Uuid => row.try_get::<uuid::Uuid, _>(idx).map(|u| { let _ = write!(out, "'{}'", u); }).is_ok(),
@@ -827,9 +874,9 @@ fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &m
     } else if let Ok(d) = row.try_get::<rust_decimal::Decimal, _>(idx) {
         let _ = write!(out, "{}", d);
     } else if let Ok(v) = row.try_get::<f64, _>(idx) {
-        write_f64(v, out);
+        write_pg_f64(v, out);
     } else if let Ok(v) = row.try_get::<f32, _>(idx) {
-        write_f32(v, out);
+        write_pg_f32(v, out);
     } else if let Ok(b) = row.try_get::<bool, _>(idx) {
         out.push_str(if b { "TRUE" } else { "FALSE" });
     } else if let Ok(u) = row.try_get::<uuid::Uuid, _>(idx) {
@@ -1089,7 +1136,8 @@ fn spawn_checkpointed_writer(
     manifest: Arc<parking_lot::Mutex<DumpCheckpointManifest>>,
     ckpt_path: PathBuf,
     is_single_file_mode: bool,
-) -> Result<(mpsc::Sender<WriterCmd>, tokio::task::JoinHandle<Result<u64, String>>), String> {
+    abort_flag: Arc<AtomicBool>,
+) -> Result<(mpsc::Sender<WriterCmd>, tokio::task::JoinHandle<Result<u64, String>>, u64), String> {
     let (raw_file, actual_start_len) = open_or_resume_file(&file_path, resume_from_len)?;
 
     let counting = CountingFile {
@@ -1114,6 +1162,9 @@ fn spawn_checkpointed_writer(
             let valid_pos = sink
                 .checkpoint_flush()
                 .map_err(|e| format!("Gagal flush ke '{}': {}", path_label, e))?;
+            if abort_flag.load(Ordering::Relaxed) {
+                return Err("Writer dibatalkan karena timeout".to_string());
+            }
             let mut guard = manifest.lock();
             guard.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
             apply_staged_deltas_to_manifest(
@@ -1130,6 +1181,9 @@ fn spawn_checkpointed_writer(
         let mut last_touched_table: Option<String> = None;
 
         while let Some(cmd) = rx.blocking_recv() {
+            if abort_flag.load(Ordering::Relaxed) {
+                return Err("Writer dibatalkan karena timeout".to_string());
+            }
             match cmd {
                 WriterCmd::GlobalPreamble { bytes } => {
                     sink.write_all(&bytes)
@@ -1295,10 +1349,18 @@ fn spawn_checkpointed_writer(
             }
         }
 
+        if abort_flag.load(Ordering::Relaxed) {
+            return Err("Writer dibatalkan karena timeout".to_string());
+        }
+
         // Always flush & atomically commit staged PK offsets + exact valid_byte_len on channel close!
         let final_pos = sink
             .finish()
             .map_err(|e| format!("Gagal menutup file '{}': {}", path_label, e))?;
+
+        if abort_flag.load(Ordering::Relaxed) {
+            return Err("Writer dibatalkan karena timeout".to_string());
+        }
 
         {
             let mut guard = manifest.lock();
@@ -1316,7 +1378,7 @@ fn spawn_checkpointed_writer(
         Ok(final_pos)
     });
 
-    Ok((tx, handle))
+    Ok((tx, handle, actual_start_len))
 }
 
 fn build_preamble(dialect: SqlDialect, db_name: &str, target_label: &str, disable_fk: bool) -> String {
@@ -2784,27 +2846,39 @@ async fn fetch_pg_ddl(
     let _ = writeln!(ddl, "-- Table: {}", q_tbl);
     let _ = writeln!(ddl, "-- -------------------------------------------------------------\n");
 
-    let view_def: Option<(String,)> = sqlx::query_as(
-        "SELECT pg_get_viewdef(c.oid, true)
+    let view_def: Option<(String, String)> = sqlx::query_as(
+        "SELECT c.relkind::text, pg_get_viewdef(c.oid, true)
          FROM pg_class c
          JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind = 'v'",
+         WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind IN ('v', 'm')",
     )
     .bind(table_name)
     .fetch_optional(pool)
     .await
     .map_err(|e| format!("Gagal memeriksa view '{}': {}", table_name, e))?;
 
-    if let Some((vsql,)) = view_def {
-        if drop_if_exists {
-            let _ = writeln!(ddl, "DROP VIEW IF EXISTS {} CASCADE;\n", q_tbl);
+    if let Some((relkind, vsql)) = view_def {
+        if relkind == "m" {
+            if drop_if_exists {
+                let _ = writeln!(ddl, "DROP MATERIALIZED VIEW IF EXISTS {} CASCADE;\n", q_tbl);
+            }
+            let _ = writeln!(
+                ddl,
+                "CREATE MATERIALIZED VIEW {} AS\n{};\n",
+                q_tbl,
+                vsql.trim().trim_end_matches(';')
+            );
+        } else {
+            if drop_if_exists {
+                let _ = writeln!(ddl, "DROP VIEW IF EXISTS {} CASCADE;\n", q_tbl);
+            }
+            let _ = writeln!(
+                ddl,
+                "CREATE VIEW {} AS\n{};\n",
+                q_tbl,
+                vsql.trim().trim_end_matches(';')
+            );
         }
-        let _ = writeln!(
-            ddl,
-            "CREATE VIEW {} AS\n{};\n",
-            q_tbl,
-            vsql.trim().trim_end_matches(';')
-        );
         return Ok(ddl);
     }
 
@@ -2832,14 +2906,14 @@ async fn fetch_pg_ddl(
     .await
     .map_err(|e| format!("Gagal membaca struktur kolom '{}': {}", table_name, e))?;
 
-    let constraints: Vec<(String, String)> = sqlx::query_as(
-        "SELECT con.conname, pg_catalog.pg_get_constraintdef(con.oid, true)
+    let constraints: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT con.contype::text, con.conname, pg_catalog.pg_get_constraintdef(con.oid, true)
          FROM pg_catalog.pg_constraint con
          JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = current_schema()
            AND c.relname = $1
-           AND con.contype IN ('p', 'u', 'c')
+           AND con.contype IN ('p', 'u', 'c', 'f')
          ORDER BY con.contype, con.conname",
     )
     .bind(table_name)
@@ -2847,6 +2921,7 @@ async fn fetch_pg_ddl(
     .await
     .unwrap_or_default();
 
+    let mut fk_constraints: Vec<(String, String)> = Vec::new();
     let mut lines: Vec<String> = Vec::with_capacity(cols.len() + constraints.len());
     for (col_name, mut dtype, not_null, def_expr) in cols {
         let mut seq_serial = false;
@@ -2881,12 +2956,16 @@ async fn fetch_pg_ddl(
         lines.push(line);
     }
 
-    for (cname, cdef) in constraints {
-        lines.push(format!(
-            "  CONSTRAINT {} {}",
-            SqlDialect::Postgres.quote_ident(&cname),
-            cdef
-        ));
+    for (contype, cname, cdef) in constraints {
+        if contype == "f" {
+            fk_constraints.push((cname, cdef));
+        } else {
+            lines.push(format!(
+                "  CONSTRAINT {} {}",
+                SqlDialect::Postgres.quote_ident(&cname),
+                cdef
+            ));
+        }
     }
 
     let _ = writeln!(ddl, "CREATE TABLE {} (\n{}\n);\n", q_tbl, lines.join(",\n"));
@@ -2908,6 +2987,15 @@ async fn fetch_pg_ddl(
 
     for (idx_def,) in indexes {
         let _ = writeln!(ddl, "{};", idx_def.trim_end_matches(';'));
+    }
+    for (cname, cdef) in fk_constraints {
+        let _ = writeln!(
+            ddl,
+            "ALTER TABLE {} ADD CONSTRAINT {} {};",
+            q_tbl,
+            SqlDialect::Postgres.quote_ident(&cname),
+            cdef
+        );
     }
     if !ddl.ends_with("\n\n") {
         ddl.push('\n');
@@ -4056,6 +4144,11 @@ fn is_non_retriable_error(err: &str) -> bool {
         || lower.contains("disk full")
         || lower.contains("permission denied")
         || lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("authentication failed")
+        || lower.contains("doesn't exist")
+        || lower.contains("unknown database")
+        || lower.contains("syntax error")
         || lower.contains("writer disk tertutup")
 }
 
@@ -4455,6 +4548,7 @@ pub async fn run_streaming_dump(
             let mut worker_set = tokio::task::JoinSet::new();
             let safe_db = sanitize_filename_part(&db_label);
             let ext = if req.compress_gzip { "sql.gz" } else { "sql" };
+            let mut used_filenames = std::collections::HashSet::<String>::new();
 
             for tbl_hint in sorted_tables {
                 let tbl_est_rows = tbl_hint.estimated_rows.unwrap_or(0);
@@ -4469,7 +4563,19 @@ pub async fn run_streaming_dump(
                     1
                 };
                 let safe_tbl = sanitize_filename_part(&tbl_name);
-                let file_path = out_dir.join(format!("{}_{}.{}", safe_db, safe_tbl, ext));
+                let mut candidate = format!("{}_{}.{}", safe_db, safe_tbl, ext);
+                if !used_filenames.insert(candidate.to_ascii_lowercase()) {
+                    let mut suffix: u32 = 2;
+                    loop {
+                        let next_cand = format!("{}_{}_{}.{}", safe_db, safe_tbl, suffix, ext);
+                        if used_filenames.insert(next_cand.to_ascii_lowercase()) {
+                            candidate = next_cand;
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                }
+                let file_path = out_dir.join(candidate);
                 let path_str = file_path.to_string_lossy().to_string();
                 files_created_shared.lock().push(path_str);
 
@@ -4529,14 +4635,23 @@ pub async fn run_streaming_dump(
 
                     let valid_existing_tc = if resume_len > 0 { existing_tc } else { None };
 
-                    let (writer_tx, writer_join) = spawn_checkpointed_writer(
+                    let writer_abort = Arc::new(AtomicBool::new(false));
+                    let (writer_tx, writer_join, actual_start_len) = spawn_checkpointed_writer(
                         file_path.clone(),
                         resume_len,
                         bc,
-                        mf,
+                        mf.clone(),
                         cp,
                         false,
+                        writer_abort.clone(),
                     )?;
+
+                    let valid_existing_tc = if actual_start_len > 0 {
+                        valid_existing_tc
+                    } else {
+                        mf.lock().tables.remove(&tbl_name);
+                        None
+                    };
 
                     let tbl_res = dump_or_resume_one_table(
                         &ep,
@@ -4569,6 +4684,7 @@ pub async fn run_streaming_dump(
                     {
                         Ok(res) => res.map_err(|e| format!("Writer join error: {}", e))?,
                         Err(_) => {
+                            writer_abort.store(true, Ordering::Relaxed);
                             crate::commands::log_msg(&format!(
                                 "[dbms_dump] Timeout menunggu writer disk '{}' ({} dtk)",
                                 tbl_name,
@@ -4646,14 +4762,24 @@ pub async fn run_streaming_dump(
                 guard.single_file_valid_byte_len = 0;
             }
 
-            let (writer_tx, writer_join) = spawn_checkpointed_writer(
+            let writer_abort = Arc::new(AtomicBool::new(false));
+            let (writer_tx, writer_join, actual_start_len) = spawn_checkpointed_writer(
                 out_file.clone(),
                 resume_len,
                 bytes_counter.clone(),
                 manifest.clone(),
                 ckpt_path.clone(),
                 true,
+                writer_abort.clone(),
             )?;
+
+            let effective_preamble_done = preamble_done && actual_start_len > 0;
+            if actual_start_len == 0 {
+                let mut guard = manifest.lock();
+                guard.tables.clear();
+                guard.single_file_preamble_written = false;
+                guard.single_file_valid_byte_len = 0;
+            }
 
             let range_workers = if dialect == SqlDialect::Sqlite {
                 1
@@ -4662,7 +4788,7 @@ pub async fn run_streaming_dump(
             };
 
             let run_seq = async {
-                if !preamble_done {
+                if !effective_preamble_done {
                     let preamble = build_preamble(
                         dialect,
                         &db_label,
@@ -4690,7 +4816,7 @@ pub async fn run_streaming_dump(
                     };
 
                     if let Some(ref tc) = existing_tc {
-                        if tc.completed && resume_len > 0 {
+                        if tc.completed && actual_start_len > 0 {
                             continue;
                         }
                     }
@@ -4743,6 +4869,7 @@ pub async fn run_streaming_dump(
             {
                 Ok(res) => res.map_err(|e| format!("Writer join error: {}", e))?,
                 Err(_) => {
+                    writer_abort.store(true, Ordering::Relaxed);
                     crate::commands::log_msg(&format!(
                         "[dbms_dump] Timeout menunggu writer single file ({} dtk)",
                         WRITER_JOIN_ABORT_TIMEOUT.as_secs()
@@ -4771,11 +4898,12 @@ pub async fn run_streaming_dump(
 
         let elapsed_ms = start_instant.elapsed().as_millis() as u64;
         let total_rows = rows_counter.load(Ordering::Relaxed);
+        let session_rows = total_rows.saturating_sub(prior_rows);
         let bytes_written = bytes_counter.load(Ordering::Relaxed);
         let rps = if elapsed_ms > 0 {
-            (total_rows.saturating_mul(1000)) / elapsed_ms
+            (session_rows.saturating_mul(1000)) / elapsed_ms
         } else {
-            total_rows
+            session_rows
         };
 
         match attempt_res {
