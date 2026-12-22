@@ -39,29 +39,38 @@
           <button
             @click="isTableDesignerOpen = true"
             title="Visual Table Designer (Buat Tabel Baru)"
-            class="py-1 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-indigo-500/60 rounded text-slate-300 hover:text-indigo-300 transition"
+            class="min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-indigo-500/60 rounded text-slate-300 hover:text-indigo-300 transition"
           >
-            <Icon icon="lucide:table-properties" class="w-3.5 h-3.5 text-indigo-400" />
-            <span class="text-[9px] text-slate-400 font-sans mt-0.5">Tabel</span>
+            <Icon icon="lucide:table-properties" class="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">Tabel</span>
           </button>
           <button
-            @click="isImporterOpen = true"
-            title="Import Data & Script (.sql / .csv)"
-            class="py-1 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-emerald-500/60 rounded text-slate-300 hover:text-emerald-300 transition"
+            @click="openDatabaseImportWindow"
+            title="Import Data & Script Multi-File (.sql / .sql.gz / .csv / .csv.gz) di Window Baru"
+            class="relative min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-emerald-500/60 rounded text-slate-300 hover:text-emerald-300 transition"
           >
-            <Icon icon="lucide:file-up" class="w-3.5 h-3.5 text-emerald-400" />
-            <span class="text-[9px] text-slate-400 font-sans mt-0.5">Import</span>
+            <Icon
+              :icon="importQueueStore.hasRunningJobs ? 'lucide:loader-2' : 'lucide:file-up'"
+              :class="['w-3.5 h-3.5 text-emerald-400 shrink-0', importQueueStore.hasRunningJobs ? 'animate-spin' : '']"
+            />
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">
+              {{ importQueueStore.hasRunningJobs ? `${importQueueStore.overallPercent}%` : 'Import' }}
+            </span>
+            <span
+              v-if="importQueueStore.hasRunningJobs"
+              class="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-emerald-400 animate-ping"
+            ></span>
           </button>
           <button
             @click="openDatabaseDumpModal()"
             title="Dump Database ke File .sql (Berjalan di Background)"
-            class="relative py-1 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-sky-500/60 rounded text-slate-300 hover:text-sky-300 transition"
+            class="relative min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-sky-500/60 rounded text-slate-300 hover:text-sky-300 transition"
           >
             <Icon
               :icon="dumpQueueStore.hasRunningJobs ? 'lucide:loader-2' : 'lucide:database-backup'"
-              :class="['w-3.5 h-3.5 text-sky-400', dumpQueueStore.hasRunningJobs ? 'animate-spin' : '']"
+              :class="['w-3.5 h-3.5 text-sky-400 shrink-0', dumpQueueStore.hasRunningJobs ? 'animate-spin' : '']"
             />
-            <span class="text-[9px] text-slate-400 font-sans mt-0.5">
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">
               {{ dumpQueueStore.hasRunningJobs ? `${dumpQueueStore.overallPercent}%` : 'Dump' }}
             </span>
             <span
@@ -72,67 +81,58 @@
           <button
             @click="isProcesslistOpen = true"
             title="Live Processlist & Query Killer"
-            class="py-1 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-rose-500/60 rounded text-slate-300 hover:text-rose-300 transition"
+            class="min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-rose-500/60 rounded text-slate-300 hover:text-rose-300 transition"
           >
-            <Icon icon="lucide:activity" class="w-3.5 h-3.5 text-rose-400" />
-            <span class="text-[9px] text-slate-400 font-sans mt-0.5">Process</span>
+            <Icon icon="lucide:activity" class="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">Process</span>
           </button>
           <button
             @click="isUserManagerOpen = true"
             title="Database User & Privileges Manager"
-            class="py-1 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-amber-500/60 rounded text-slate-300 hover:text-amber-300 transition"
+            class="min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-amber-500/60 rounded text-slate-300 hover:text-amber-300 transition"
           >
-            <Icon icon="lucide:users" class="w-3.5 h-3.5 text-amber-400" />
-            <span class="text-[9px] text-slate-400 font-sans mt-0.5">Users</span>
+            <Icon icon="lucide:users" class="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">Users</span>
           </button>
           <button
             @click="openHealthMonitor"
             title="Server Health & Performance Metrics"
-            class="py-1 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-sky-500/60 rounded text-slate-300 hover:text-sky-300 transition"
+            class="min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-sky-500/60 rounded text-slate-300 hover:text-sky-300 transition"
           >
-            <Icon icon="lucide:heart-pulse" class="w-3.5 h-3.5 text-sky-400" />
-            <span class="text-[9px] text-slate-400 font-sans mt-0.5">Health</span>
+            <Icon icon="lucide:heart-pulse" class="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">Health</span>
           </button>
         </div>
 
         <!-- Database/Schema Selector Dropdown & Create Database -->
         <div class="space-y-1">
-          <div class="flex items-center justify-between">
-            <label class="block text-[10px] font-semibold text-slate-400 uppercase tracking-wider">Database:</label>
-            <div class="flex items-center space-x-2">
+          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+            <label class="text-[10px] font-semibold text-slate-400 uppercase tracking-wider shrink-0">Database:</label>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <button
                 v-if="dumpQueueStore.jobs.length > 0"
                 @click="dumpQueueStore.showTray(true)"
-                class="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center space-x-1 font-sans font-medium hover:underline transition"
+                class="text-[10px] text-sky-400 hover:text-sky-300 flex items-center space-x-0.5 font-sans font-medium hover:underline transition shrink-0"
                 title="Lihat Panel Background Database Dump"
               >
                 <Icon
-                  :icon="dumpQueueStore.hasRunningJobs ? 'lucide:loader-2' : 'lucide:check-circle-2'"
-                  :class="['w-3 h-3', dumpQueueStore.hasRunningJobs ? 'animate-spin text-sky-400' : '']"
+                  :icon="dumpQueueStore.hasRunningJobs ? 'lucide:loader-2' : 'lucide:history'"
+                  :class="['w-3 h-3', dumpQueueStore.hasRunningJobs ? 'animate-spin' : '']"
                 />
-                <span>{{ dumpQueueStore.hasRunningJobs ? `Bg (${dumpQueueStore.overallPercent}%)` : 'Riwayat' }}</span>
+                <span>{{ dumpQueueStore.hasRunningJobs ? `${dumpQueueStore.overallPercent}%` : 'Riwayat' }}</span>
               </button>
               <button
                 @click="logViewerStore.open({ initialFilter: 'error', title: 'Log Error & Dump BOBA' })"
-                class="text-[10px] text-slate-400 hover:text-rose-300 flex items-center space-x-1 font-sans font-medium hover:underline transition"
+                class="text-[10px] text-slate-400 hover:text-rose-300 flex items-center space-x-0.5 font-sans font-medium hover:underline transition shrink-0"
                 title="Lihat Log Error & Diagnostik Dump/Import di dalam BOBA"
               >
                 <Icon icon="lucide:scroll-text" class="w-3 h-3" />
                 <span>Log</span>
               </button>
               <button
-                v-if="engine !== 'redis' && engine !== 'mongodb'"
-                @click="openDatabaseDumpModal()"
-                class="text-[10px] text-sky-400 hover:text-sky-300 flex items-center space-x-1 font-sans font-medium hover:underline transition"
-                title="Dump Database ke File .sql (Pilih Tabel)"
-              >
-                <Icon icon="lucide:database-backup" class="w-3 h-3" />
-                <span>Dump</span>
-              </button>
-              <button
                 v-if="engine !== 'sqlite' && engine !== 'redis' && engine !== 'mongodb'"
                 @click="openCreateDbModal"
-                class="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center space-x-1 font-sans font-medium hover:underline transition"
+                class="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center space-x-0.5 font-sans font-medium hover:underline transition shrink-0"
                 title="Buat Database Baru"
               >
                 <Icon icon="lucide:plus-circle" class="w-3 h-3" />
@@ -141,7 +141,7 @@
               <button
                 v-if="engine !== 'sqlite' && engine !== 'redis' && engine !== 'mongodb' && activeDatabase"
                 @click="confirmDropDatabase"
-                class="text-[10px] text-rose-400 hover:text-rose-300 flex items-center space-x-1 font-sans font-medium hover:underline transition"
+                class="text-[10px] text-rose-400 hover:text-rose-300 flex items-center space-x-0.5 font-sans font-medium hover:underline transition shrink-0"
                 title="Hapus Database Aktif (DROP DATABASE)"
               >
                 <Icon icon="lucide:trash-2" class="w-3 h-3" />
@@ -165,16 +165,16 @@
         </div>
 
         <!-- Filter Tables Input & Create Table Button -->
-        <div class="flex items-center space-x-1.5">
+        <div class="flex items-center space-x-1.5 min-w-0">
           <input
             v-model="tableFilter"
             type="text"
             placeholder="Filter tabel..."
-            class="flex-1 bg-boba-950 border border-boba-800 focus:border-boba-accent rounded px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none"
+            class="flex-1 min-w-0 bg-boba-950 border border-boba-800 focus:border-boba-accent rounded px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none"
           />
           <button
             @click="openTableDesigner()"
-            class="px-2 py-1 bg-indigo-700 hover:bg-indigo-600 text-white rounded text-xs transition flex items-center space-x-1 shrink-0 shadow"
+            class="px-2 py-1 bg-indigo-700 hover:bg-indigo-600 text-white rounded text-xs transition flex items-center space-x-1 shrink-0 whitespace-nowrap shadow"
             title="Buat Tabel Baru"
           >
             <Icon icon="lucide:plus" class="w-3.5 h-3.5" />
@@ -1119,7 +1119,20 @@
             <div class="flex items-center space-x-3 text-slate-300">
               <div class="flex items-center space-x-1.5">
                 <span class="text-slate-400 text-[11px] font-sans">Halaman:</span>
-                <span class="font-bold text-sky-400">{{ currentPage }}</span>
+                <input
+                  v-model="pageInput"
+                  type="number"
+                  min="1"
+                  :max="totalPages ?? undefined"
+                  inputmode="numeric"
+                  title="Ketik nomor halaman lalu tekan Enter untuk melompat"
+                  @keydown.enter.prevent="jumpToPage"
+                  @blur="jumpToPage"
+                  class="w-16 bg-boba-950 border border-boba-700 focus:border-sky-500 rounded px-1.5 py-0.5 text-center text-xs font-bold text-sky-400 focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                />
+                <span v-if="totalPages !== null" class="text-slate-400 text-[11px]">
+                  / {{ totalPages.toLocaleString('id-ID') }}
+                </span>
               </div>
               <span class="text-slate-600">|</span>
               <div class="flex items-center space-x-1.5">
@@ -1143,12 +1156,23 @@
                   {{ typeof totalTableRows === 'number' ? totalTableRows.toLocaleString() : ((queryResult?.rows?.length ?? 0).toLocaleString()) }}
                 </span>
                 <span class="text-slate-500 font-sans text-[10px]">
-                  (Menampilkan {{ (currentPage - 1) * pageSize + 1 }} - {{ (currentPage - 1) * pageSize + (queryResult?.rows?.length ?? 0) }})
+                  <template v-if="(queryResult?.rows?.length ?? 0) > 0">
+                    (Menampilkan {{ ((currentPage - 1) * pageSize + 1).toLocaleString('id-ID') }} - {{ ((currentPage - 1) * pageSize + (queryResult?.rows?.length ?? 0)).toLocaleString('id-ID') }})
+                  </template>
+                  <template v-else>(0 baris)</template>
                 </span>
               </div>
             </div>
 
             <div class="flex items-center space-x-1.5">
+              <button
+                @click="handlePageChange(1)"
+                :disabled="currentPage <= 1"
+                title="Halaman pertama"
+                class="px-2 py-1 bg-boba-800 hover:bg-boba-700 disabled:opacity-40 rounded text-[11px] text-slate-200 transition"
+              >
+                «
+              </button>
               <button
                 @click="handlePageChange(currentPage - 1)"
                 :disabled="currentPage <= 1"
@@ -1158,10 +1182,19 @@
               </button>
               <button
                 @click="handlePageChange(currentPage + 1)"
-                :disabled="!queryResult?.rows || queryResult.rows.length < pageSize"
+                :disabled="!queryResult?.rows || queryResult.rows.length < pageSize || (totalPages !== null && currentPage >= totalPages)"
                 class="px-2.5 py-1 bg-boba-800 hover:bg-boba-700 disabled:opacity-40 rounded text-[11px] text-slate-200 transition"
               >
                 Next ▶
+              </button>
+              <button
+                v-if="totalPages !== null"
+                @click="handlePageChange(totalPages)"
+                :disabled="currentPage >= totalPages"
+                title="Halaman terakhir"
+                class="px-2 py-1 bg-boba-800 hover:bg-boba-700 disabled:opacity-40 rounded text-[11px] text-slate-200 transition"
+              >
+                »
               </button>
             </div>
           </div>
@@ -2673,6 +2706,7 @@ import { tauriBridge } from '../services/tauriBridge.js';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { useDbmsStore } from '../stores/dbmsStore.js';
 import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
+import { useDbImportQueueStore } from '../stores/dbImportQueueStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
 import { quoteIdent, sqlLiteral, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery } from '../utils/dbmsSql.js';
@@ -3146,7 +3180,40 @@ const isImporterOpen = ref(false);
 const isDumpModalOpen = ref(false);
 const dumpInitialTable = ref<string | undefined>(undefined);
 const dumpQueueStore = useDbDumpQueueStore();
+const importQueueStore = useDbImportQueueStore();
 const logViewerStore = useLogViewerStore();
+
+let importRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+watch(
+  () => importQueueStore.lastCompleted,
+  (notice) => {
+    if (!notice || !props.tab.dbConnection) return;
+    const dbPart = activeDatabase.value || props.tab.dbConnection.database || 'default';
+    const expectedKey = `${props.tab.dbConnection.id}_${dbPart}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (notice.windowKey !== expectedKey) return;
+    if (importRefreshTimer) clearTimeout(importRefreshTimer);
+    importRefreshTimer = setTimeout(() => {
+      importRefreshTimer = null;
+      void loadSchemaOverview();
+    }, 600);
+  }
+);
+
+async function openDatabaseImportWindow() {
+  if (props.tab.dbConnection) {
+    try {
+      await tauriBridge.openDbImportWindow(
+        props.tab.dbConnection,
+        activeDatabase.value || undefined,
+        schemaOverview.value?.tables || []
+      );
+      return;
+    } catch {
+      // Fallback to modal if standalone window unavailable
+    }
+  }
+  isImporterOpen.value = true;
+}
 
 async function openDatabaseDumpModal(tblName?: string) {
   if (props.tab.dbConnection) {
@@ -4735,12 +4802,42 @@ async function refreshData() {
   }
 }
 
+const totalPages = computed<number | null>(() => {
+  if (typeof totalTableRows.value !== 'number' || totalTableRows.value < 0 || pageSize.value <= 0) {
+    return null;
+  }
+  return Math.max(1, Math.ceil(totalTableRows.value / pageSize.value));
+});
+
+const pageInput = ref<string>(String(currentPage.value));
+
+watch(currentPage, (val) => {
+  pageInput.value = String(val);
+});
+
+function jumpToPage() {
+  const raw = String(pageInput.value ?? '').trim();
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    pageInput.value = String(currentPage.value);
+    return;
+  }
+  const target = totalPages.value !== null ? Math.min(parsed, totalPages.value) : parsed;
+  pageInput.value = String(target);
+  if (target !== currentPage.value) {
+    handlePageChange(target);
+  }
+}
+
 function handlePageChange(page: number) {
-  if (page < 1 || !activeTable.value) return;
-  currentPage.value = page;
+  if (!activeTable.value) return;
+  const minClamped = Math.max(1, Math.floor(page));
+  const target = totalPages.value !== null ? Math.min(minClamped, totalPages.value) : minClamped;
+  currentPage.value = target;
+  pageInput.value = String(target);
   editingCell.value = null;
   selectedRowIndices.value = [];
-  const offset = (page - 1) * pageSize.value;
+  const offset = (target - 1) * pageSize.value;
   const whereClause = filterState.value.active ? buildWhereClause() : '';
   const { colName, colIdx, direction } = sortState.value;
   const targetCol = colName || (colIdx !== null && queryResult.value?.columns?.[colIdx] ? queryResult.value.columns[colIdx] : null);
@@ -6116,6 +6213,10 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (importRefreshTimer) {
+    clearTimeout(importRefreshTimer);
+    importRefreshTimer = null;
+  }
   window.removeEventListener('click', handleExportDropdownOutside);
   window.removeEventListener('keydown', handleWindowKeyDown);
   window.removeEventListener('boba:dbms-close-subtab', handleCloseSubTabEvent as EventListener);

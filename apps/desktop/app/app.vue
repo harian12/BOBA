@@ -25,6 +25,12 @@
     <AppDialog />
   </div>
 
+  <!-- Dedicated Database Import Window View (Rendered when url query has window=dbimport) -->
+  <div v-else-if="isDbImportWindow" class="h-screen w-screen overflow-hidden">
+    <DatabaseImportWindow :window-key="dbImportWindowKey" />
+    <AppDialog />
+  </div>
+
   <div v-else class="h-screen w-screen flex flex-col bg-boba-950 text-slate-100 overflow-hidden select-none">
     <!-- Top Global App Bar -->
     <header
@@ -413,6 +419,7 @@
     <AppDialog />
     <AiProviderModal />
     <DbDumpTray />
+    <DbImportTray />
     <AppErrorLogModal />
 
     <!-- Tab Context Menu Floating Overlay -->
@@ -481,6 +488,7 @@ import ServerMonitoringView from './components/ServerMonitoringView.vue';
 import Sidebar from './components/Sidebar.vue';
 import ServerInstallerModal from './components/ServerInstallerModal.vue';
 import DatabaseDumpWindow from './components/DatabaseDumpWindow.vue';
+import DatabaseImportWindow from './components/DatabaseImportWindow.vue';
 
 // Check if this window was opened as dedicated window
 const isMonitoringWindow = ref(false);
@@ -493,6 +501,9 @@ const installerHostTitle = ref('');
 
 const isDbDumpWindow = ref(false);
 const dbDumpWindowKey = ref('');
+
+const isDbImportWindow = ref(false);
+const dbImportWindowKey = ref('');
 
 if (typeof window !== 'undefined') {
   const urlParams = new URLSearchParams(window.location.search);
@@ -507,6 +518,9 @@ if (typeof window !== 'undefined') {
   } else if (urlParams.get('window') === 'dbdump' || window.location.hash.includes('dbdump')) {
     isDbDumpWindow.value = true;
     dbDumpWindowKey.value = urlParams.get('key') || '';
+  } else if (urlParams.get('window') === 'dbimport' || window.location.hash.includes('dbimport')) {
+    isDbImportWindow.value = true;
+    dbImportWindowKey.value = urlParams.get('key') || '';
   }
 }
 import TerminalTab from './components/TerminalTab.vue';
@@ -528,6 +542,7 @@ import CommandPaletteModal from './components/CommandPaletteModal.vue';
 import AutoLockSettingsModal from './components/AutoLockSettingsModal.vue';
 import DbConnectionModal from './components/DbConnectionModal.vue';
 import DbDumpTray from './components/DbDumpTray.vue';
+import DbImportTray from './components/DbImportTray.vue';
 import AppErrorLogModal from './components/AppErrorLogModal.vue';
 import WindowControls from './components/WindowControls.vue';
 

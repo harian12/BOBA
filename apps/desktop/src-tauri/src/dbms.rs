@@ -163,6 +163,64 @@ struct StoredDumpJob {
     pub request: crate::dbms_dump::DbDumpRequest,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbImportWindowContext {
+    pub window_key: String,
+    pub config: DbConnectionConfig,
+    pub active_db: Option<String>,
+    pub tables: Vec<DbTableMeta>,
+    pub max_concurrent_files: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbImportJobInfo {
+    pub id: String,
+    pub window_key: String,
+    pub connection_name: String,
+    pub engine: String,
+    pub database_name: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub mode: String,
+    pub target_table: Option<String>,
+    /// queued | running | reconnecting | paused | cancelled | completed | error
+    pub status: String,
+    pub bytes_read: u64,
+    pub total_bytes: u64,
+    pub statements_done: u64,
+    pub statements_failed: u64,
+    pub rows_affected: u64,
+    pub elapsed_ms: u64,
+    pub rows_per_sec: u64,
+    pub percent: u8,
+    pub resume_offset: u64,
+    pub can_resume: bool,
+    pub retry_attempt: u32,
+    pub max_retries: u32,
+    pub current_statement_secs: u64,
+    pub message: String,
+    pub error_log_path: String,
+    pub started_at_ms: u64,
+    pub parallel_workers: u8,
+    #[serde(default)]
+    pub run_start_bytes: u64,
+    #[serde(default)]
+    pub run_start_elapsed_ms: u64,
+}
+
+#[derive(Clone)]
+struct StoredImportJob {
+    pub info: DbImportJobInfo,
+    pub config: DbConnectionConfig,
+    pub request: crate::dbms_import::DbImportRequest,
+    pub base_rows: u64,
+    pub base_stmts: u64,
+    pub base_failed: u64,
+    pub base_elapsed_ms: u64,
+}
+
 pub struct DbmsManager {
     mysql_pools: Arc<Mutex<HashMap<String, sqlx::MySqlPool>>>,
     pg_pools: Arc<Mutex<HashMap<String, sqlx::PgPool>>>,
@@ -170,6 +228,9 @@ pub struct DbmsManager {
     active_dumps: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU8>>>>,
     dump_window_contexts: Arc<Mutex<HashMap<String, DbDumpWindowContext>>>,
     dump_jobs: Arc<Mutex<Vec<StoredDumpJob>>>,
+    import_window_contexts: Arc<Mutex<HashMap<String, DbImportWindowContext>>>,
+    import_jobs: Arc<Mutex<Vec<StoredImportJob>>>,
+    import_window_limits: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 fn decimal_to_json_number_or_string(s: String) -> Value {
@@ -303,7 +364,311 @@ impl DbmsManager {
             active_dumps: Arc::new(Mutex::new(HashMap::new())),
             dump_window_contexts: Arc::new(Mutex::new(HashMap::new())),
             dump_jobs: Arc::new(Mutex::new(Vec::new())),
+            import_window_contexts: Arc::new(Mutex::new(HashMap::new())),
+            import_jobs: Arc::new(Mutex::new(Vec::new())),
+            import_window_limits: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn set_import_window_context(&self, key: String, ctx: DbImportWindowContext) {
+        self.import_window_contexts.lock().insert(key, ctx);
+    }
+
+    pub fn get_import_window_context(&self, key: &str) -> Option<DbImportWindowContext> {
+        self.import_window_contexts.lock().get(key).cloned()
+    }
+
+    pub fn set_import_window_limit(&self, window_key: &str, max_concurrent_files: usize) {
+        let clamped = max_concurrent_files.clamp(1, 4);
+        self.import_window_limits
+            .lock()
+            .insert(window_key.to_string(), clamped);
+    }
+
+    pub fn get_import_window_limit(&self, window_key: &str) -> usize {
+        self.import_window_limits
+            .lock()
+            .get(window_key)
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, 4)
+    }
+
+    pub fn enqueue_import_jobs(
+        &self,
+        items: Vec<(DbImportJobInfo, DbConnectionConfig, crate::dbms_import::DbImportRequest)>,
+    ) -> Vec<String> {
+        let mut guard = self.import_jobs.lock();
+        let mut accepted_ids = Vec::with_capacity(items.len());
+        for (info, config, request) in items {
+            let file_lower = info.file_path.to_ascii_lowercase();
+            let duplicate_active = guard.iter().any(|j| {
+                j.info.window_key == info.window_key
+                    && j.info.id != info.id
+                    && j.info.file_path.to_ascii_lowercase() == file_lower
+                    && matches!(j.info.status.as_str(), "queued" | "running" | "reconnecting")
+            });
+            if duplicate_active {
+                continue;
+            }
+            accepted_ids.push(info.id.clone());
+            if let Some(existing) = guard.iter_mut().find(|j| j.info.id == info.id) {
+                existing.info = info;
+                existing.config = config;
+                existing.request = request;
+                existing.base_rows = 0;
+                existing.base_stmts = 0;
+                existing.base_failed = 0;
+                existing.base_elapsed_ms = 0;
+            } else {
+                guard.push(StoredImportJob {
+                    info,
+                    config,
+                    request,
+                    base_rows: 0,
+                    base_stmts: 0,
+                    base_failed: 0,
+                    base_elapsed_ms: 0,
+                });
+            }
+        }
+        accepted_ids
+    }
+
+    pub fn list_import_jobs(&self) -> Vec<DbImportJobInfo> {
+        self.import_jobs.lock().iter().map(|j| j.info.clone()).collect()
+    }
+
+    pub fn get_import_job_info(&self, import_id: &str) -> Option<DbImportJobInfo> {
+        self.import_jobs
+            .lock()
+            .iter()
+            .find(|j| j.info.id == import_id)
+            .map(|j| j.info.clone())
+    }
+
+    pub fn claim_next_queued_import_jobs(
+        &self,
+        window_key: &str,
+    ) -> Vec<(DbImportJobInfo, DbConnectionConfig, crate::dbms_import::DbImportRequest)> {
+        let mut limit = self.get_import_window_limit(window_key);
+        let mut guard = self.import_jobs.lock();
+        if guard
+            .iter()
+            .any(|j| j.info.window_key == window_key && j.info.engine.eq_ignore_ascii_case("sqlite"))
+        {
+            limit = 1;
+        }
+        let active = guard
+            .iter()
+            .filter(|j| {
+                j.info.window_key == window_key
+                    && matches!(j.info.status.as_str(), "running" | "reconnecting")
+            })
+            .count();
+        if active >= limit {
+            return Vec::new();
+        }
+        let mut remaining = limit - active;
+        let mut claimed = Vec::new();
+        for job in guard.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            if job.info.window_key == window_key && job.info.status == "queued" {
+                job.info.status = "running".to_string();
+                job.info.started_at_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                job.info.message = "Memulai import...".to_string();
+                claimed.push((job.info.clone(), job.config.clone(), job.request.clone()));
+                remaining -= 1;
+            }
+        }
+        claimed
+    }
+
+    pub fn update_import_job_from_event(
+        &self,
+        evt: &crate::dbms_import::DbImportProgressEvent,
+    ) -> Option<crate::dbms_import::DbImportProgressEvent> {
+        let mut guard = self.import_jobs.lock();
+        let job = guard.iter_mut().find(|j| j.info.id == evt.import_id)?;
+        let prev_bytes = job.info.bytes_read;
+        job.info.status = evt.status.clone();
+        // Keep highest known bytes_read when resuming before seek finishes
+        if evt.bytes_read > 0 || job.base_elapsed_ms == 0 {
+            job.info.bytes_read = evt.bytes_read.max(job.info.run_start_bytes);
+        }
+        if job.info.run_start_bytes == 0 && job.base_elapsed_ms > 0 && evt.bytes_read > 0 {
+            job.info.run_start_bytes = evt.bytes_read.max(prev_bytes);
+        }
+        if evt.total_bytes > 0 {
+            job.info.total_bytes = evt.total_bytes;
+        }
+        job.info.statements_done = job.base_stmts.saturating_add(evt.statements_done);
+        job.info.statements_failed = job.base_failed.saturating_add(evt.statements_failed);
+        job.info.rows_affected = job.base_rows.saturating_add(evt.rows_affected);
+        job.info.elapsed_ms = job.base_elapsed_ms.saturating_add(evt.elapsed_ms);
+        job.info.rows_per_sec = evt.rows_per_sec;
+        job.info.percent = if evt.status == "completed" {
+            100
+        } else if job.info.total_bytes > 0 {
+            ((job.info.bytes_read as f64 / job.info.total_bytes as f64) * 100.0).min(99.0) as u8
+        } else {
+            evt.percent
+        };
+        job.info.resume_offset = evt.resume_offset;
+        job.info.can_resume = evt.can_resume;
+        job.info.retry_attempt = evt.retry_attempt;
+        job.info.max_retries = evt.max_retries;
+        job.info.current_statement_secs = evt.current_statement_secs;
+        job.info.message = evt.message.clone();
+        if !evt.error_log_path.is_empty() {
+            job.info.error_log_path = evt.error_log_path.clone();
+        }
+        if matches!(evt.status.as_str(), "paused" | "cancelled") && evt.resume_offset > 0 {
+            job.request.start_offset = Some(evt.resume_offset);
+        }
+        let mut out = evt.clone();
+        out.bytes_read = job.info.bytes_read;
+        out.total_bytes = job.info.total_bytes;
+        out.statements_done = job.info.statements_done;
+        out.statements_failed = job.info.statements_failed;
+        out.rows_affected = job.info.rows_affected;
+        out.elapsed_ms = job.info.elapsed_ms;
+        out.percent = job.info.percent;
+        Some(out)
+    }
+
+    pub fn mark_import_job_error(&self, import_id: &str, message: String) -> Option<DbImportJobInfo> {
+        let mut guard = self.import_jobs.lock();
+        if let Some(job) = guard.iter_mut().find(|j| j.info.id == import_id) {
+            job.info.status = "error".to_string();
+            job.info.message = message;
+            job.info.rows_per_sec = 0;
+            return Some(job.info.clone());
+        }
+        None
+    }
+
+    pub fn stop_pending_import_job(&self, import_id: &str, cancel: bool) -> Option<DbImportJobInfo> {
+        let mut guard = self.import_jobs.lock();
+        if let Some(job) = guard.iter_mut().find(|j| j.info.id == import_id) {
+            if job.info.status == "queued" {
+                job.info.status = if cancel { "cancelled" } else { "paused" }.to_string();
+                job.info.rows_per_sec = 0;
+                job.info.can_resume = !cancel && job.info.resume_offset > 0;
+                job.info.message = if cancel {
+                    "Import dibatalkan sebelum dimulai".to_string()
+                } else {
+                    "Import dijeda dalam antrian".to_string()
+                };
+                return Some(job.info.clone());
+            }
+        }
+        None
+    }
+
+    pub fn stop_window_import_jobs(
+        &self,
+        window_key: &str,
+        cancel: bool,
+    ) -> (Vec<DbImportJobInfo>, Vec<String>) {
+        let mut guard = self.import_jobs.lock();
+        let mut updated_queued = Vec::new();
+        let mut active_ids = Vec::new();
+        for job in guard.iter_mut() {
+            if job.info.window_key != window_key {
+                continue;
+            }
+            match job.info.status.as_str() {
+                "queued" => {
+                    job.info.status = if cancel { "cancelled" } else { "paused" }.to_string();
+                    job.info.rows_per_sec = 0;
+                    job.info.can_resume = !cancel && job.info.resume_offset > 0;
+                    job.info.message = if cancel {
+                        "Import dibatalkan".to_string()
+                    } else {
+                        "Import dijeda dalam antrian".to_string()
+                    };
+                    updated_queued.push(job.info.clone());
+                }
+                "running" | "reconnecting" => {
+                    active_ids.push(job.info.id.clone());
+                }
+                _ => {}
+            }
+        }
+        (updated_queued, active_ids)
+    }
+
+    pub fn prepare_resume_import_job(&self, import_id: &str) -> Result<DbImportJobInfo, String> {
+        let mut guard = self.import_jobs.lock();
+        let job = guard
+            .iter_mut()
+            .find(|j| j.info.id == import_id)
+            .ok_or_else(|| "Job import tidak ditemukan".to_string())?;
+        if matches!(job.info.status.as_str(), "running" | "reconnecting" | "queued") {
+            return Err("Job import sudah aktif atau sedang antri".to_string());
+        }
+        let next_offset = if job.info.can_resume && job.info.resume_offset > 0 {
+            Some(job.info.resume_offset)
+        } else {
+            None
+        };
+        if next_offset.is_some() {
+            job.base_rows = job.info.rows_affected;
+            job.base_stmts = job.info.statements_done;
+            job.base_failed = job.info.statements_failed;
+            job.base_elapsed_ms = job.info.elapsed_ms;
+            job.info.run_start_bytes = job.info.bytes_read;
+            job.info.run_start_elapsed_ms = job.info.elapsed_ms;
+        } else {
+            job.base_rows = 0;
+            job.base_stmts = 0;
+            job.base_failed = 0;
+            job.base_elapsed_ms = 0;
+            job.info.bytes_read = 0;
+            job.info.statements_done = 0;
+            job.info.statements_failed = 0;
+            job.info.rows_affected = 0;
+            job.info.elapsed_ms = 0;
+            job.info.percent = 0;
+            job.info.run_start_bytes = 0;
+            job.info.run_start_elapsed_ms = 0;
+        }
+        job.request.start_offset = next_offset;
+        job.info.status = "queued".to_string();
+        job.info.rows_per_sec = 0;
+        job.info.retry_attempt = 0;
+        job.info.message = if next_offset.is_some() {
+            "Menunggu slot untuk melanjutkan import...".to_string()
+        } else {
+            "Menunggu slot untuk mengulang import...".to_string()
+        };
+        Ok(job.info.clone())
+    }
+
+    pub fn remove_import_job(&self, import_id: &str) -> bool {
+        let mut guard = self.import_jobs.lock();
+        if let Some(pos) = guard.iter().position(|j| j.info.id == import_id) {
+            let status = guard[pos].info.status.as_str();
+            if matches!(status, "running" | "reconnecting") {
+                crate::dbms_import::stop_import(import_id, true);
+            }
+            guard.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_finished_import_jobs(&self) {
+        self.import_jobs.lock().retain(|j| {
+            matches!(
+                j.info.status.as_str(),
+                "queued" | "running" | "reconnecting" | "paused"
+            )
+        });
     }
 
     pub fn set_dump_window_context(&self, key: String, ctx: DbDumpWindowContext) {
@@ -2651,5 +3016,202 @@ mod tests {
         let mut pg_cfg = cfg("postgres");
         pg_cfg.ssl = Some(true);
         assert!(DbmsManager::build_pg_url(&pg_cfg).ends_with("?sslmode=require"));
+    }
+
+    fn mk_import_job(id: &str, window_key: &str) -> (DbImportJobInfo, DbConnectionConfig, crate::dbms_import::DbImportRequest) {
+        let info = DbImportJobInfo {
+            id: id.to_string(),
+            window_key: window_key.to_string(),
+            connection_name: "conn".to_string(),
+            engine: "mariadb".to_string(),
+            database_name: "app_db".to_string(),
+            file_path: format!("C:/dumps/{}.sql", id),
+            file_name: format!("{}.sql", id),
+            mode: "sql".to_string(),
+            target_table: None,
+            status: "queued".to_string(),
+            bytes_read: 0,
+            total_bytes: 1024,
+            statements_done: 0,
+            statements_failed: 0,
+            rows_affected: 0,
+            elapsed_ms: 0,
+            rows_per_sec: 0,
+            percent: 0,
+            resume_offset: 0,
+            can_resume: false,
+            retry_attempt: 0,
+            max_retries: 5,
+            current_statement_secs: 0,
+            message: "Dalam antrian".to_string(),
+            error_log_path: String::new(),
+            started_at_ms: 0,
+            parallel_workers: 1,
+            run_start_bytes: 0,
+            run_start_elapsed_ms: 0,
+        };
+        let req = crate::dbms_import::DbImportRequest {
+            import_id: id.to_string(),
+            selected_db: Some("app_db".to_string()),
+            file_path: info.file_path.clone(),
+            start_offset: None,
+            disable_fk_checks: false,
+            on_error: Some("stop".to_string()),
+            mode: Some("sql".to_string()),
+            target_table: None,
+            csv_delimiter: None,
+            csv_has_header: None,
+            csv_batch_rows: None,
+            csv_empty_as_null: None,
+            bulk_load: Some(true),
+            parallel_workers: Some(1),
+        };
+        (info, cfg("mariadb"), req)
+    }
+
+    #[test]
+    fn import_queue_respects_concurrency_and_window_isolation() {
+        let mgr = DbmsManager::new();
+        mgr.set_import_window_limit("w1", 2);
+        mgr.set_import_window_limit("w2", 1);
+        mgr.enqueue_import_jobs(vec![
+            mk_import_job("a", "w1"),
+            mk_import_job("b", "w1"),
+            mk_import_job("c", "w1"),
+            mk_import_job("d", "w2"),
+        ]);
+
+        let c1 = mgr.claim_next_queued_import_jobs("w1");
+        assert_eq!(c1.iter().map(|j| j.0.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert!(mgr.claim_next_queued_import_jobs("w1").is_empty());
+
+        let c2 = mgr.claim_next_queued_import_jobs("w2");
+        assert_eq!(c2.iter().map(|j| j.0.id.as_str()).collect::<Vec<_>>(), vec!["d"]);
+
+        mgr.update_import_job_from_event(&crate::dbms_import::DbImportProgressEvent {
+            import_id: "a".to_string(),
+            status: "completed".to_string(),
+            bytes_read: 1024,
+            total_bytes: 1024,
+            statements_done: 10,
+            statements_failed: 0,
+            rows_affected: 500,
+            elapsed_ms: 100,
+            rows_per_sec: 5000,
+            percent: 100,
+            resume_offset: 0,
+            can_resume: false,
+            retry_attempt: 0,
+            max_retries: 5,
+            current_statement_secs: 0,
+            message: "Selesai".to_string(),
+            error_log_path: String::new(),
+        });
+
+        let c3 = mgr.claim_next_queued_import_jobs("w1");
+        assert_eq!(c3.iter().map(|j| j.0.id.as_str()).collect::<Vec<_>>(), vec!["c"]);
+
+        mgr.clear_finished_import_jobs();
+        let remaining_ids = mgr.list_import_jobs().into_iter().map(|j| j.id).collect::<Vec<_>>();
+        assert!(!remaining_ids.contains(&"a".to_string()));
+        assert!(remaining_ids.contains(&"c".to_string()));
+    }
+
+    #[test]
+    fn import_queue_stop_and_resume_lifecycle() {
+        let mgr = DbmsManager::new();
+        mgr.enqueue_import_jobs(vec![
+            mk_import_job("q1", "w1"),
+            mk_import_job("q2", "w1"),
+        ]);
+
+        let paused = mgr.stop_pending_import_job("q1", false).expect("queued job paused");
+        assert_eq!(paused.status, "paused");
+
+        let resumed = mgr.prepare_resume_import_job("q1").expect("paused job re-queued");
+        assert_eq!(resumed.status, "queued");
+
+        let (stopped, active) = mgr.stop_window_import_jobs("w1", true);
+        assert_eq!(stopped.len(), 2);
+        assert!(active.is_empty());
+        assert!(stopped.iter().all(|j| j.status == "cancelled"));
+    }
+
+    #[test]
+    fn import_queue_enforces_sqlite_limit_dedupes_and_preserves_resume_totals() {
+        let mgr = DbmsManager::new();
+        mgr.set_import_window_limit("ws", 4);
+        let (mut s1, _c, r1) = mk_import_job("s1", "ws");
+        let (mut s2, _c2, r2) = mk_import_job("s2", "ws");
+        let (mut s1_dup, _c3, r1_dup) = mk_import_job("s1_dup", "ws");
+        s1.engine = "sqlite".to_string();
+        s2.engine = "sqlite".to_string();
+        s1_dup.engine = "sqlite".to_string();
+        s1_dup.file_path = s1.file_path.clone();
+
+        let accepted = mgr.enqueue_import_jobs(vec![
+            (s1, cfg("sqlite"), r1),
+            (s2, cfg("sqlite"), r2),
+            (s1_dup, cfg("sqlite"), r1_dup),
+        ]);
+        assert_eq!(accepted, vec!["s1", "s2"]);
+
+        let claimed = mgr.claim_next_queued_import_jobs("ws");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].0.id, "s1");
+
+        let paused = mgr
+            .update_import_job_from_event(&crate::dbms_import::DbImportProgressEvent {
+                import_id: "s1".to_string(),
+                status: "paused".to_string(),
+                bytes_read: 500,
+                total_bytes: 1000,
+                statements_done: 5,
+                statements_failed: 1,
+                rows_affected: 120,
+                elapsed_ms: 4000,
+                rows_per_sec: 30,
+                percent: 50,
+                resume_offset: 500,
+                can_resume: true,
+                retry_attempt: 0,
+                max_retries: 5,
+                current_statement_secs: 0,
+                message: "Dijeda".to_string(),
+                error_log_path: String::new(),
+            })
+            .expect("updated event");
+        assert_eq!(paused.rows_affected, 120);
+
+        let resumed = mgr.prepare_resume_import_job("s1").expect("resume s1");
+        assert_eq!(resumed.run_start_bytes, 500);
+        assert_eq!(resumed.run_start_elapsed_ms, 4000);
+
+        let cont = mgr
+            .update_import_job_from_event(&crate::dbms_import::DbImportProgressEvent {
+                import_id: "s1".to_string(),
+                status: "running".to_string(),
+                bytes_read: 750,
+                total_bytes: 1000,
+                statements_done: 3,
+                statements_failed: 0,
+                rows_affected: 80,
+                elapsed_ms: 2000,
+                rows_per_sec: 40,
+                percent: 75,
+                resume_offset: 750,
+                can_resume: true,
+                retry_attempt: 0,
+                max_retries: 5,
+                current_statement_secs: 0,
+                message: "Berjalan".to_string(),
+                error_log_path: String::new(),
+            })
+            .expect("cumulative event");
+        assert_eq!(cont.rows_affected, 200);
+        assert_eq!(cont.statements_done, 8);
+        assert_eq!(cont.statements_failed, 1);
+        assert_eq!(cont.elapsed_ms, 6000);
+        assert_eq!(cont.percent, 75);
     }
 }

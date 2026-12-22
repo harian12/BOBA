@@ -2464,6 +2464,86 @@ pub fn dbms_get_dump_window_context(
 }
 
 #[tauri::command]
+pub async fn open_db_import_window(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    config: crate::dbms::DbConnectionConfig,
+    active_db: Option<String>,
+    tables: Vec<crate::dbms::DbTableMeta>,
+) -> Result<String, String> {
+    use tauri::Emitter;
+
+    let db_part = active_db
+        .as_deref()
+        .or(config.database.as_deref())
+        .unwrap_or("default");
+    let raw_key = format!("{}_{}", config.id, db_part);
+    let safe_key: String = raw_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let win_label = format!("dbimport-{}", safe_key);
+
+    let is_sqlite = config.engine.eq_ignore_ascii_case("sqlite");
+    let current_limit = if is_sqlite {
+        state.dbms_manager.set_import_window_limit(&safe_key, 1);
+        1
+    } else {
+        state.dbms_manager.get_import_window_limit(&safe_key)
+    };
+    let ctx = crate::dbms::DbImportWindowContext {
+        window_key: safe_key.clone(),
+        config: config.clone(),
+        active_db: active_db.clone(),
+        tables,
+        max_concurrent_files: current_limit,
+    };
+    state
+        .dbms_manager
+        .set_import_window_context(safe_key.clone(), ctx.clone());
+
+    if let Some(existing_win) = app_handle.get_webview_window(&win_label) {
+        let _ = app_handle.emit("dbms-import-window-context", &ctx);
+        let _ = existing_win.unminimize();
+        let _ = existing_win.set_focus();
+        return Ok(safe_key);
+    }
+
+    let url_str = format!("index.html?window=dbimport&key={}", safe_key);
+    let win_title = format!("BOBA Database Import - {} ({})", config.name, db_part);
+
+    tauri::WebviewWindowBuilder::new(
+        &app_handle,
+        &win_label,
+        tauri::WebviewUrl::App(url_str.into()),
+    )
+    .title(win_title)
+    .inner_size(1060.0, 740.0)
+    .min_inner_size(820.0, 580.0)
+    .resizable(true)
+    .decorations(false)
+    .shadow(true)
+    .build()
+    .map_err(|e| format!("Gagal membuka window Database Import: {}", e))?;
+
+    Ok(safe_key)
+}
+
+#[tauri::command]
+pub fn dbms_get_import_window_context(
+    state: State<'_, AppState>,
+    window_key: String,
+) -> Result<Option<crate::dbms::DbImportWindowContext>, String> {
+    Ok(state.dbms_manager.get_import_window_context(&window_key))
+}
+
+#[tauri::command]
 pub async fn dbms_dispatch_dump(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2606,6 +2686,121 @@ pub async fn dbms_start_dump(
         .await
 }
 
+fn import_event_from_info(info: &crate::dbms::DbImportJobInfo) -> crate::dbms_import::DbImportProgressEvent {
+    crate::dbms_import::DbImportProgressEvent {
+        import_id: info.id.clone(),
+        status: info.status.clone(),
+        bytes_read: info.bytes_read,
+        total_bytes: info.total_bytes,
+        statements_done: info.statements_done,
+        statements_failed: info.statements_failed,
+        rows_affected: info.rows_affected,
+        elapsed_ms: info.elapsed_ms,
+        rows_per_sec: info.rows_per_sec,
+        percent: info.percent,
+        resume_offset: info.resume_offset,
+        can_resume: info.can_resume,
+        retry_attempt: info.retry_attempt,
+        max_retries: info.max_retries,
+        current_statement_secs: info.current_statement_secs,
+        message: info.message.clone(),
+        error_log_path: info.error_log_path.clone(),
+    }
+}
+
+fn emit_import_job_event(app: &AppHandle, info: &crate::dbms::DbImportJobInfo) {
+    use tauri::Emitter;
+    let _ = app.emit("dbms-import-progress", import_event_from_info(info));
+}
+
+fn pump_import_queue(
+    app: AppHandle,
+    dbms_manager: Arc<DbmsManager>,
+    ssh_manager: Arc<SshManager>,
+    current_vault: Arc<Mutex<VaultData>>,
+    window_key: String,
+) {
+    use tauri::Emitter;
+
+    let claimed = dbms_manager.claim_next_queued_import_jobs(&window_key);
+    for (info, config, request) in claimed {
+        let import_id = request.import_id.clone();
+        let stop = match crate::dbms_import::register_import(&import_id) {
+            Ok(sig) => sig,
+            Err(err) => {
+                if let Some(updated) = dbms_manager.mark_import_job_error(&import_id, err) {
+                    emit_import_job_event(&app, &updated);
+                }
+                continue;
+            }
+        };
+
+        emit_import_job_event(&app, &info);
+
+        let app_for_resolver = app.clone();
+        let ssh_for_resolver = ssh_manager.clone();
+        let vault_for_resolver = current_vault.clone();
+        let cfg_for_resolver = config.clone();
+        let resolver: crate::dbms_dump::ConfigResolver = Arc::new(move |force_reconnect| {
+            let app_c = app_for_resolver.clone();
+            let ssh_c = ssh_for_resolver.clone();
+            let vault_c = vault_for_resolver.clone();
+            let cfg_c = cfg_for_resolver.clone();
+            Box::pin(async move {
+                resolve_db_config_with_tunnel_shared(&app_c, &ssh_c, &vault_c, cfg_c, force_reconnect)
+                    .await
+            })
+        });
+
+        let app_for_events = app.clone();
+        let dbms_for_events = dbms_manager.clone();
+        let cb: crate::dbms_import::ImportCallback = Arc::new(move |evt| {
+            let out = dbms_for_events
+                .update_import_job_from_event(&evt)
+                .unwrap_or(evt);
+            let _ = app_for_events.emit("dbms-import-progress", out);
+        });
+
+        let app_after = app.clone();
+        let dbms_after = dbms_manager.clone();
+        let ssh_after = ssh_manager.clone();
+        let vault_after = current_vault.clone();
+        let wk_after = window_key.clone();
+        tokio::spawn(async move {
+            let path_check = request.file_path.clone();
+            let exists = tokio::task::spawn_blocking(move || std::path::Path::new(&path_check).is_file())
+                .await
+                .unwrap_or(false);
+            if !exists {
+                crate::dbms_import::unregister_import(&import_id);
+                let msg = format!("File tidak ditemukan: {}", request.file_path);
+                if let Some(updated) = dbms_after.mark_import_job_error(&import_id, msg) {
+                    emit_import_job_event(&app_after, &updated);
+                }
+            } else {
+                crate::dbms_import::run_import(resolver, request, stop, cb).await;
+                crate::dbms_import::unregister_import(&import_id);
+            }
+            pump_import_queue(app_after, dbms_after, ssh_after, vault_after, wk_after);
+        });
+    }
+}
+
+fn make_import_window_key(config: &crate::dbms::DbConnectionConfig, active_db: Option<&str>) -> String {
+    let db_part = active_db.or(config.database.as_deref()).unwrap_or("default");
+    let raw_key = format!("{}_{}", config.id, db_part);
+    raw_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn dbms_import_start(
     app: AppHandle,
@@ -2615,10 +2810,80 @@ pub async fn dbms_import_start(
 ) -> Result<(), String> {
     use tauri::Emitter;
 
-    if !std::path::Path::new(&request.file_path).is_file() {
-        return Err(format!("File tidak ditemukan: {}", request.file_path));
+    let path_check = request.file_path.clone();
+    let total_bytes = tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path_check)
+            .map_err(|_| format!("File tidak ditemukan: {}", path_check))?;
+        if !meta.is_file() {
+            return Err(format!("Bukan file valid: {}", path_check));
+        }
+        Ok(meta.len())
+    })
+    .await
+    .map_err(|e| format!("Gagal memeriksa file: {}", e))??;
+
+    let window_key = make_import_window_key(&config, request.selected_db.as_deref());
+    let file_name = std::path::Path::new(&request.file_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| request.file_path.clone());
+    let db_name = request
+        .selected_db
+        .clone()
+        .or_else(|| config.database.clone())
+        .unwrap_or_else(|| "default".to_string());
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let info = crate::dbms::DbImportJobInfo {
+        id: request.import_id.clone(),
+        window_key: window_key.clone(),
+        connection_name: config.name.clone(),
+        engine: config.engine.clone(),
+        database_name: db_name,
+        file_path: request.file_path.clone(),
+        file_name,
+        mode: request.mode.clone().unwrap_or_else(|| "sql".to_string()),
+        target_table: request.target_table.clone(),
+        status: "running".to_string(),
+        bytes_read: request.start_offset.unwrap_or(0),
+        total_bytes,
+        statements_done: 0,
+        statements_failed: 0,
+        rows_affected: 0,
+        elapsed_ms: 0,
+        rows_per_sec: 0,
+        percent: 0,
+        resume_offset: request.start_offset.unwrap_or(0),
+        can_resume: false,
+        retry_attempt: 0,
+        max_retries: 5,
+        current_statement_secs: 0,
+        message: "Memulai import...".to_string(),
+        error_log_path: if request.on_error.as_deref() == Some("skip") {
+            format!("{}.import-errors.log", request.file_path)
+        } else {
+            String::new()
+        },
+        started_at_ms: now_ms,
+        parallel_workers: request.parallel_workers.unwrap_or(1).clamp(1, 4),
+        run_start_bytes: request.start_offset.unwrap_or(0),
+        run_start_elapsed_ms: 0,
+    };
+
+    let accepted = state
+        .dbms_manager
+        .enqueue_import_jobs(vec![(info.clone(), config.clone(), request.clone())]);
+    if accepted.is_empty() {
+        return Err("File ini sedang antri atau berjalan di database ini".to_string());
     }
-    let stop = crate::dbms_import::register_import(&request.import_id)?;
+
+    let stop = match crate::dbms_import::register_import(&request.import_id) {
+        Ok(s) => s,
+        Err(e) => {
+            state.dbms_manager.remove_import_job(&request.import_id);
+            return Err(e);
+        }
+    };
+    emit_import_job_event(&app, &info);
 
     let ssh_manager = state.ssh_manager.clone();
     let current_vault = state.current_vault.clone();
@@ -2636,8 +2901,12 @@ pub async fn dbms_import_start(
     });
 
     let app_for_events = app.clone();
+    let dbms_for_events = state.dbms_manager.clone();
     let cb: crate::dbms_import::ImportCallback = Arc::new(move |evt| {
-        let _ = app_for_events.emit("dbms-import-progress", evt);
+        let out = dbms_for_events
+            .update_import_job_from_event(&evt)
+            .unwrap_or(evt);
+        let _ = app_for_events.emit("dbms-import-progress", out);
     });
 
     let import_id = request.import_id.clone();
@@ -2645,6 +2914,231 @@ pub async fn dbms_import_start(
         crate::dbms_import::run_import(resolver, request, stop, cb).await;
         crate::dbms_import::unregister_import(&import_id);
     });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dbms_import_enqueue_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    window_key: String,
+    config: crate::dbms::DbConnectionConfig,
+    requests: Vec<crate::dbms_import::DbImportRequest>,
+    max_concurrent_files: Option<u8>,
+) -> Result<Vec<crate::dbms::DbImportJobInfo>, String> {
+    if requests.is_empty() {
+        return Err("Tidak ada file yang dipilih untuk diimport".to_string());
+    }
+    let is_sqlite = config.engine.eq_ignore_ascii_case("sqlite");
+    let limit = if is_sqlite {
+        1
+    } else {
+        max_concurrent_files.unwrap_or(1).clamp(1, 4) as usize
+    };
+    state.dbms_manager.set_import_window_limit(&window_key, limit);
+
+    let file_paths: Vec<String> = requests.iter().map(|r| r.file_path.clone()).collect();
+    let file_sizes = tokio::task::spawn_blocking(move || -> Result<Vec<u64>, String> {
+        let mut sizes = Vec::with_capacity(file_paths.len());
+        for p in file_paths {
+            let meta = std::fs::metadata(&p)
+                .map_err(|e| format!("File tidak dapat diakses '{}': {}", p, e))?;
+            if !meta.is_file() {
+                return Err(format!("Bukan file valid: {}", p));
+            }
+            sizes.push(meta.len());
+        }
+        Ok(sizes)
+    })
+    .await
+    .map_err(|e| format!("Gagal membaca metadata file: {}", e))??;
+
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let mut items = Vec::with_capacity(requests.len());
+    for (req, total_bytes) in requests.into_iter().zip(file_sizes.into_iter()) {
+        let file_name = std::path::Path::new(&req.file_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| req.file_path.clone());
+        let db_name = req
+            .selected_db
+            .clone()
+            .or_else(|| config.database.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let mode = req.mode.clone().unwrap_or_else(|| "sql".to_string());
+        let info = crate::dbms::DbImportJobInfo {
+            id: req.import_id.clone(),
+            window_key: window_key.clone(),
+            connection_name: config.name.clone(),
+            engine: config.engine.clone(),
+            database_name: db_name,
+            file_path: req.file_path.clone(),
+            file_name,
+            mode,
+            target_table: req.target_table.clone(),
+            status: "queued".to_string(),
+            bytes_read: req.start_offset.unwrap_or(0),
+            total_bytes,
+            statements_done: 0,
+            statements_failed: 0,
+            rows_affected: 0,
+            elapsed_ms: 0,
+            rows_per_sec: 0,
+            percent: 0,
+            resume_offset: req.start_offset.unwrap_or(0),
+            can_resume: false,
+            retry_attempt: 0,
+            max_retries: 5,
+            current_statement_secs: 0,
+            message: "Menunggu giliran di antrian...".to_string(),
+            error_log_path: if req.on_error.as_deref() == Some("skip") {
+                format!("{}.import-errors.log", req.file_path)
+            } else {
+                String::new()
+            },
+            started_at_ms: now_ms,
+            parallel_workers: if is_sqlite {
+                1
+            } else {
+                req.parallel_workers.unwrap_or(1).clamp(1, 4)
+            },
+            run_start_bytes: req.start_offset.unwrap_or(0),
+            run_start_elapsed_ms: 0,
+        };
+        items.push((info, config.clone(), req));
+    }
+
+    let enqueued_ids = state.dbms_manager.enqueue_import_jobs(items);
+    if enqueued_ids.is_empty() {
+        return Err("Semua file yang dipilih sedang antri atau berjalan di database ini.".to_string());
+    }
+
+    pump_import_queue(
+        app,
+        state.dbms_manager.clone(),
+        state.ssh_manager.clone(),
+        state.current_vault.clone(),
+        window_key,
+    );
+
+    let all_jobs = state.dbms_manager.list_import_jobs();
+    let result = all_jobs
+        .into_iter()
+        .filter(|j| enqueued_ids.contains(&j.id))
+        .collect();
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn dbms_import_set_concurrency(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    window_key: String,
+    max_concurrent_files: u8,
+) -> Result<(), String> {
+    let is_sqlite = state
+        .dbms_manager
+        .get_import_window_context(&window_key)
+        .map(|ctx| ctx.config.engine.eq_ignore_ascii_case("sqlite"))
+        .unwrap_or(false);
+    let clamped = if is_sqlite {
+        1
+    } else {
+        max_concurrent_files.clamp(1, 4) as usize
+    };
+    state.dbms_manager.set_import_window_limit(&window_key, clamped);
+    pump_import_queue(
+        app,
+        state.dbms_manager.clone(),
+        state.ssh_manager.clone(),
+        state.current_vault.clone(),
+        window_key,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dbms_import_resume(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    import_id: String,
+) -> Result<crate::dbms::DbImportJobInfo, String> {
+    let info = state.dbms_manager.prepare_resume_import_job(&import_id)?;
+    emit_import_job_event(&app, &info);
+    pump_import_queue(
+        app,
+        state.dbms_manager.clone(),
+        state.ssh_manager.clone(),
+        state.current_vault.clone(),
+        info.window_key.clone(),
+    );
+    Ok(state
+        .dbms_manager
+        .get_import_job_info(&import_id)
+        .unwrap_or(info))
+}
+
+#[tauri::command]
+pub async fn dbms_import_stop_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    window_key: String,
+    cancel: bool,
+) -> Result<usize, String> {
+    let (updated_queued, active_ids) = state
+        .dbms_manager
+        .stop_window_import_jobs(&window_key, cancel);
+    for info in &updated_queued {
+        emit_import_job_event(&app, info);
+    }
+    let mut count = updated_queued.len();
+    for id in active_ids {
+        if crate::dbms_import::stop_import(&id, cancel) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn dbms_import_scan_folder(
+    folder_path: String,
+) -> Result<Vec<crate::dbms_import::ScannedImportFile>, String> {
+    if !std::path::Path::new(&folder_path).is_dir() {
+        return Err(format!("Folder tidak ditemukan: {}", folder_path));
+    }
+    tokio::task::spawn_blocking(move || crate::dbms_import::scan_import_folder(&folder_path))
+        .await
+        .map_err(|e| format!("Gagal memindai folder import: {}", e))?
+}
+
+#[tauri::command]
+pub async fn dbms_import_inspect_files(
+    paths: Vec<String>,
+) -> Result<Vec<crate::dbms_import::ScannedImportFile>, String> {
+    tokio::task::spawn_blocking(move || crate::dbms_import::inspect_import_files(&paths))
+        .await
+        .map_err(|e| format!("Gagal membaca metadata file import: {}", e))
+}
+
+#[tauri::command]
+pub fn dbms_list_import_jobs(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::dbms::DbImportJobInfo>, String> {
+    Ok(state.dbms_manager.list_import_jobs())
+}
+
+#[tauri::command]
+pub fn dbms_remove_import_job(
+    state: State<'_, AppState>,
+    import_id: String,
+) -> Result<bool, String> {
+    Ok(state.dbms_manager.remove_import_job(&import_id))
+}
+
+#[tauri::command]
+pub fn dbms_clear_finished_import_jobs(state: State<'_, AppState>) -> Result<(), String> {
+    state.dbms_manager.clear_finished_import_jobs();
     Ok(())
 }
 
@@ -2664,7 +3158,16 @@ pub async fn dbms_import_preview_csv(
 }
 
 #[tauri::command]
-pub async fn dbms_import_stop(import_id: String, cancel: bool) -> Result<bool, String> {
+pub async fn dbms_import_stop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    import_id: String,
+    cancel: bool,
+) -> Result<bool, String> {
+    if let Some(updated) = state.dbms_manager.stop_pending_import_job(&import_id, cancel) {
+        emit_import_job_event(&app, &updated);
+        return Ok(true);
+    }
     Ok(crate::dbms_import::stop_import(&import_id, cancel))
 }
 

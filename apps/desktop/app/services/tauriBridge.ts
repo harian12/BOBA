@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbImportRequest, DbImportProgressEvent, CsvImportPreview, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
+import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbImportRequest, DbImportProgressEvent, DbImportWindowContext, DbImportJobInfo, ScannedImportFile, CsvImportPreview, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
 
 export const tauriBridge = {
   async getAppDataDir(): Promise<string> {
@@ -147,8 +147,79 @@ export const tauriBridge = {
     return await invoke('dbms_cancel_dump', { dumpId });
   },
 
+  async openDbImportWindow(
+    config: DbConnectionConfig,
+    activeDb: string | undefined,
+    tables: DbTableMeta[]
+  ): Promise<string> {
+    return await invoke('open_db_import_window', {
+      config,
+      activeDb: activeDb || null,
+      tables,
+    });
+  },
+
+  async dbmsGetImportWindowContext(windowKey: string): Promise<DbImportWindowContext | null> {
+    return await invoke('dbms_get_import_window_context', { windowKey });
+  },
+
+  onDbmsImportWindowContext(callback: (payload: DbImportWindowContext) => void): Promise<UnlistenFn> {
+    return listen('dbms-import-window-context', (event) => {
+      callback(event.payload as DbImportWindowContext);
+    });
+  },
+
   async dbmsImportStart(config: DbConnectionConfig, request: DbImportRequest): Promise<void> {
     return await invoke('dbms_import_start', { config, request });
+  },
+
+  async dbmsImportEnqueueBatch(
+    windowKey: string,
+    config: DbConnectionConfig,
+    requests: DbImportRequest[],
+    maxConcurrentFiles: number
+  ): Promise<DbImportJobInfo[]> {
+    return await invoke('dbms_import_enqueue_batch', {
+      windowKey,
+      config,
+      requests,
+      maxConcurrentFiles,
+    });
+  },
+
+  async dbmsImportSetConcurrency(windowKey: string, maxConcurrentFiles: number): Promise<void> {
+    return await invoke('dbms_import_set_concurrency', {
+      windowKey,
+      maxConcurrentFiles,
+    });
+  },
+
+  async dbmsImportResume(importId: string): Promise<DbImportJobInfo> {
+    return await invoke('dbms_import_resume', { importId });
+  },
+
+  async dbmsImportStopWindow(windowKey: string, cancel: boolean): Promise<number> {
+    return await invoke('dbms_import_stop_window', { windowKey, cancel });
+  },
+
+  async dbmsImportScanFolder(folderPath: string): Promise<ScannedImportFile[]> {
+    return await invoke('dbms_import_scan_folder', { folderPath });
+  },
+
+  async dbmsImportInspectFiles(paths: string[]): Promise<ScannedImportFile[]> {
+    return await invoke('dbms_import_inspect_files', { paths });
+  },
+
+  async dbmsListImportJobs(): Promise<DbImportJobInfo[]> {
+    return await invoke('dbms_list_import_jobs');
+  },
+
+  async dbmsRemoveImportJob(importId: string): Promise<boolean> {
+    return await invoke('dbms_remove_import_job', { importId });
+  },
+
+  async dbmsClearFinishedImportJobs(): Promise<void> {
+    return await invoke('dbms_clear_finished_import_jobs');
   },
 
   async dbmsImportPreviewCsv(filePath: string, delimiter?: string): Promise<CsvImportPreview> {

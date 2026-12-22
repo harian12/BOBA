@@ -194,7 +194,63 @@ export interface LogFileContent {
   exists: boolean;
 }
 
-export type DbImportStatus = 'running' | 'reconnecting' | 'paused' | 'cancelled' | 'completed' | 'error';
+export type DbImportStatus =
+  | 'queued'
+  | 'running'
+  | 'reconnecting'
+  | 'paused'
+  | 'cancelled'
+  | 'completed'
+  | 'error';
+
+export interface DbImportWindowContext {
+  windowKey: string;
+  config: DbConnectionConfig;
+  activeDb?: string | null;
+  tables: DbTableMeta[];
+  maxConcurrentFiles: number;
+}
+
+export interface ScannedImportFile {
+  path: string;
+  name: string;
+  size: number;
+  kind: 'sql' | 'csv';
+  isGzip: boolean;
+  inferredTable: string;
+}
+
+export interface DbImportJobInfo {
+  id: string;
+  windowKey: string;
+  connectionName: string;
+  engine: string;
+  databaseName: string;
+  filePath: string;
+  fileName: string;
+  mode: 'sql' | 'csv' | string;
+  targetTable?: string | null;
+  status: DbImportStatus;
+  bytesRead: number;
+  totalBytes: number;
+  statementsDone: number;
+  statementsFailed: number;
+  rowsAffected: number;
+  elapsedMs: number;
+  rowsPerSec: number;
+  percent: number;
+  resumeOffset: number;
+  canResume: boolean;
+  retryAttempt: number;
+  maxRetries: number;
+  currentStatementSecs: number;
+  message: string;
+  errorLogPath: string;
+  startedAtMs: number;
+  parallelWorkers: number;
+  runStartBytes?: number;
+  runStartElapsedMs?: number;
+}
 
 export interface DbImportRequest {
   importId: string;

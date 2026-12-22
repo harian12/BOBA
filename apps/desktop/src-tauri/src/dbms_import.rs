@@ -108,6 +108,18 @@ pub struct CsvPreview {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct ScannedImportFile {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    /// "sql" or "csv"
+    pub kind: String,
+    pub is_gzip: bool,
+    pub inferred_table: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct DbImportProgressEvent {
     pub import_id: String,
     /// running | reconnecting | paused | cancelled | completed | error
@@ -168,6 +180,106 @@ pub fn stop_import(import_id: &str, cancel: bool) -> bool {
     } else {
         false
     }
+}
+
+/// Classify a filename as an importable SQL/CSV file and derive a default table name.
+pub fn classify_import_file_name(name: &str) -> Option<(&'static str, bool, String)> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".import-errors.log")
+        || lower.ends_with(".checkpoint")
+        || lower.ends_with(".json")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".part")
+    {
+        return None;
+    }
+    let (kind, is_gzip, strip_len) = if lower.ends_with(".sql.gz") {
+        ("sql", true, 7)
+    } else if lower.ends_with(".sql") {
+        ("sql", false, 4)
+    } else if lower.ends_with(".csv.gz") {
+        ("csv", true, 7)
+    } else if lower.ends_with(".csv") {
+        ("csv", false, 4)
+    } else {
+        return None;
+    };
+    let stem_len = name.len().saturating_sub(strip_len);
+    let stem = name[..stem_len].trim();
+    let inferred = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    Some((kind, is_gzip, inferred))
+}
+
+/// Scan a directory (non-recursive) for `.sql`, `.sql.gz`, `.csv`, and `.csv.gz` files.
+pub fn scan_import_folder(folder_path: &str) -> Result<Vec<ScannedImportFile>, String> {
+    let entries = std::fs::read_dir(folder_path)
+        .map_err(|e| format!("Gagal membaca folder '{}': {}", folder_path, e))?;
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name_os) = path.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy().to_string();
+        let Some((kind, is_gzip, inferred_table)) = classify_import_file_name(&name) else {
+            continue;
+        };
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        files.push(ScannedImportFile {
+            path: path.to_string_lossy().to_string(),
+            name,
+            size,
+            kind: kind.to_string(),
+            is_gzip,
+            inferred_table,
+        });
+    }
+    files.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    Ok(files)
+}
+
+/// Inspect explicit file paths for SQL/CSV import metadata (size, kind, gzip, inferred table).
+pub fn inspect_import_files(paths: &[String]) -> Vec<ScannedImportFile> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let path = std::path::Path::new(p);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name_os) = path.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy().to_string();
+        let Some((kind, is_gzip, inferred_table)) = classify_import_file_name(&name) else {
+            continue;
+        };
+        out.push(ScannedImportFile {
+            path: p.clone(),
+            name,
+            size: meta.len(),
+            kind: kind.to_string(),
+            is_gzip,
+            inferred_table,
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -4418,5 +4530,38 @@ mod tests {
         assert!(!is_insert_like("UPDATE t SET a=1"));
         assert!(!is_insert_like("/* comment */ SET @x=1"));
         assert!(is_insert_like("/* comment */ INSERT INTO t VALUES (1)"));
+    }
+
+    #[test]
+    fn scan_import_folder_filters_and_sorts_dump_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "boba_scan_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("02_users.sql.gz"), b"abc").unwrap();
+        std::fs::write(dir.join("01_schema.sql"), b"SELECT 1;").unwrap();
+        std::fs::write(dir.join("orders-raw.csv"), b"a,b\n1,2\n").unwrap();
+        std::fs::write(dir.join("orders.csv.gz"), b"z").unwrap();
+        std::fs::write(dir.join("dump.checkpoint.json"), b"{}").unwrap();
+        std::fs::write(dir.join("bad.sql.import-errors.log"), b"err").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"skip").unwrap();
+
+        let scanned = scan_import_folder(dir.to_str().unwrap()).unwrap();
+        let names = scanned.iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["01_schema.sql", "02_users.sql.gz", "orders-raw.csv", "orders.csv.gz"]
+        );
+        assert_eq!(scanned[0].kind, "sql");
+        assert!(!scanned[0].is_gzip);
+        assert_eq!(scanned[1].kind, "sql");
+        assert!(scanned[1].is_gzip);
+        assert_eq!(scanned[2].kind, "csv");
+        assert_eq!(scanned[2].inferred_table, "orders_raw");
+        assert_eq!(scanned[3].inferred_table, "orders");
+        assert!(scanned[3].is_gzip);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
