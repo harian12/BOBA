@@ -516,6 +516,14 @@
               :style="{ width: `${windowOverallPercent}%` }"
             ></div>
           </div>
+          <div class="flex items-center justify-between text-[10px] font-mono text-slate-400">
+            <span>
+              Total Baris: <strong class="text-emerald-300">{{ formatNumber(windowTotalRows) }}</strong>
+            </span>
+            <span title="Total waktu proses aktual (interval paralel digabung, jeda antar-batch tidak dihitung)">
+              Total Waktu: <strong class="text-amber-300">{{ formatDuration(windowTotalElapsedMs) }}</strong>
+            </span>
+          </div>
           <div v-if="windowActiveOrQueuedCount > 0" class="flex items-center space-x-2 pt-1">
             <button
               type="button"
@@ -534,6 +542,65 @@
           </div>
         </div>
 
+        <!-- Tabs: Proses vs Selesai -->
+        <div
+          v-if="windowJobs.length > 0"
+          class="grid grid-cols-2 gap-1 p-1 bg-boba-950 border border-boba-800 rounded-lg shrink-0"
+          role="tablist"
+          aria-label="Filter status job import"
+        >
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="jobFilterTab === 'active'"
+            @click="jobFilterTab = 'active'"
+            :class="[
+              'py-1.5 px-2 rounded-md text-[11px] font-medium transition flex items-center justify-center space-x-1.5',
+              jobFilterTab === 'active'
+                ? 'bg-sky-600 text-white font-semibold shadow'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-boba-900'
+            ]"
+          >
+            <Icon icon="lucide:loader-2" :class="['w-3 h-3', windowRunningCount > 0 ? 'animate-spin' : '']" />
+            <span>Proses</span>
+            <span
+              :class="[
+                'px-1.5 py-0.2 rounded-full text-[9px] font-mono font-bold',
+                jobFilterTab === 'active'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-boba-800 text-slate-300'
+              ]"
+            >
+              {{ activeWindowJobs.length }}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="jobFilterTab === 'completed'"
+            @click="jobFilterTab = 'completed'"
+            :class="[
+              'py-1.5 px-2 rounded-md text-[11px] font-medium transition flex items-center justify-center space-x-1.5',
+              jobFilterTab === 'completed'
+                ? 'bg-emerald-600 text-white font-semibold shadow'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-boba-900'
+            ]"
+          >
+            <Icon icon="lucide:check-circle-2" class="w-3 h-3" />
+            <span>Selesai</span>
+            <span
+              :class="[
+                'px-1.5 py-0.2 rounded-full text-[9px] font-mono font-bold',
+                jobFilterTab === 'completed'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-boba-800 text-emerald-300'
+              ]"
+            >
+              {{ completedWindowJobs.length }}
+            </span>
+          </button>
+        </div>
+
         <!-- Job Cards List -->
         <div class="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1">
           <div v-if="windowJobs.length === 0" class="h-full flex flex-col items-center justify-center text-slate-500 text-center p-6 space-y-1.5">
@@ -545,7 +612,36 @@
           </div>
 
           <div
-            v-for="job in windowJobs"
+            v-else-if="displayedWindowJobs.length === 0 && jobFilterTab === 'active'"
+            class="h-full flex flex-col items-center justify-center text-slate-400 text-center p-6 space-y-2"
+          >
+            <Icon icon="lucide:check-circle-2" class="w-7 h-7 text-emerald-400" />
+            <p class="text-xs font-semibold text-slate-200">Semua antrian import selesai</p>
+            <p class="text-[11px] text-slate-400">
+              Tidak ada file yang sedang diproses atau menunggu.
+            </p>
+            <button
+              type="button"
+              @click="jobFilterTab = 'completed'"
+              class="px-3 py-1 rounded-md bg-emerald-950/70 hover:bg-emerald-700 border border-emerald-500/40 text-emerald-200 hover:text-white text-[11px] font-medium transition"
+            >
+              Lihat {{ completedWindowJobs.length }} Selesai
+            </button>
+          </div>
+
+          <div
+            v-else-if="displayedWindowJobs.length === 0 && jobFilterTab === 'completed'"
+            class="h-full flex flex-col items-center justify-center text-slate-500 text-center p-6 space-y-1.5"
+          >
+            <Icon icon="lucide:clock" class="w-7 h-7 text-slate-600" />
+            <p class="text-xs font-medium text-slate-400">Belum ada import yang selesai</p>
+            <p class="text-[11px] leading-relaxed">
+              File yang sudah 100% berhasil diimport akan otomatis pindah ke tab ini.
+            </p>
+          </div>
+
+          <div
+            v-for="job in displayedWindowJobs"
             :key="job.id"
             class="p-3 bg-boba-950/80 border border-boba-800 rounded-lg space-y-2 text-xs"
           >
@@ -788,7 +884,41 @@ function tableExists(name: string): boolean {
   return n.length > 0 && tableNameSet.value.has(n);
 }
 
+const jobFilterTab = ref<'active' | 'completed'>('active');
+
+function jobSortRank(status: DbImportJobInfo['status']): number {
+  switch (status) {
+    case 'running':
+      return 0;
+    case 'reconnecting':
+      return 1;
+    case 'paused':
+      return 2;
+    case 'error':
+      return 3;
+    case 'queued':
+      return 4;
+    case 'cancelled':
+      return 5;
+    case 'completed':
+      return 6;
+    default:
+      return 7;
+  }
+}
+
 const windowJobs = computed(() => importStore.jobsForWindow(props.windowKey));
+const activeWindowJobs = computed(() =>
+  windowJobs.value
+    .filter(j => j.status !== 'completed')
+    .sort((a, b) => jobSortRank(a.status) - jobSortRank(b.status))
+);
+const completedWindowJobs = computed(() =>
+  windowJobs.value.filter(j => j.status === 'completed')
+);
+const displayedWindowJobs = computed(() =>
+  jobFilterTab.value === 'active' ? activeWindowJobs.value : completedWindowJobs.value
+);
 const windowRunningCount = computed(
   () => windowJobs.value.filter(j => j.status === 'running' || j.status === 'reconnecting').length
 );
@@ -819,6 +949,38 @@ const windowBytesRead = computed(() =>
 const windowTotalBytes = computed(() =>
   windowJobs.value.reduce((acc, j) => acc + (j.totalBytes || 0), 0)
 );
+const windowTotalRows = computed(() =>
+  windowJobs.value.reduce((acc, j) => acc + (j.rowsAffected || 0), 0)
+);
+const windowTotalElapsedMs = computed(() => {
+  const intervals: Array<[number, number]> = [];
+  let fallbackSum = 0;
+  for (const j of windowJobs.value) {
+    const dur = j.elapsedMs || 0;
+    if (dur <= 0) continue;
+    if (j.startedAtMs && j.startedAtMs > 0) {
+      intervals.push([j.startedAtMs, j.startedAtMs + dur]);
+    } else {
+      fallbackSum += dur;
+    }
+  }
+  if (intervals.length === 0) return fallbackSum;
+  intervals.sort((a, b) => a[0] - b[0]);
+  let mergedTotal = 0;
+  let [curStart, curEnd] = intervals[0]!;
+  for (let i = 1; i < intervals.length; i++) {
+    const [s, e] = intervals[i]!;
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      mergedTotal += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  mergedTotal += curEnd - curStart;
+  return mergedTotal + fallbackSum;
+});
 const windowOverallPercent = computed(() => {
   if (windowJobs.value.length === 0) return 0;
   if (windowTotalBytes.value > 0) {

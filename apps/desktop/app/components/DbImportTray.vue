@@ -126,12 +126,15 @@
         </div>
       </div>
 
-      <!-- Job List -->
+      <!-- Job List (Active/Pending first, Completed at bottom) -->
       <div class="max-h-72 overflow-y-auto divide-y divide-boba-800/80">
         <div
-          v-for="job in importStore.jobs"
+          v-for="job in sortedTrayJobs"
           :key="job.id"
-          class="p-3 space-y-2 hover:bg-boba-950/30 transition text-xs"
+          :class="[
+            'p-3 space-y-2 hover:bg-boba-950/30 transition text-xs',
+            job.status === 'completed' ? 'opacity-75' : ''
+          ]"
         >
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1">
@@ -237,6 +240,31 @@ const logViewerStore = useLogViewerStore();
 
 const hasErrorJob = computed(() =>
   importStore.jobs.some(j => j.status === 'error' || j.statementsFailed > 0)
+);
+
+function traySortRank(status: string): number {
+  switch (status) {
+    case 'running':
+      return 0;
+    case 'reconnecting':
+      return 1;
+    case 'paused':
+      return 2;
+    case 'error':
+      return 3;
+    case 'queued':
+      return 4;
+    case 'cancelled':
+      return 5;
+    case 'completed':
+      return 6;
+    default:
+      return 7;
+  }
+}
+
+const sortedTrayJobs = computed(() =>
+  [...importStore.jobs].sort((a, b) => traySortRank(a.status) - traySortRank(b.status))
 );
 
 function openImportLogs() {

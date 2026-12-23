@@ -96,6 +96,14 @@
                 <span>1 File SQL Gabungan</span>
               </button>
             </div>
+            <div class="text-[10px] text-slate-400 px-1">
+              <span v-if="fileSplitMode === 'per_table'" class="text-sky-300 font-medium">
+                Tiap tabel ditulis paralel ke <code class="text-sky-200 font-mono">&lt;db&gt;_&lt;tabel&gt;.sql</code><template v-if="compressGzip"> lalu dikemas jadi 1 arsip <code class="text-emerald-300 font-mono">&lt;db&gt;_dump.tar.gz</code></template>.
+              </span>
+              <span v-else>
+                Semua tabel terpilih di-stream ke 1 file <code class="text-slate-300 font-mono">.{{ compressGzip ? 'sql.gz' : 'sql' }}</code>.
+              </span>
+            </div>
           </div>
 
           <!-- Lokasi Output + Deteksi Checkpoint Otomatis -->
@@ -217,7 +225,7 @@
                 type="checkbox"
                 class="rounded border-boba-700 bg-boba-900 text-emerald-500 focus:ring-0"
               />
-              <span>Kompresi Gzip (<code class="text-emerald-300">.sql.gz</code>)</span>
+              <span>Kompresi Gzip (<code class="text-emerald-300">{{ fileSplitMode === 'per_table' ? '.tar.gz' : '.sql.gz' }}</code>)</span>
             </label>
             <div class="flex items-center justify-between bg-boba-950/60 px-2.5 py-1.5 rounded-lg border border-boba-800/80">
               <span class="text-slate-300 flex items-center space-x-1.5">

@@ -1531,6 +1531,45 @@ pub async fn read_log_file_tail(
 }
 
 #[tauri::command]
+pub fn clear_log_file(path: Option<String>) -> Result<(), String> {
+    let default_path = get_app_log_path()?;
+    let trimmed = path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let is_default_log = match trimmed {
+        None => true,
+        Some(custom) => custom.eq_ignore_ascii_case(&default_path),
+    };
+
+    if is_default_log {
+        let log_path = std::path::PathBuf::from(&default_path);
+        let backup = log_path.with_extension("log.1");
+        for target in [log_path, backup] {
+            if let Err(e) = std::fs::remove_file(&target) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("Gagal menghapus log '{}': {}", target.display(), e));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let custom = trimmed.unwrap();
+    if !custom.to_ascii_lowercase().ends_with(".import-errors.log") {
+        return Err(
+            "Hanya file log aplikasi (boba.log) atau log error import (.import-errors.log) yang dapat dihapus."
+                .to_string(),
+        );
+    }
+
+    if let Err(e) = std::fs::remove_file(custom) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Gagal menghapus log error import '{}': {}", custom, e));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn fetch_ai_models(endpoint: String, api_key: Option<String>) -> Result<Vec<String>, String> {
     use base64::Engine;
 

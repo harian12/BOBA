@@ -125,6 +125,7 @@ pub fn run() {
             commands::open_log_file,
             commands::read_recent_logs,
             commands::read_log_file_tail,
+            commands::clear_log_file,
             commands::fetch_ai_models,
             commands::detect_local_ai_providers,
             commands::ai_http_stream,

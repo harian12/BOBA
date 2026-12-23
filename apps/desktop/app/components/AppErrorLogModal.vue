@@ -123,6 +123,16 @@
         <div class="flex items-center space-x-2">
           <button
             type="button"
+            @click="clearLogs"
+            :disabled="!exists || clearing"
+            class="px-3 py-1.5 bg-rose-950/70 hover:bg-rose-600 border border-rose-500/40 text-rose-200 hover:text-white rounded-lg text-[11px] font-medium flex items-center space-x-1.5 transition disabled:opacity-40"
+            :title="logStore.filePath ? 'Hapus file log error import ini' : 'Hapus boba.log dan backup boba.log.1'"
+          >
+            <Icon :icon="clearing ? 'lucide:loader-2' : 'lucide:trash-2'" :class="['w-3.5 h-3.5', clearing ? 'animate-spin' : '']" />
+            <span>{{ clearing ? 'Menghapus...' : 'Hapus Log' }}</span>
+          </button>
+          <button
+            type="button"
             @click="copyLogs"
             :disabled="filteredLines.length === 0"
             class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 border border-boba-700 text-slate-200 rounded-lg text-[11px] font-medium flex items-center space-x-1.5 transition disabled:opacity-40"
@@ -163,6 +173,7 @@ const logStore = useLogViewerStore();
 const dialogStore = useDialogStore();
 
 const loading = ref(false);
+const clearing = ref(false);
 const loadError = ref('');
 const logPath = ref('');
 const rawContent = ref('');
@@ -270,6 +281,36 @@ async function loadLogs() {
     loadError.value = `Gagal membaca log: ${err?.message || err}`;
   } finally {
     loading.value = false;
+  }
+}
+
+async function clearLogs() {
+  if (clearing.value || !exists.value) return;
+  const isImportLog = Boolean(logStore.filePath);
+  const ok = await dialogStore.confirm({
+    title: isImportLog ? 'Hapus file log error import?' : 'Hapus semua log aplikasi?',
+    description: isImportLog
+      ? 'File log error import ini akan dihapus permanen dari disk.'
+      : 'File boba.log dan backup boba.log.1 akan dihapus permanen dari disk.',
+    confirmText: 'Ya, hapus',
+    cancelText: 'Batal',
+    isDestructive: true,
+  });
+  if (!ok) return;
+
+  clearing.value = true;
+  try {
+    await tauriBridge.clearLogFile(logStore.filePath);
+    dialogStore.showToast(
+      isImportLog ? 'Log error import berhasil dihapus' : 'Log aplikasi berhasil dihapus',
+      'success',
+      2500
+    );
+    await loadLogs();
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal menghapus log: ${err?.message || err}`, 'error', 3500);
+  } finally {
+    clearing.value = false;
   }
 }
 

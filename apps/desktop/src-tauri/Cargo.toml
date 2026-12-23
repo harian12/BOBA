@@ -1,6 +1,6 @@
 [package]
 name = "boba-desktop"
-version = "0.2.57"
+version = "0.2.58"
 description = "BOBA - Remote Terminal & SFTP Suite with Multi-Device Sync"
 authors = ["BOBA Team"]
 edition = "2021"

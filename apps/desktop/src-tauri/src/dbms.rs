@@ -936,6 +936,14 @@ async fn fetch_sqlite_metadata(
     sqlx::query_as(SQLITE_SCHEMA_QUERY).fetch_all(pool).await
 }
 
+fn cleanup_import_error_log_file(path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".import-errors.log") {
+        return;
+    }
+    let _ = std::fs::remove_file(trimmed);
+}
+
 impl DbmsManager {
     pub fn new() -> Self {
         Self {
@@ -1246,26 +1254,62 @@ impl DbmsManager {
     }
 
     pub fn remove_import_job(&self, import_id: &str) -> bool {
-        let mut guard = self.import_jobs.lock();
-        if let Some(pos) = guard.iter().position(|j| j.info.id == import_id) {
-            let status = guard[pos].info.status.as_str();
-            if matches!(status, "running" | "reconnecting") {
-                crate::dbms_import::stop_import(import_id, true);
+        let removed_log: Option<String>;
+        let removed = {
+            let mut guard = self.import_jobs.lock();
+            if let Some(pos) = guard.iter().position(|j| j.info.id == import_id) {
+                let status = guard[pos].info.status.as_str();
+                if matches!(status, "running" | "reconnecting") {
+                    crate::dbms_import::stop_import(import_id, true);
+                }
+                let job = guard.remove(pos);
+                let log_p = job.info.error_log_path;
+                let still_used = !log_p.is_empty()
+                    && guard.iter().any(|other| other.info.error_log_path == log_p);
+                removed_log = if !log_p.is_empty() && !still_used {
+                    Some(log_p)
+                } else {
+                    None
+                };
+                true
+            } else {
+                removed_log = None;
+                false
             }
-            guard.remove(pos);
-            true
-        } else {
-            false
+        };
+        if let Some(log_p) = removed_log {
+            cleanup_import_error_log_file(&log_p);
         }
+        removed
     }
 
     pub fn clear_finished_import_jobs(&self) {
-        self.import_jobs.lock().retain(|j| {
-            matches!(
-                j.info.status.as_str(),
-                "queued" | "running" | "reconnecting" | "paused"
-            )
-        });
+        let logs_to_clean: Vec<String> = {
+            let mut guard = self.import_jobs.lock();
+            let mut removed_logs = Vec::new();
+            guard.retain(|j| {
+                let keep = matches!(
+                    j.info.status.as_str(),
+                    "queued" | "running" | "reconnecting" | "paused"
+                );
+                if !keep && !j.info.error_log_path.is_empty() {
+                    removed_logs.push(j.info.error_log_path.clone());
+                }
+                keep
+            });
+            let active_logs: std::collections::HashSet<&str> = guard
+                .iter()
+                .map(|j| j.info.error_log_path.as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            removed_logs
+                .into_iter()
+                .filter(|p| !active_logs.contains(p.as_str()))
+                .collect()
+        };
+        for log_p in logs_to_clean {
+            cleanup_import_error_log_file(&log_p);
+        }
     }
 
     pub fn set_dump_window_context(&self, key: String, ctx: DbDumpWindowContext) {

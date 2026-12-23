@@ -643,6 +643,12 @@ export const tauriBridge = {
     });
   },
 
+  async clearLogFile(path?: string | null): Promise<void> {
+    return await invoke('clear_log_file', {
+      path: path || null,
+    });
+  },
+
   async fetchAiModels(endpoint: string, apiKey?: string): Promise<string[]> {
     return await invoke('fetch_ai_models', { endpoint, apiKey: apiKey || null });
   },
