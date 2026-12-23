@@ -84,7 +84,7 @@ export const useDbImportQueueStore = defineStore('dbImportQueue', () => {
   }
 
   function jobsForWindow(windowKey: string): DbImportJobInfo[] {
-    if (!windowKey) return jobs.value;
+    if (!windowKey) return [];
     return jobs.value.filter(j => j.windowKey === windowKey);
   }
 
@@ -358,6 +358,22 @@ export const useDbImportQueueStore = defineStore('dbImportQueue', () => {
     }
   }
 
+  async function clearFinishedJobsInWindow(windowKey: string) {
+    const targets = jobsForWindow(windowKey).filter(
+      j => j.status === 'completed' || j.status === 'cancelled' || j.status === 'error'
+    );
+    if (targets.length === 0) return;
+    await Promise.all(targets.map(j => tauriBridge.dbmsRemoveImportJob(j.id)));
+    const targetIds = new Set(targets.map(j => j.id));
+    jobs.value = jobs.value.filter(j => !targetIds.has(j.id));
+    for (const id of targetIds) {
+      lastSeenStatus.delete(id);
+    }
+    if (jobs.value.length === 0) {
+      isTrayVisible.value = false;
+    }
+  }
+
   function showTray(expand = true) {
     void ensureListener();
     isTrayVisible.value = true;
@@ -403,6 +419,7 @@ export const useDbImportQueueStore = defineStore('dbImportQueue', () => {
     cancelAllInWindow,
     removeJob,
     clearFinishedJobs,
+    clearFinishedJobsInWindow,
     showTray,
     closeOrMinimizeTray,
   };

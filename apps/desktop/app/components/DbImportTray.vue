@@ -126,8 +126,57 @@
         </div>
       </div>
 
+      <!-- Scope Filter (when viewing a DBMS tab) -->
+      <div
+        v-if="activeConnectionId"
+        class="px-3 py-1.5 bg-boba-950/60 border-b border-boba-800/80 flex items-center justify-between gap-2 text-[10px]"
+      >
+        <span class="text-slate-400 truncate">
+          Koneksi: <strong class="text-slate-200">{{ activeConnectionName }}</strong>
+        </span>
+        <div class="flex items-center space-x-1 bg-boba-900 p-0.5 rounded border border-boba-800 shrink-0">
+          <button
+            type="button"
+            @click="scopeFilter = 'current'"
+            :class="[
+              'px-1.5 py-0.5 rounded font-medium transition',
+              scopeFilter === 'current'
+                ? 'bg-sky-600 text-white'
+                : 'text-slate-400 hover:text-slate-200'
+            ]"
+          >
+            Koneksi Ini ({{ currentConnJobsCount }})
+          </button>
+          <button
+            type="button"
+            @click="scopeFilter = 'all'"
+            :class="[
+              'px-1.5 py-0.5 rounded font-medium transition',
+              scopeFilter === 'all'
+                ? 'bg-sky-600 text-white'
+                : 'text-slate-400 hover:text-slate-200'
+            ]"
+          >
+            Semua ({{ importStore.jobs.length }})
+          </button>
+        </div>
+      </div>
+
       <!-- Job List (Active/Pending first, Completed at bottom) -->
       <div class="max-h-72 overflow-y-auto divide-y divide-boba-800/80">
+        <div
+          v-if="sortedTrayJobs.length === 0"
+          class="p-4 text-center text-[11px] text-slate-400 space-y-1.5"
+        >
+          <p>Tidak ada proses import untuk koneksi <strong class="text-slate-200">{{ activeConnectionName }}</strong>.</p>
+          <button
+            type="button"
+            @click="scopeFilter = 'all'"
+            class="text-[10px] text-sky-400 hover:text-sky-300 underline"
+          >
+            Tampilkan {{ importStore.jobs.length }} job dari koneksi lain
+          </button>
+        </div>
         <div
           v-for="job in sortedTrayJobs"
           :key="job.id"
@@ -146,8 +195,16 @@
                   {{ job.fileName }}
                 </span>
               </div>
-              <div class="text-[10px] text-slate-400 truncate mt-0.5" :title="job.message">
-                {{ job.databaseName }} • {{ job.message }}
+              <div class="flex items-center space-x-1.5 mt-0.5 min-w-0">
+                <span
+                  class="px-1.5 py-0.2 rounded bg-boba-800 border border-boba-700 text-sky-300 text-[9px] font-mono truncate max-w-[165px] shrink-0"
+                  :title="`${job.connectionName} / ${job.databaseName}`"
+                >
+                  {{ job.connectionName }} • {{ job.databaseName }}
+                </span>
+                <span class="text-[10px] text-slate-400 truncate" :title="job.message">
+                  {{ job.message }}
+                </span>
               </div>
             </div>
 
@@ -227,16 +284,43 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted } from 'vue';
+import { ref, computed, onMounted } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useDbImportQueueStore } from '../stores/dbImportQueueStore.js';
 import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
+import { useSessionStore } from '../stores/sessionStore.js';
 import { formatDuration } from '../utils/formatDuration.js';
 
 const importStore = useDbImportQueueStore();
 const dumpStore = useDbDumpQueueStore();
 const logViewerStore = useLogViewerStore();
+const sessionStore = useSessionStore();
+
+const scopeFilter = ref<'all' | 'current'>('all');
+
+const activeConnectionId = computed(() => {
+  const tab = sessionStore.activeTab;
+  if (tab?.type !== 'dbms' || !tab.dbConnection?.id) return '';
+  return tab.dbConnection.id;
+});
+
+const activeConnectionName = computed(() => {
+  const tab = sessionStore.activeTab;
+  if (tab?.type !== 'dbms' || !tab.dbConnection) return '';
+  return tab.dbConnection.name || tab.dbConnection.host || tab.dbConnection.id;
+});
+
+const activeConnPrefix = computed(() => {
+  if (!activeConnectionId.value) return '';
+  const safeId = activeConnectionId.value.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${safeId}_`;
+});
+
+const currentConnJobsCount = computed(() => {
+  if (!activeConnPrefix.value) return 0;
+  return importStore.jobs.filter(j => j.windowKey.startsWith(activeConnPrefix.value)).length;
+});
 
 const hasErrorJob = computed(() =>
   importStore.jobs.some(j => j.status === 'error' || j.statementsFailed > 0)
@@ -263,9 +347,13 @@ function traySortRank(status: string): number {
   }
 }
 
-const sortedTrayJobs = computed(() =>
-  [...importStore.jobs].sort((a, b) => traySortRank(a.status) - traySortRank(b.status))
-);
+const sortedTrayJobs = computed(() => {
+  const base =
+    scopeFilter.value === 'current' && activeConnPrefix.value
+      ? importStore.jobs.filter(j => j.windowKey.startsWith(activeConnPrefix.value))
+      : importStore.jobs;
+  return [...base].sort((a, b) => traySortRank(a.status) - traySortRank(b.status));
+});
 
 function openImportLogs() {
   logViewerStore.open({

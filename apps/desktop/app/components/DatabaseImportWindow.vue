@@ -494,8 +494,9 @@
             <button
               v-if="windowFinishedCount > 0"
               type="button"
-              @click="importStore.clearFinishedJobs()"
+              @click="importStore.clearFinishedJobsInWindow(windowKey)"
               class="px-2 py-1 rounded bg-boba-800 hover:bg-boba-700 text-slate-300 text-[10px] transition"
+              title="Bersihkan riwayat import yang sudah selesai/dibatalkan/error pada database ini saja"
             >
               Bersihkan
             </button>
