@@ -979,232 +979,6 @@ fn maybe_compress_bytes(raw: Vec<u8>, compress_gzip: bool) -> Result<Vec<u8>, St
     gzip_compress_bytes(&raw).map_err(|e| format!("Gagal kompresi gzip: {}", e))
 }
 
-fn write_tar_octal(field: &mut [u8], val: u64) {
-    let width = field.len().saturating_sub(1);
-    let formatted = format!("{:0width$o}", val, width = width);
-    let bytes = formatted.as_bytes();
-    let copy_len = bytes.len().min(width);
-    let start = width - copy_len;
-    for b in &mut field[..width] {
-        *b = b'0';
-    }
-    field[start..width].copy_from_slice(&bytes[bytes.len() - copy_len..]);
-    if let Some(last) = field.last_mut() {
-        *last = 0;
-    }
-}
-
-fn write_tar_size(field: &mut [u8; 12], val: u64) {
-    // 11 octal digits max out at 8 GiB - 1 (0o77777777777). Use GNU base-256 above that.
-    if val <= 0o77777777777 {
-        write_tar_octal(field, val);
-    } else {
-        field.fill(0);
-        field[0] = 0x80;
-        field[4..12].copy_from_slice(&val.to_be_bytes());
-    }
-}
-
-fn finalize_tar_header(header: &mut [u8; 512]) {
-    header[148..156].fill(b' ');
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
-    let cksum_str = format!("{:06o}\0 ", checksum);
-    header[148..156].copy_from_slice(cksum_str.as_bytes());
-}
-
-fn write_tar_padding<W: IoWrite>(writer: &mut W, written: u64, label: &str) -> Result<(), String> {
-    let rem = (written % 512) as usize;
-    if rem != 0 {
-        let pad = [0u8; 512];
-        writer
-            .write_all(&pad[..512 - rem])
-            .map_err(|e| format!("Gagal menulis padding tar '{}': {}", label, e))?;
-    }
-    Ok(())
-}
-
-fn write_tar_long_name_header<W: IoWrite>(writer: &mut W, name_bytes: &[u8]) -> Result<(), String> {
-    let data_len = name_bytes.len() + 1; // include trailing NUL
-    let mut header = [0u8; 512];
-    header[..13].copy_from_slice(b"././@LongLink");
-    header[100..108].copy_from_slice(b"0000644\0");
-    header[108..116].copy_from_slice(b"0000000\0");
-    header[116..124].copy_from_slice(b"0000000\0");
-    let mut size_field = [0u8; 12];
-    write_tar_size(&mut size_field, data_len as u64);
-    header[124..136].copy_from_slice(&size_field);
-    write_tar_octal(&mut header[136..148], 0);
-    header[156] = b'L';
-    finalize_tar_header(&mut header);
-
-    writer
-        .write_all(&header)
-        .map_err(|e| format!("Gagal menulis header GNU LongLink tar: {}", e))?;
-    writer
-        .write_all(name_bytes)
-        .map_err(|e| format!("Gagal menulis nama panjang tar: {}", e))?;
-    writer
-        .write_all(&[0u8])
-        .map_err(|e| format!("Gagal menulis terminator nama panjang tar: {}", e))?;
-    write_tar_padding(writer, data_len as u64, "@LongLink")
-}
-
-fn pack_files_to_tar_gz(
-    archive_path: &Path,
-    files: &[String],
-    stop_signal: &AtomicU8,
-) -> Result<u64, String> {
-    use std::io::Read as IoRead;
-
-    if files.is_empty() {
-        return Err("Tidak ada file SQL untuk dikemas ke arsip tar.gz".to_string());
-    }
-
-    let tmp_path = PathBuf::from(format!("{}.part", archive_path.display()));
-    let _ = std::fs::remove_file(&tmp_path);
-
-    let pack_result = (|| -> Result<u64, String> {
-        let out_file = std::fs::File::create(&tmp_path).map_err(|e| {
-            format!(
-                "Gagal membuat file sementara arsip tar.gz '{}': {}",
-                tmp_path.display(),
-                e
-            )
-        })?;
-        let buffered = BufWriter::with_capacity(WRITER_BUF_CAPACITY, out_file);
-        let mut encoder = GzEncoder::new(buffered, Compression::fast());
-        let mut copy_buf = vec![0u8; 64 * 1024];
-
-        for file_str in files {
-            if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
-                return Err("STOPPED".to_string());
-            }
-
-            let path = Path::new(file_str);
-            if !path.exists() {
-                return Err(format!(
-                    "File SQL sumber '{}' tidak ditemukan saat mengemas arsip tar.gz",
-                    path.display()
-                ));
-            }
-            let meta = std::fs::metadata(path)
-                .map_err(|e| format!("Gagal membaca metadata '{}': {}", path.display(), e))?;
-            let file_size = meta.len();
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("Nama file '{}' bukan UTF-8 valid", path.display()))?;
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let name_bytes = file_name.as_bytes();
-            if name_bytes.len() > 100 {
-                write_tar_long_name_header(&mut encoder, name_bytes)?;
-            }
-
-            let mut header = [0u8; 512];
-            let copy_name_len = name_bytes.len().min(100);
-            header[..copy_name_len].copy_from_slice(&name_bytes[..copy_name_len]);
-            header[100..108].copy_from_slice(b"0000644\0");
-            header[108..116].copy_from_slice(b"0000000\0");
-            header[116..124].copy_from_slice(b"0000000\0");
-            let mut size_field = [0u8; 12];
-            write_tar_size(&mut size_field, file_size);
-            header[124..136].copy_from_slice(&size_field);
-            write_tar_octal(&mut header[136..148], mtime);
-            header[156] = b'0';
-            finalize_tar_header(&mut header);
-
-            encoder
-                .write_all(&header)
-                .map_err(|e| format!("Gagal menulis header tar '{}': {}", file_name, e))?;
-
-            let mut src = std::fs::File::open(path)
-                .map_err(|e| format!("Gagal membuka file '{}': {}", path.display(), e))?;
-            let mut written_for_file: u64 = 0;
-            loop {
-                if stop_signal.load(Ordering::Relaxed) != STOP_NONE {
-                    return Err("STOPPED".to_string());
-                }
-                let n = src
-                    .read(&mut copy_buf)
-                    .map_err(|e| format!("Gagal membaca file '{}': {}", path.display(), e))?;
-                if n == 0 {
-                    break;
-                }
-                encoder
-                    .write_all(&copy_buf[..n])
-                    .map_err(|e| format!("Gagal menulis data tar '{}': {}", file_name, e))?;
-                written_for_file += n as u64;
-            }
-
-            if written_for_file != file_size {
-                return Err(format!(
-                    "Ukuran file '{}' berubah saat dikemas (diharapkan {} byte, terbaca {} byte)",
-                    file_name, file_size, written_for_file
-                ));
-            }
-
-            write_tar_padding(&mut encoder, written_for_file, file_name)?;
-        }
-
-        let eof = [0u8; 1024];
-        encoder
-            .write_all(&eof)
-            .map_err(|e| format!("Gagal menulis EOF tar: {}", e))?;
-
-        let mut finished = encoder
-            .finish()
-            .map_err(|e| format!("Gagal menyelesaikan kompresi tar.gz: {}", e))?;
-        finished
-            .flush()
-            .map_err(|e| format!("Gagal flush arsip tar.gz: {}", e))?;
-        let inner_file = finished
-            .into_inner()
-            .map_err(|e| format!("Gagal flush buffer arsip tar.gz: {}", e.error()))?;
-        inner_file
-            .sync_all()
-            .map_err(|e| format!("Gagal sync arsip tar.gz ke disk: {}", e))?;
-        drop(inner_file);
-
-        let archive_size = std::fs::metadata(&tmp_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if let Err(rename_err) = std::fs::rename(&tmp_path, archive_path) {
-            // Fallback for cross-state replacement on Windows if destination already exists
-            if archive_path.exists() {
-                let _ = std::fs::remove_file(archive_path);
-                std::fs::rename(&tmp_path, archive_path).map_err(|e| {
-                    format!(
-                        "Gagal memindahkan arsip tar.gz ke '{}' ({}; {})",
-                        archive_path.display(),
-                        rename_err,
-                        e
-                    )
-                })?;
-            } else {
-                return Err(format!(
-                    "Gagal memindahkan arsip tar.gz ke '{}': {}",
-                    archive_path.display(),
-                    rename_err
-                ));
-            }
-        }
-        Ok(archive_size)
-    })();
-
-    if pack_result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    pack_result
-}
-
 struct DumpSink {
     buffered: BufWriter<CountingFile>,
 }
@@ -4591,7 +4365,7 @@ pub async fn run_streaming_dump(
         }
 
         // Load or create fresh checkpoint manifest for this attempt
-        let mut manifest_data = load_checkpoint_manifest(&ckpt_path).unwrap_or_else(|| {
+        let manifest_data = load_checkpoint_manifest(&ckpt_path).unwrap_or_else(|| {
             DumpCheckpointManifest {
                 version: 1,
                 database_name: db_label.clone(),
@@ -4608,13 +4382,6 @@ pub async fn run_streaming_dump(
                 table_order: req.tables.iter().map(|t| t.name.clone()).collect(),
             }
         });
-        // Migrate legacy per-table checkpoints that stored individual .sql.gz files
-        // so they are cleanly re-dumped as plain .sql before packing into one .tar.gz.
-        if req.split_mode == "per_table" {
-            manifest_data
-                .tables
-                .retain(|_, t| !t.file_path.to_ascii_lowercase().ends_with(".sql.gz"));
-        }
 
         // Seed counters with already-persisted progress from checkpoint!
         let prior_rows: u64 = manifest_data
@@ -4770,7 +4537,7 @@ pub async fn run_streaming_dump(
             let sem = Arc::new(Semaphore::new(effective_table_workers));
             let mut worker_set = tokio::task::JoinSet::new();
             let safe_db = sanitize_filename_part(&db_label);
-            let ext = "sql";
+            let ext = if req.compress_gzip { "sql.gz" } else { "sql" };
             let mut used_filenames = std::collections::HashSet::<String>::new();
 
             for tbl_hint in sorted_tables {
@@ -4841,7 +4608,7 @@ pub async fn run_streaming_dump(
                 let inc_data = req.include_data;
                 let drop_if = req.drop_table_if_exists;
                 let dis_fk = req.disable_fk_checks;
-                let gzip = false;
+                let gzip = req.compress_gzip;
                 let db_sem = global_db_sem.clone();
 
                 worker_set.spawn(async move {
@@ -4869,7 +4636,7 @@ pub async fn run_streaming_dump(
                         bc,
                         mf.clone(),
                         cp,
-                        false,
+                        gzip,
                         writer_abort.clone(),
                     )?;
 
@@ -5144,76 +4911,10 @@ pub async fn run_streaming_dump(
 
         match attempt_res {
             Ok(()) => {
-                let mut files_created = files_created_shared.lock().clone();
-                let mut final_output_path = normalized_output_path.clone();
-                let mut final_bytes_written = bytes_written;
-
-                if req.split_mode == "per_table" && req.compress_gzip && !files_created.is_empty() {
-                    let safe_db = sanitize_filename_part(&db_label);
-                    let archive_path = PathBuf::from(&normalized_output_path)
-                        .join(format!("{}_dump.tar.gz", safe_db));
-                    if let Some(ref cb) = on_progress {
-                        cb(DbDumpProgressEvent {
-                            dump_id: req.dump_id.clone(),
-                            current_table: String::new(),
-                            completed_tables: total_tables,
-                            total_tables,
-                            dumped_rows: total_rows,
-                            estimated_total_rows,
-                            bytes_written,
-                            elapsed_ms,
-                            rows_per_sec: rps,
-                            percent: 99,
-                            status: "running".to_string(),
-                            retry_attempt: attempt,
-                            max_retries,
-                            can_resume: false,
-                            output_path: archive_path.to_string_lossy().to_string(),
-                            message: "Mengemas file SQL ke dalam 1 arsip .tar.gz...".to_string(),
-                        });
-                    }
-                    let archive_path_for_task = archive_path.clone();
-                    let source_files = files_created.clone();
-                    let pack_stop = stop_signal.clone();
-                    let pack_res = tokio::task::spawn_blocking(move || {
-                        pack_files_to_tar_gz(&archive_path_for_task, &source_files, &pack_stop)
-                    })
-                    .await
-                    .map_err(|e| format!("Task pengemasan tar.gz gagal: {}", e))
-                    .and_then(|r| r);
-
-                    let archive_size = match pack_res {
-                        Ok(size) => size,
-                        Err(err) => {
-                            if stop_signal.load(Ordering::Relaxed) != STOP_NONE || err == "STOPPED" {
-                                break;
-                            }
-                            emit_terminal_failure(
-                                &on_progress,
-                                &req.dump_id,
-                                &normalized_output_path,
-                                &ckpt_path,
-                                total_tables,
-                                estimated_total_rows,
-                                start_instant.elapsed().as_millis() as u64,
-                                attempt,
-                                max_retries,
-                                &err,
-                            );
-                            return Err(format!("INTERRUPTED: {}", err));
-                        }
-                    };
-
-                    for f in &files_created {
-                        let _ = std::fs::remove_file(f);
-                    }
-                    final_output_path = archive_path.to_string_lossy().to_string();
-                    files_created = vec![final_output_path.clone()];
-                    final_bytes_written = archive_size;
-                }
-
-                // Clean up checkpoint manifest only after all files and archive are safely finalized!
+                // Clean up checkpoint manifest upon 100% completion!
                 let _ = std::fs::remove_file(&ckpt_path);
+
+                let files_created = files_created_shared.lock().clone();
 
                 if let Some(ref cb) = on_progress {
                     cb(DbDumpProgressEvent {
@@ -5223,7 +4924,7 @@ pub async fn run_streaming_dump(
                         total_tables,
                         dumped_rows: total_rows,
                         estimated_total_rows,
-                        bytes_written: final_bytes_written,
+                        bytes_written,
                         elapsed_ms,
                         rows_per_sec: rps,
                         percent: 100,
@@ -5231,7 +4932,7 @@ pub async fn run_streaming_dump(
                         retry_attempt: attempt,
                         max_retries,
                         can_resume: false,
-                        output_path: final_output_path.clone(),
+                        output_path: normalized_output_path.clone(),
                         message: format!(
                             "Selesai! {} tabel ({} baris) diekspor dalam {}",
                             total_tables,
@@ -5245,10 +4946,10 @@ pub async fn run_streaming_dump(
                     dump_id: req.dump_id,
                     tables_dumped: total_tables,
                     total_rows,
-                    bytes_written: final_bytes_written,
+                    bytes_written,
                     elapsed_ms,
                     rows_per_sec: rps,
-                    output_path: final_output_path,
+                    output_path: normalized_output_path,
                     files_created,
                     resumed_from_checkpoint: resumed_from_checkpoint || attempt > 0,
                 });
@@ -5860,26 +5561,26 @@ mod tests {
             assert_eq!(summary.total_rows, 3000);
         }
 
-        // Verify deterministic mid-table checkpoint resume directly by seeding a partial .sql checkpoint at id = 1200
-        // and confirming compress_gzip packs the resumed .sql into a single bigdata_dump.tar.gz archive!
+        // Verify deterministic mid-table checkpoint resume directly by seeding a partial checkpoint at id = 1200!
         let out_dir2 = temp_dir.join("dump_out_deterministic");
         std::fs::create_dir_all(&out_dir2).unwrap();
-        let sql_file = out_dir2.join("bigdata_events.sql");
+        let gz_file = out_dir2.join("bigdata_events.sql.gz");
         {
-            let mut f = std::fs::File::create(&sql_file).unwrap();
-            f.write_all(b"-- Header\nCREATE TABLE `events` (`id` INTEGER PRIMARY KEY, `payload` TEXT NOT NULL);\n").unwrap();
+            let f = std::fs::File::create(&gz_file).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::fast());
+            gz.write_all(b"-- Header\nCREATE TABLE `events` (`id` INTEGER PRIMARY KEY, `payload` TEXT NOT NULL);\n").unwrap();
             for i in 1..=1200i64 {
-                writeln!(f, "INSERT INTO `events` (`id`, `payload`) VALUES ({}, 'ROW_MARKER_{}_{}');", i, i, padding).unwrap();
+                writeln!(gz, "INSERT INTO `events` (`id`, `payload`) VALUES ({}, 'ROW_MARKER_{}_{}');", i, i, padding).unwrap();
             }
-            f.flush().unwrap();
-            let valid_len = f.metadata().unwrap().len();
+            let f_done = gz.finish().unwrap();
+            let valid_len = f_done.metadata().unwrap().len();
 
             let mut tables_map = HashMap::new();
             tables_map.insert(
                 "events".to_string(),
                 TableCheckpoint {
                     table_name: "events".to_string(),
-                    file_path: sql_file.to_string_lossy().to_string(),
+                    file_path: gz_file.to_string_lossy().to_string(),
                     valid_byte_len: valid_len,
                     preamble_and_ddl_written: true,
                     completed: false,
@@ -5953,24 +5654,11 @@ mod tests {
             !checkpoint_file_path("per_table", &out_dir2.to_string_lossy()).exists(),
             "checkpoint file must be cleaned up upon completion"
         );
-        let archive_path = out_dir2.join("bigdata_dump.tar.gz");
-        assert!(archive_path.exists(), "expected single tar.gz archive");
-        assert_eq!(summary2.output_path, archive_path.to_string_lossy().to_string());
-        assert_eq!(summary2.files_created, vec![archive_path.to_string_lossy().to_string()]);
-        assert!(!sql_file.exists(), "intermediate .sql file must be removed after packing");
-
-        // Decompress tar.gz and assert bigdata_events.sql has EVERY row 1..=3000 ONCE!
-        let compressed = std::fs::read(&archive_path).unwrap();
+        // Decompress concatenated multi-member .sql.gz and assert EVERY row 1..=3000 appears ONCE!
+        let compressed = std::fs::read(&gz_file).unwrap();
         let mut decoder = MultiGzDecoder::new(&compressed[..]);
-        let mut tar_bytes = Vec::new();
-        decoder.read_to_end(&mut tar_bytes).unwrap();
-        assert!(tar_bytes.len() >= 1024);
-        let hdr = &tar_bytes[..512];
-        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let entry_name = std::str::from_utf8(&hdr[..name_end]).unwrap();
-        assert_eq!(entry_name, "bigdata_events.sql");
-        let entry_size = parse_tar_size(&hdr[124..136]) as usize;
-        let full_sql = String::from_utf8(tar_bytes[512..512 + entry_size].to_vec()).unwrap();
+        let mut full_sql = String::new();
+        decoder.read_to_string(&mut full_sql).unwrap();
 
         assert_eq!(
             full_sql.matches("CREATE TABLE").count(),
@@ -6462,150 +6150,6 @@ mod tests {
 
         assert_eq!(hints[0].estimated_rows, Some(250));
         pool.close().await;
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    fn parse_tar_size(field: &[u8]) -> u64 {
-        if field[0] & 0x80 != 0 {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&field[4..12]);
-            u64::from_be_bytes(bytes)
-        } else {
-            let s = std::str::from_utf8(field)
-                .unwrap()
-                .trim_matches(|c| c == '\0' || c == ' ');
-            u64::from_str_radix(s, 8).unwrap()
-        }
-    }
-
-    #[test]
-    fn write_tar_size_handles_octal_and_base256_boundary() {
-        let mut field = [0u8; 12];
-        write_tar_size(&mut field, 0o77777777777);
-        assert_eq!(field[0] & 0x80, 0);
-        assert_eq!(parse_tar_size(&field), 0o77777777777);
-
-        let large = 0o100000000000u64; // 8 GiB
-        write_tar_size(&mut field, large);
-        assert_eq!(field[0], 0x80);
-        assert_eq!(parse_tar_size(&field), large);
-    }
-
-    #[test]
-    fn pack_files_to_tar_gz_creates_valid_archive_with_long_names() {
-        use std::io::Read as IoRead;
-
-        let temp_dir =
-            std::env::temp_dir().join(format!("boba_targz_test_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let f1 = temp_dir.join("mydb_users.sql");
-        let long_name = format!("mydb_{}.sql", "very_long_table_name_segment_".repeat(5));
-        assert!(long_name.len() > 100);
-        let f2 = temp_dir.join(&long_name);
-        let c1 = b"CREATE TABLE users (id INT);\nINSERT INTO users VALUES (1);\n";
-        let c2 = vec![b'A'; 1300];
-        std::fs::write(&f1, c1).unwrap();
-        std::fs::write(&f2, &c2).unwrap();
-
-        let archive = temp_dir.join("mydb_dump.tar.gz");
-        let stop = AtomicU8::new(STOP_NONE);
-        let files = vec![
-            f1.to_string_lossy().to_string(),
-            f2.to_string_lossy().to_string(),
-        ];
-        let size = pack_files_to_tar_gz(&archive, &files, &stop).unwrap();
-        assert!(size > 0);
-        assert!(archive.exists());
-        assert!(!PathBuf::from(format!("{}.part", archive.display())).exists());
-
-        let gz_file = std::fs::File::open(&archive).unwrap();
-        let mut decoder = flate2::read::GzDecoder::new(gz_file);
-        let mut tar_bytes = Vec::new();
-        decoder.read_to_end(&mut tar_bytes).unwrap();
-        assert_eq!(tar_bytes.len() % 512, 0);
-
-        let mut offset = 0;
-        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut pending_long_name: Option<String> = None;
-        while offset + 512 <= tar_bytes.len() {
-            let hdr = &tar_bytes[offset..offset + 512];
-            offset += 512;
-            if hdr.iter().all(|&b| b == 0) {
-                break;
-            }
-            assert_eq!(&hdr[257..263], b"ustar\0");
-            assert_eq!(&hdr[263..265], b"00");
-            let stored_cksum = std::str::from_utf8(&hdr[148..156])
-                .unwrap()
-                .trim_matches(|c| c == '\0' || c == ' ');
-            let expected_cksum: u32 = hdr
-                .iter()
-                .enumerate()
-                .map(|(i, &b)| if (148..156).contains(&i) { b' ' as u32 } else { b as u32 })
-                .sum();
-            assert_eq!(u32::from_str_radix(stored_cksum, 8).unwrap(), expected_cksum);
-
-            let entry_size = parse_tar_size(&hdr[124..136]) as usize;
-            let data = tar_bytes[offset..offset + entry_size].to_vec();
-            let padded = (entry_size + 511) & !511;
-            offset += padded;
-
-            if hdr[156] == b'L' {
-                let s = std::str::from_utf8(&data).unwrap().trim_end_matches('\0');
-                pending_long_name = Some(s.to_string());
-            } else {
-                let name = pending_long_name.take().unwrap_or_else(|| {
-                    let end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
-                    std::str::from_utf8(&hdr[..end]).unwrap().to_string()
-                });
-                entries.push((name, data));
-            }
-        }
-
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].0, "mydb_users.sql");
-        assert_eq!(entries[0].1, c1);
-        assert_eq!(entries[1].0, long_name);
-        assert_eq!(entries[1].1, c2);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn pack_files_to_tar_gz_cleans_part_on_stop_or_missing_file() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("boba_targz_err_test_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let f1 = temp_dir.join("ok.sql");
-        std::fs::write(&f1, b"SELECT 1;\n").unwrap();
-        let archive = temp_dir.join("out.tar.gz");
-        let part = PathBuf::from(format!("{}.part", archive.display()));
-
-        let stopped = AtomicU8::new(STOP_CANCEL);
-        let err = pack_files_to_tar_gz(&archive, &[f1.to_string_lossy().to_string()], &stopped)
-            .unwrap_err();
-        assert_eq!(err, "STOPPED");
-        assert!(!part.exists());
-        assert!(!archive.exists());
-        assert!(f1.exists());
-
-        let stop_none = AtomicU8::new(STOP_NONE);
-        let missing = temp_dir.join("missing.sql");
-        let err2 = pack_files_to_tar_gz(
-            &archive,
-            &[
-                f1.to_string_lossy().to_string(),
-                missing.to_string_lossy().to_string(),
-            ],
-            &stop_none,
-        )
-        .unwrap_err();
-        assert!(err2.contains("tidak ditemukan"));
-        assert!(!part.exists());
-        assert!(!archive.exists());
-        assert!(f1.exists());
-
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -9,7 +9,7 @@
           </div>
           <div>
             <h3 class="text-base font-bold text-slate-100">Data &amp; Script Importer Wizard</h3>
-            <p class="text-[11px] text-slate-400">Import streaming untuk file SQL (.sql / .sql.gz) atau CSV (.csv / .csv.gz)</p>
+            <p class="text-[11px] text-slate-400">Import streaming untuk file SQL (.tar.gz / .sql / .sql.gz) atau CSV (.csv / .csv.gz)</p>
           </div>
         </div>
         <button
@@ -55,12 +55,12 @@
       <!-- MODE 1: SQL Script Importer (streaming, dijalankan di backend) -->
       <div v-if="importMode === 'sql'" class="space-y-3">
         <div class="space-y-1">
-          <label class="block text-xs font-semibold text-slate-300">Pilih File Script SQL (.sql atau .sql.gz):</label>
+          <label class="block text-xs font-semibold text-slate-300">Pilih File Script SQL (.tar.gz, .sql, atau .sql.gz):</label>
           <div class="flex space-x-2">
             <input
               :value="sqlFilePath"
               type="text"
-              placeholder="Pilih file .sql / .sql.gz..."
+              placeholder="Pilih file .tar.gz / .sql / .sql.gz..."
               readonly
               @click="browseSqlFile"
               class="flex-1 bg-boba-950 border border-boba-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 font-mono cursor-pointer"
@@ -510,8 +510,8 @@ async function browseSqlFile() {
   try {
     const selected = await tauriBridge.fsPickFiles(
       undefined,
-      'Pilih File Script SQL',
-      [{ name: 'SQL Script', extensions: ['sql', 'gz'] }],
+      'Pilih File Script SQL (.tar.gz / .sql / .sql.gz)',
+      [{ name: 'SQL & Arsip Tar Gzip', extensions: ['sql', 'gz', 'tgz'] }],
       false
     );
     const file = selected[0];

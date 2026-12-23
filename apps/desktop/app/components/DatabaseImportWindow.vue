@@ -86,7 +86,7 @@
               type="button"
               @click="addFolder"
               class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 text-slate-100 rounded-lg text-xs font-medium transition flex items-center space-x-1.5 border border-boba-700"
-              title="Pindai folder hasil dump dan masukkan semua file .sql/.sql.gz/.csv/.csv.gz"
+              title="Pindai folder hasil dump dan masukkan semua file .sql/.tar.gz/.sql.gz/.csv/.csv.gz"
             >
               <Icon icon="lucide:folder-plus" class="w-3.5 h-3.5 text-sky-400" />
               <span>Pilih Folder</span>
@@ -120,7 +120,7 @@
               <Icon icon="lucide:files" class="w-7 h-7 mx-auto text-slate-600" />
               <p class="text-xs font-medium text-slate-300">Belum ada file di antrian</p>
               <p class="text-[11px] text-slate-500">
-                Klik <strong>Tambah File</strong> (bisa pilih banyak sekaligus) atau <strong>Pilih Folder</strong> untuk memuat seluruh file dump `.sql`, `.sql.gz`, `.csv`, atau `.csv.gz`.
+                Klik <strong>Tambah File</strong> (bisa pilih banyak sekaligus) atau <strong>Pilih Folder</strong> untuk memuat seluruh file dump `.tar.gz`, `.sql`, `.sql.gz`, `.csv`, atau `.csv.gz`.
               </p>
             </div>
             <div v-else class="max-h-56 overflow-y-auto divide-y divide-boba-800/80">
@@ -158,7 +158,7 @@
                   v-if="item.isGzip"
                   class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-indigo-950 text-indigo-300 border border-indigo-700/60 shrink-0"
                 >
-                  GZ
+                  {{ isTarGzName(item.name) ? 'TAR.GZ' : 'GZ' }}
                 </span>
 
                 <div class="min-w-0 flex-1">
@@ -1039,14 +1039,19 @@ function appendScannedFiles(files: ScannedImportFile[]) {
   }
 }
 
+function isTarGzName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith('.tar.gz') || lower.endsWith('.tgz');
+}
+
 async function addFiles() {
   try {
     const paths = await tauriBridge.fsPickFiles(
       undefined,
-      'Pilih File SQL atau CSV untuk Diimport',
+      'Pilih File Dump SQL (.tar.gz / .sql / .sql.gz) atau CSV',
       [
-        { name: 'SQL & CSV Dump', extensions: ['sql', 'gz', 'csv'] },
-        { name: 'SQL Script', extensions: ['sql', 'gz'] },
+        { name: 'SQL, Arsip & CSV Dump', extensions: ['sql', 'gz', 'tgz', 'csv'] },
+        { name: 'SQL & Arsip Tar Gzip', extensions: ['sql', 'gz', 'tgz'] },
         { name: 'CSV Data', extensions: ['csv', 'gz'] },
       ],
       true
@@ -1055,7 +1060,7 @@ async function addFiles() {
     const scanned = await tauriBridge.dbmsImportInspectFiles(paths);
     if (scanned.length === 0) {
       dialogStore.showToast(
-        'Tidak ada file .sql, .sql.gz, .csv, atau .csv.gz valid yang dipilih.',
+        'Tidak ada file .tar.gz, .tgz, .sql, .sql.gz, .csv, atau .csv.gz valid yang dipilih.',
         'warning',
         3500
       );
@@ -1071,13 +1076,13 @@ async function addFolder() {
   try {
     const folder = await tauriBridge.fsPickFolder(
       undefined,
-      'Pilih Folder Berisi File Dump (.sql / .sql.gz / .csv / .csv.gz)'
+      'Pilih Folder Berisi File Dump (.tar.gz / .sql / .sql.gz / .csv / .csv.gz)'
     );
     if (!folder) return;
     const scanned = await tauriBridge.dbmsImportScanFolder(folder);
     if (scanned.length === 0) {
       dialogStore.showToast(
-        'Folder ini tidak berisi file .sql, .sql.gz, .csv, atau .csv.gz.',
+        'Folder ini tidak berisi file .tar.gz, .tgz, .sql, .sql.gz, .csv, atau .csv.gz.',
         'warning',
         3500
       );

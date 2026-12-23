@@ -272,7 +272,11 @@ pub fn classify_import_file_name(name: &str) -> Option<(&'static str, bool, Stri
     {
         return None;
     }
-    let (kind, is_gzip, strip_len) = if lower.ends_with(".sql.gz") {
+    let (kind, is_gzip, strip_len) = if lower.ends_with(".tar.gz") {
+        ("sql", true, 7)
+    } else if lower.ends_with(".tgz") {
+        ("sql", true, 4)
+    } else if lower.ends_with(".sql.gz") {
         ("sql", true, 7)
     } else if lower.ends_with(".sql") {
         ("sql", false, 4)
@@ -300,7 +304,7 @@ pub fn classify_import_file_name(name: &str) -> Option<(&'static str, bool, Stri
     Some((kind, is_gzip, inferred))
 }
 
-/// Scan a directory (non-recursive) for `.sql`, `.sql.gz`, `.csv`, and `.csv.gz` files.
+/// Scan a directory (non-recursive) for `.sql`, `.sql.gz`, `.tar.gz`, `.tgz`, `.csv`, and `.csv.gz` files.
 pub fn scan_import_folder(folder_path: &str) -> Result<Vec<ScannedImportFile>, String> {
     let entries = std::fs::read_dir(folder_path)
         .map_err(|e| format!("Gagal membaca folder '{}': {}", folder_path, e))?;
@@ -848,6 +852,340 @@ enum ReaderMsg {
     Err(String),
 }
 
+fn is_tar_gz_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Arsip tar terpotong saat membaca header",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, std::io::Error> {
+    let mut val: u64 = 0;
+    let mut started = false;
+    for &b in field {
+        if b == 0 || b == b' ' {
+            if started {
+                break;
+            }
+            continue;
+        }
+        if !b.is_ascii_digit() || b >= b'8' {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Field oktal pada header tar tidak valid",
+            ));
+        }
+        started = true;
+        val = val
+            .checked_mul(8)
+            .and_then(|v| v.checked_add((b - b'0') as u64))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Nilai oktal header tar overflow",
+                )
+            })?;
+    }
+    Ok(val)
+}
+
+fn parse_tar_size(field: &[u8]) -> Result<u64, std::io::Error> {
+    if let Some(&first) = field.first() {
+        if first & 0x80 != 0 {
+            if first & 0x40 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Ukuran file tar negatif tidak didukung",
+                ));
+            }
+            let mut val: u64 = (first & 0x7f) as u64;
+            for &b in &field[1..] {
+                val = val
+                    .checked_shl(8)
+                    .and_then(|v| v.checked_add(b as u64))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "Ukuran file tar base-256 overflow",
+                        )
+                    })?;
+            }
+            return Ok(val);
+        }
+    }
+    parse_tar_octal(field)
+}
+
+fn validate_tar_checksum(header: &[u8; 512]) -> Result<(), std::io::Error> {
+    let expected = parse_tar_octal(&header[148..156])?;
+    let mut unsigned_sum: u64 = 0;
+    let mut signed_sum: i64 = 0;
+    for (idx, &b) in header.iter().enumerate() {
+        let eff = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned_sum += eff as u64;
+        signed_sum += (eff as i8) as i64;
+    }
+    if unsigned_sum == expected || signed_sum == expected as i64 {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Header arsip tar korup (checksum tidak valid)",
+        ))
+    }
+}
+
+fn skip_tar_bytes<R: Read>(reader: &mut R, mut remaining: u64) -> std::io::Result<()> {
+    let mut discard = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(discard.len() as u64) as usize;
+        let n = reader.read(&mut discard[..want])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Arsip tar terpotong saat membaca isi file",
+            ));
+        }
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+fn read_tar_metadata_string<R: Read>(
+    reader: &mut R,
+    size: u64,
+    padding: u64,
+) -> std::io::Result<String> {
+    const MAX_META_LEN: u64 = 64 * 1024;
+    if size > MAX_META_LEN {
+        skip_tar_bytes(reader, size.saturating_add(padding))?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Metadata nama file di dalam arsip tar terlalu panjang",
+        ));
+    }
+    let mut buf = vec![0u8; size as usize];
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Arsip tar terpotong saat membaca metadata nama file",
+            ));
+        }
+        filled += n;
+    }
+    skip_tar_bytes(reader, padding)?;
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_pax_path(pax_data: &str) -> Option<String> {
+    let mut rest = pax_data.as_bytes();
+    while !rest.is_empty() {
+        let sp = rest.iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&rest[..sp]).ok()?;
+        let rec_len: usize = len_str.parse().ok()?;
+        if rec_len == 0 || rec_len > rest.len() {
+            return None;
+        }
+        let rec = &rest[sp + 1..rec_len];
+        let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
+        if let Some(val) = rec.strip_prefix(b"path=") {
+            return Some(String::from_utf8_lossy(val).into_owned());
+        }
+        rest = &rest[rec_len..];
+    }
+    None
+}
+
+fn extract_tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+/// Streaming reader that exposes `.sql` entries inside a tar stream as a single SQL byte stream.
+struct TarSqlReader<R: Read> {
+    inner: R,
+    entry_remaining: u64,
+    entry_padding: u64,
+    pending_sep: bool,
+    emitted_any_sql: bool,
+    last_byte: u8,
+    done: bool,
+    pending_long_name: Option<String>,
+    pending_pax_path: Option<String>,
+}
+
+impl<R: Read> TarSqlReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            entry_remaining: 0,
+            entry_padding: 0,
+            pending_sep: false,
+            emitted_any_sql: false,
+            last_byte: b'\n',
+            done: false,
+            pending_long_name: None,
+            pending_pax_path: None,
+        }
+    }
+
+    fn advance_to_next_sql_entry(&mut self) -> std::io::Result<bool> {
+        let mut header = [0u8; 512];
+        loop {
+            if !read_exact_or_eof(&mut self.inner, &mut header)? {
+                self.done = true;
+                return Ok(false);
+            }
+            if header.iter().all(|&b| b == 0) {
+                self.done = true;
+                return Ok(false);
+            }
+            validate_tar_checksum(&header)?;
+            let size = parse_tar_size(&header[124..136])?;
+            let padding = (512 - (size % 512)) % 512;
+            let typeflag = header[156];
+
+            match typeflag {
+                b'L' => {
+                    let name = read_tar_metadata_string(&mut self.inner, size, padding)?;
+                    self.pending_long_name = Some(name);
+                    continue;
+                }
+                b'x' => {
+                    let raw = read_tar_metadata_string(&mut self.inner, size, padding)?;
+                    if let Some(p) = parse_pax_path(&raw) {
+                        self.pending_pax_path = Some(p);
+                    }
+                    continue;
+                }
+                b'K' | b'g' => {
+                    skip_tar_bytes(&mut self.inner, size.saturating_add(padding))?;
+                    continue;
+                }
+                b'0' | 0 => {
+                    let name = if let Some(p) = self.pending_pax_path.take() {
+                        self.pending_long_name = None;
+                        p
+                    } else if let Some(l) = self.pending_long_name.take() {
+                        l
+                    } else {
+                        let base = extract_tar_cstr(&header[0..100]);
+                        let is_ustar = &header[257..262] == b"ustar";
+                        let prefix = if is_ustar {
+                            extract_tar_cstr(&header[345..500])
+                        } else {
+                            String::new()
+                        };
+                        if prefix.is_empty() {
+                            base
+                        } else {
+                            format!("{}/{}", prefix, base)
+                        }
+                    };
+
+                    let file_name = name.rsplit('/').next().unwrap_or(&name);
+                    let is_apple_double = file_name.starts_with("._");
+                    let is_sql = !is_apple_double
+                        && file_name.to_ascii_lowercase().ends_with(".sql");
+
+                    if !is_sql || size == 0 {
+                        if is_sql {
+                            self.emitted_any_sql = true;
+                        }
+                        skip_tar_bytes(&mut self.inner, size.saturating_add(padding))?;
+                        continue;
+                    }
+
+                    if self.emitted_any_sql && self.last_byte != b'\n' {
+                        self.pending_sep = true;
+                    }
+                    self.emitted_any_sql = true;
+                    self.entry_remaining = size;
+                    self.entry_padding = padding;
+                    return Ok(true);
+                }
+                _ => {
+                    self.pending_long_name = None;
+                    self.pending_pax_path = None;
+                    skip_tar_bytes(&mut self.inner, size.saturating_add(padding))?;
+                }
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for TarSqlReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.done {
+            return Ok(0);
+        }
+
+        loop {
+            if self.pending_sep {
+                buf[0] = b'\n';
+                self.pending_sep = false;
+                self.last_byte = b'\n';
+                return Ok(1);
+            }
+
+            if self.entry_remaining == 0 {
+                if self.entry_padding > 0 {
+                    let pad = self.entry_padding;
+                    self.entry_padding = 0;
+                    skip_tar_bytes(&mut self.inner, pad)?;
+                }
+                if !self.advance_to_next_sql_entry()? {
+                    if !self.emitted_any_sql {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "Arsip .tar.gz tidak berisi file .sql",
+                        ));
+                    }
+                    return Ok(0);
+                }
+                continue;
+            }
+
+            let want = self.entry_remaining.min(buf.len() as u64) as usize;
+            let n = self.inner.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Arsip tar terpotong sebelum akhir file SQL",
+                ));
+            }
+            self.entry_remaining -= n as u64;
+            self.last_byte = buf[n - 1];
+            return Ok(n);
+        }
+    }
+}
+
 fn open_reader(
     path: &str,
     pos: Arc<AtomicU64>,
@@ -858,13 +1196,25 @@ fn open_reader(
     f.seek(SeekFrom::Start(0))
         .map_err(|e| format!("Gagal membaca file: {}", e))?;
     let is_gzip = n == 2 && magic == [0x1f, 0x8b];
+    let is_tar_gz = is_tar_gz_path(path);
+    if is_tar_gz && !is_gzip {
+        return Err("File arsip .tar.gz/.tgz bukan format gzip yang valid".to_string());
+    }
     let counted = CountingRead { inner: f, pos };
     if is_gzip {
         let gz = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(
             READ_BUF_BYTES,
             counted,
         ));
-        Ok((Box::new(BufReader::with_capacity(READ_BUF_BYTES, gz)), true))
+        if is_tar_gz {
+            let tar_sql = TarSqlReader::new(gz);
+            Ok((
+                Box::new(BufReader::with_capacity(READ_BUF_BYTES, tar_sql)),
+                true,
+            ))
+        } else {
+            Ok((Box::new(BufReader::with_capacity(READ_BUF_BYTES, gz)), true))
+        }
     } else {
         Ok((Box::new(BufReader::with_capacity(READ_BUF_BYTES, counted)), false))
     }
@@ -5112,6 +5462,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("02_users.sql.gz"), b"abc").unwrap();
         std::fs::write(dir.join("01_schema.sql"), b"SELECT 1;").unwrap();
+        std::fs::write(dir.join("03_dump.tar.gz"), b"tar").unwrap();
+        std::fs::write(dir.join("04_backup.tgz"), b"tgz").unwrap();
         std::fs::write(dir.join("orders-raw.csv"), b"a,b\n1,2\n").unwrap();
         std::fs::write(dir.join("orders.csv.gz"), b"z").unwrap();
         std::fs::write(dir.join("dump.checkpoint.json"), b"{}").unwrap();
@@ -5122,16 +5474,137 @@ mod tests {
         let names = scanned.iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
         assert_eq!(
             names,
-            vec!["01_schema.sql", "02_users.sql.gz", "orders-raw.csv", "orders.csv.gz"]
+            vec![
+                "01_schema.sql",
+                "02_users.sql.gz",
+                "03_dump.tar.gz",
+                "04_backup.tgz",
+                "orders-raw.csv",
+                "orders.csv.gz"
+            ]
         );
         assert_eq!(scanned[0].kind, "sql");
         assert!(!scanned[0].is_gzip);
         assert_eq!(scanned[1].kind, "sql");
         assert!(scanned[1].is_gzip);
-        assert_eq!(scanned[2].kind, "csv");
-        assert_eq!(scanned[2].inferred_table, "orders_raw");
-        assert_eq!(scanned[3].inferred_table, "orders");
+        assert_eq!(scanned[2].kind, "sql");
+        assert!(scanned[2].is_gzip);
+        assert_eq!(scanned[3].kind, "sql");
         assert!(scanned[3].is_gzip);
+        assert_eq!(scanned[4].kind, "csv");
+        assert_eq!(scanned[4].inferred_table, "orders_raw");
+        assert_eq!(scanned[5].inferred_table, "orders");
+        assert!(scanned[5].is_gzip);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_tar_entry(out: &mut Vec<u8>, name: &str, typeflag: u8, data: &[u8]) {
+        let write_header = |buf: &mut Vec<u8>, hname: &[u8], tf: u8, size: usize| {
+            let mut hdr = [0u8; 512];
+            let n = hname.len().min(100);
+            hdr[..n].copy_from_slice(&hname[..n]);
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", size);
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[156] = tf;
+            hdr[148..156].fill(b' ');
+            let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            let cksum = format!("{:06o}\0 ", sum);
+            hdr[148..156].copy_from_slice(cksum.as_bytes());
+            buf.extend_from_slice(&hdr);
+        };
+
+        let name_bytes = name.as_bytes();
+        if name_bytes.len() > 100 {
+            let mut long_payload = name_bytes.to_vec();
+            long_payload.push(0);
+            write_header(out, b"././@LongLink", b'L', long_payload.len());
+            out.extend_from_slice(&long_payload);
+            let pad = (512 - (long_payload.len() % 512)) % 512;
+            out.extend(std::iter::repeat(0u8).take(pad));
+        }
+        write_header(out, name_bytes, typeflag, data.len());
+        out.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        out.extend(std::iter::repeat(0u8).take(pad));
+    }
+
+    #[test]
+    fn open_reader_streams_tar_gz_sql_entries_with_long_names_and_comments() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "boba_targz_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive_path = dir.join("mydb_dump.tar.gz");
+
+        let mut tar_bytes = Vec::new();
+        // Directory & non-SQL entries should be skipped cleanly.
+        write_test_tar_entry(&mut tar_bytes, "mydb/", b'5', b"");
+        write_test_tar_entry(&mut tar_bytes, "README.txt", b'0', b"ignore me");
+        write_test_tar_entry(&mut tar_bytes, "._mydb_users.sql", b'0', b"mac metadata");
+        // First SQL ends with a comment WITHOUT trailing newline.
+        write_test_tar_entry(
+            &mut tar_bytes,
+            "mydb_users.sql",
+            b'0',
+            b"CREATE TABLE users (id INT);\n-- trailing comment",
+        );
+        // Second SQL has a >100-byte filename requiring GNU @LongLink.
+        let long_name = format!("mydb_{}.sql", "orders_detail_archive_".repeat(5));
+        assert!(long_name.len() > 100);
+        write_test_tar_entry(
+            &mut tar_bytes,
+            &long_name,
+            b'0',
+            b"INSERT INTO users VALUES (1);\n",
+        );
+        tar_bytes.extend(std::iter::repeat(0u8).take(1024));
+
+        let f = std::fs::File::create(&archive_path).unwrap();
+        let mut gz = GzEncoder::new(f, Compression::fast());
+        gz.write_all(&tar_bytes).unwrap();
+        gz.finish().unwrap();
+
+        let pos = Arc::new(AtomicU64::new(0));
+        let (reader, is_gzip) =
+            open_reader(archive_path.to_str().unwrap(), pos.clone()).unwrap();
+        assert!(is_gzip);
+
+        let mut stmts = Vec::new();
+        split_stream(reader, 0, Dialect::MySql, |sql, _end| {
+            stmts.push(sql);
+            true
+        })
+        .unwrap();
+
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].contains("CREATE TABLE users"));
+        assert!(stmts[1].contains("INSERT INTO users VALUES (1)"));
+        assert!(pos.load(Ordering::Relaxed) > 0);
+
+        // Archive containing no .sql files must fail loudly.
+        let empty_archive = dir.join("empty_dump.tar.gz");
+        let mut empty_tar = Vec::new();
+        write_test_tar_entry(&mut empty_tar, "only.txt", b'0', b"not sql");
+        empty_tar.extend(std::iter::repeat(0u8).take(1024));
+        let ef = std::fs::File::create(&empty_archive).unwrap();
+        let mut egz = GzEncoder::new(ef, Compression::fast());
+        egz.write_all(&empty_tar).unwrap();
+        egz.finish().unwrap();
+
+        let (ereader, _) =
+            open_reader(empty_archive.to_str().unwrap(), Arc::new(AtomicU64::new(0))).unwrap();
+        let err = split_stream(ereader, 0, Dialect::MySql, |_, _| true).unwrap_err();
+        assert!(err.contains("tidak berisi file .sql"), "got: {}", err);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

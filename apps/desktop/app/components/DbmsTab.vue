@@ -46,7 +46,7 @@
           </button>
           <button
             @click="openDatabaseImportWindow"
-            title="Import Data & Script Multi-File (.sql / .sql.gz / .csv / .csv.gz) di Window Baru"
+            title="Import Data & Script Multi-File (.tar.gz / .sql / .sql.gz / .csv / .csv.gz) di Window Baru"
             class="relative min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-emerald-500/60 rounded text-slate-300 hover:text-emerald-300 transition"
           >
             <Icon
