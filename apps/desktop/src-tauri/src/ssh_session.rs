@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, Mutex as TokioMutex};
 use base64::Engine;
@@ -69,11 +69,21 @@ fn copy_dir_all(src: impl AsRef<std::path::Path>, dst: impl AsRef<std::path::Pat
     let src_ref = src.as_ref();
     let dst_ref = dst.as_ref();
     let src_canon = std::fs::canonicalize(src_ref).unwrap_or_else(|_| src_ref.to_path_buf());
-    std::fs::create_dir_all(dst_ref).map_err(|e| format!("Failed to create directory: {}", e))?;
-    let dst_canon = std::fs::canonicalize(dst_ref).unwrap_or_else(|_| dst_ref.to_path_buf());
-    if dst_canon == src_canon || dst_canon.starts_with(&src_canon) {
+    // Check self-copy / descendant-copy BEFORE creating destination directories
+    let dst_abs = if dst_ref.is_absolute() {
+        dst_ref.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(dst_ref)).unwrap_or_else(|_| dst_ref.to_path_buf())
+    };
+    if dst_abs == src_canon || dst_abs.starts_with(&src_canon) {
         return Err("Cannot copy a directory into itself".to_string());
     }
+    if let Ok(dst_canon) = std::fs::canonicalize(dst_ref) {
+        if dst_canon == src_canon || dst_canon.starts_with(&src_canon) {
+            return Err("Cannot copy a directory into itself".to_string());
+        }
+    }
+    std::fs::create_dir_all(dst_ref).map_err(|e| format!("Failed to create directory: {}", e))?;
     copy_dir_all_inner(src_ref, dst_ref, 0)
 }
 
@@ -369,7 +379,52 @@ pub struct ServerMetrics {
 }
 
 #[derive(Clone)]
-pub struct ClientHandler;
+pub struct ClientHandler {
+    pub host: String,
+    pub port: u16,
+    pub known_hosts_path: Option<std::path::PathBuf>,
+}
+
+static KNOWN_HOSTS_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+
+fn verify_and_pin_host_key(
+    path: Option<&std::path::Path>,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+) -> bool {
+    let Some(kh_path) = path else {
+        return true;
+    };
+    let _guard = KNOWN_HOSTS_LOCK.lock();
+    let mut map: HashMap<String, String> = std::fs::read_to_string(kh_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let key_id = format!("{}:{}", host.trim().to_lowercase(), port);
+    if let Some(existing) = map.get(&key_id) {
+        if existing == fingerprint {
+            return true;
+        }
+        crate::commands::log_msg(&format!(
+            "SECURITY: SSH host key mismatch for {}! Expected {}, got {}",
+            key_id, existing, fingerprint
+        ));
+        return false;
+    }
+    // Trust on first use (TOFU)
+    map.insert(key_id, fingerprint.to_string());
+    if let Some(parent) = kh_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let tmp = kh_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, kh_path);
+        }
+    }
+    true
+}
 
 #[async_trait]
 impl Handler for ClientHandler {
@@ -377,9 +432,15 @@ impl Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh_keys::key::PublicKey,
+        server_public_key: &russh_keys::key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let fp = server_public_key.fingerprint();
+        Ok(verify_and_pin_host_key(
+            self.known_hosts_path.as_deref(),
+            &self.host,
+            self.port,
+            &fp,
+        ))
     }
 }
 
@@ -426,6 +487,7 @@ pub struct SshManager {
     active_semaphores: Arc<Mutex<HashMap<u64, (usize, Arc<tokio::sync::Semaphore>)>>>,
     next_semaphore_id: Arc<AtomicU64>,
     next_conn_id: Arc<AtomicU64>,
+    next_stream_id: Arc<AtomicU64>,
     pub cancel_epoch: Arc<AtomicU64>,
     pub cancel_notify: Arc<tokio::sync::Notify>,
     pub folder_notifiers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
@@ -448,6 +510,7 @@ impl SshManager {
             active_semaphores: Arc::new(Mutex::new(HashMap::new())),
             next_semaphore_id: Arc::new(AtomicU64::new(1)),
             next_conn_id: Arc::new(AtomicU64::new(1)),
+            next_stream_id: Arc::new(AtomicU64::new(1)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             folder_notifiers: Arc::new(Mutex::new(HashMap::new())),
@@ -540,7 +603,8 @@ impl SshManager {
         if let Ok(parsed) = ssh_key::PrivateKey::from_openssh(with_nl.as_bytes())
             .or_else(|_| ssh_key::PrivateKey::from_openssh(clean_key.as_bytes()))
         {
-            let decrypted = if let Some(pass) = passphrase {
+            let decrypted = if parsed.is_encrypted() {
+                let pass = passphrase.ok_or_else(|| "Private key terenkripsi dan membutuhkan passphrase.".to_string())?;
                 parsed.decrypt(pass).map_err(|e| format!("Passphrase decryption error: {}", e))?
             } else {
                 parsed
@@ -603,28 +667,51 @@ impl SshManager {
             russh::cipher::AES_128_CTR,
         ]);
         let config = Arc::new(ssh_config);
-        let sh = ClientHandler;
+        let known_hosts_path = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|d| d.join("known_hosts.json"));
+        let sh = ClientHandler {
+            host: host.clone(),
+            port,
+            known_hosts_path,
+        };
 
-        let socket = tokio::net::TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| format!("Connection error: {}", e))?;
+        let socket = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            tokio::net::TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| format!("Connection timed out to {}:{} after 20s", host, port))?
+        .map_err(|e| format!("Connection error: {}", e))?;
         let _ = socket.set_nodelay(true);
-        let mut session = client::connect_stream(config, socket, sh)
-            .await
-            .map_err(|e| format!("Connection error: {}", e))?;
+        let mut session = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            client::connect_stream(config, socket, sh),
+        )
+        .await
+        .map_err(|_| "SSH handshake timed out after 25s".to_string())?
+        .map_err(|e| format!("Connection error (kemungkinan host key berubah atau jaringan terputus): {}", e))?;
 
         let mut auth_ok = false;
         if let Some(pk_data) = private_key {
             let key_pair = Self::parse_private_key(&pk_data, passphrase.as_deref())?;
-            auth_ok = session
-                .authenticate_publickey(username.clone(), Arc::new(key_pair))
-                .await
-                .map_err(|e| format!("SSH Key Auth Error: {}", e))?;
+            auth_ok = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                session.authenticate_publickey(username.clone(), Arc::new(key_pair)),
+            )
+            .await
+            .map_err(|_| "SSH key auth timed out after 20s".to_string())?
+            .map_err(|e| format!("SSH Key Auth Error: {}", e))?;
         } else if let Some(ref pass) = password {
-            auth_ok = session
-                .authenticate_password(username.clone(), pass.clone())
-                .await
-                .map_err(|e| format!("Password auth error: {}", e))?;
+            auth_ok = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                session.authenticate_password(username.clone(), pass.clone()),
+            )
+            .await
+            .map_err(|_| "Password auth timed out after 20s".to_string())?
+            .map_err(|e| format!("Password auth error: {}", e))?;
         }
 
         if !auth_ok {
@@ -636,7 +723,7 @@ impl SshManager {
         let is_sudo = sftp_sudo.unwrap_or(false);
         if let Ok(sftp_channel) = session.channel_open_session().await {
             let req_ok = if is_sudo {
-                let cmd = sftp_sudo_command.as_deref().unwrap_or(Self::DEFAULT_SUDO_SFTP_CMD);
+                let cmd = Self::build_sudo_sftp_cmd(password.as_deref(), sftp_sudo_command.as_deref());
                 sftp_channel.exec(true, cmd).await.is_ok()
             } else {
                 sftp_channel.request_subsystem(true, "sftp").await.is_ok()
@@ -798,82 +885,83 @@ impl SshManager {
         Ok(())
     }
 
-    /// Execute a quick command in a dedicated session channel and collect output (with 10-minute / 600s timeout)
+    /// Execute a quick command in a dedicated session channel and collect output (with 120s timeout).
+    /// Separates stdout and stderr, caps buffer size at 32 MiB, and reports non-zero exit failures
+    /// when stdout is empty so remote errors are not silently disguised as success.
     pub async fn exec_command(&self, session_id: &str, command: &str) -> Result<String, String> {
-        let handle_opt = {
-            let sessions = self.sessions.lock();
-            sessions.get(session_id).map(|s| s.session_handle.clone())
-        };
-
-        if let Some(handle_arc) = handle_opt {
-            let command_str = command.to_string();
-            let exec_fut = async move {
-                let mut channel = {
-                    let handle = handle_arc.lock().await;
-                    let ch = handle
-                        .channel_open_session()
-                        .await
-                        .map_err(|e| format!("Failed to open exec channel: {}", e))?;
-
-                    ch.exec(true, command_str)
-                        .await
-                        .map_err(|e| format!("Failed to exec command: {}", e))?;
-                    ch
-                };
-
-                let mut output = Vec::new();
-                while let Some(msg) = channel.wait().await {
-                    match msg {
-                        ChannelMsg::Data { data } => {
-                            output.extend_from_slice(&data);
-                        }
-                        ChannelMsg::ExtendedData { data, .. } => {
-                            output.extend_from_slice(&data);
-                        }
-                        ChannelMsg::Eof | ChannelMsg::Close => break,
-                        _ => {}
-                    }
-                }
-
-                Ok(String::from_utf8_lossy(&output).to_string())
-            };
-
-            return match tokio::time::timeout(std::time::Duration::from_secs(600), exec_fut).await {
-                Ok(res) => res,
-                Err(_) => Err("Command timed out after 600s (10 menit)".into()),
-            };
-        }
-
-        Err("Session not found".into())
+        self.exec_command_timeout(session_id, command, std::time::Duration::from_secs(120)).await
     }
 
     /// Fix web file and folder permissions (directories -> 755, files -> 644)
     pub async fn fix_web_permissions(&self, session_id: &str, path: &str) -> Result<String, String> {
         let clean_path = if path.trim().is_empty() || path == "." { "." } else { path.trim() };
         let q_path = sh_quote(clean_path);
-        let (is_sudo, password_opt) = {
+        let (is_sudo, password_opt, handle_opt) = {
             let sessions = self.sessions.lock();
             if let Some(s) = sessions.get(session_id) {
-                (s.sftp_sudo, s.password.clone())
+                (s.sftp_sudo, s.password.clone(), Some(s.session_handle.clone()))
             } else {
-                (false, None)
+                (false, None, None)
             }
         };
 
+        if let (Some(pass), Some(handle_arc)) = (password_opt.filter(|_| is_sudo), handle_opt) {
+            // Send sudo password over SSH channel stdin instead of embedding it in argv / /proc/<pid>/cmdline
+            let cmd = format!(
+                "sudo -S -p '' sh -c 'find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; find {p} -type f -exec chmod 644 {{}} + 2>/dev/null'",
+                p = q_path.replace('\'', "'\\''")
+            );
+            let mut channel = {
+                let handle = handle_arc.lock().await;
+                let ch = handle
+                    .channel_open_session()
+                    .await
+                    .map_err(|e| format!("Failed to open exec channel: {}", e))?;
+                ch.exec(true, cmd)
+                    .await
+                    .map_err(|e| format!("Failed to exec command: {}", e))?;
+                ch
+            };
+            let mut pw_line = pass.into_bytes();
+            pw_line.push(b'\n');
+            let _ = channel.data(&pw_line[..]).await;
+            let _ = channel.eof().await;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_status: Option<u32> = None;
+            let collect = async {
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        ChannelMsg::Data { data } if stdout.len() < 1024 * 1024 => {
+                            stdout.extend_from_slice(&data);
+                        }
+                        ChannelMsg::ExtendedData { data, .. } if stderr.len() < 256 * 1024 => {
+                            stderr.extend_from_slice(&data);
+                        }
+                        ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                        ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), collect).await;
+            if let Some(code) = exit_status {
+                if code != 0 && stdout.is_empty() {
+                    let err = String::from_utf8_lossy(&stderr).trim().to_string();
+                    return Err(if err.is_empty() { format!("fix_web_permissions exited with status {}", code) } else { err });
+                }
+            }
+            return Ok(String::from_utf8_lossy(&stdout).to_string());
+        }
+
         let cmd = if is_sudo {
             format!(
-                "sudo find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; sudo find {p} -type f -exec chmod 644 {{}} + 2>/dev/null",
+                "sudo -n find {p} -type d -exec chmod 755 {{}} + 2>/dev/null && sudo -n find {p} -type f -exec chmod 644 {{}} + 2>/dev/null",
                 p = q_path
-            )
-        } else if let Some(pass) = password_opt {
-            let q_pass = sh_quote(&pass);
-            format!(
-                "printf '%s\\n' {pw} | sudo -S -p '' find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; printf '%s\\n' {pw} | sudo -S -p '' find {p} -type f -exec chmod 644 {{}} + 2>/dev/null",
-                pw = q_pass, p = q_path
             )
         } else {
             format!(
-                "sudo -n find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; sudo -n find {p} -type f -exec chmod 644 {{}} + 2>/dev/null || find {p} -type d -exec chmod 755 {{}} + 2>/dev/null; find {p} -type f -exec chmod 644 {{}} + 2>/dev/null",
+                "{{ find {p} -type d -exec chmod 755 {{}} + 2>/dev/null && find {p} -type f -exec chmod 644 {{}} + 2>/dev/null; }} || {{ sudo -n find {p} -type d -exec chmod 755 {{}} + 2>/dev/null && sudo -n find {p} -type f -exec chmod 644 {{}} + 2>/dev/null; }}",
                 p = q_path
             )
         };
@@ -925,23 +1013,44 @@ impl SshManager {
                     ch
                 };
 
+                const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+                const MAX_STDERR_BYTES: usize = 1 * 1024 * 1024;
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
+                let mut exit_status: Option<u32> = None;
                 while let Some(msg) = channel.wait().await {
                     match msg {
                         ChannelMsg::Data { data } => {
-                            stdout.extend_from_slice(&data);
+                            if stdout.len() < MAX_STDOUT_BYTES {
+                                let rem = MAX_STDOUT_BYTES - stdout.len();
+                                stdout.extend_from_slice(&data[..data.len().min(rem)]);
+                            }
                         }
                         ChannelMsg::ExtendedData { data, .. } => {
-                            stderr.extend_from_slice(&data);
+                            if stderr.len() < MAX_STDERR_BYTES {
+                                let rem = MAX_STDERR_BYTES - stderr.len();
+                                stderr.extend_from_slice(&data[..data.len().min(rem)]);
+                            }
                         }
-                        ChannelMsg::Eof | ChannelMsg::Close => break,
+                        ChannelMsg::ExitStatus { exit_status: code } => {
+                            exit_status = Some(code);
+                        }
+                        ChannelMsg::Close => break,
                         _ => {}
                     }
                 }
 
                 if stdout.is_empty() && !stderr.is_empty() {
-                    return Err(String::from_utf8_lossy(&stderr).trim().to_string());
+                    let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
+                    if exit_status.unwrap_or(1) != 0 {
+                        return Err(err_text);
+                    }
+                    return Ok(err_text);
+                }
+                if let Some(code) = exit_status {
+                    if code != 0 && stdout.is_empty() {
+                        return Err(format!("Command exited with status {}", code));
+                    }
                 }
                 Ok(String::from_utf8_lossy(&stdout).to_string())
             };
@@ -1535,7 +1644,8 @@ echo "---END---"
             ch
         };
 
-        let stream_id = format!("log_{}_{}", session_id, chrono::Local::now().timestamp_millis());
+        let stream_seq = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let stream_id = format!("log_{}_{}_{}", session_id, chrono::Local::now().timestamp_millis(), stream_seq);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -1716,7 +1826,11 @@ echo "---END---"
             }
         };
 
-        let bind_addr = format!("{}:{}", local_host, local_port);
+        let bind_addr = if local_host.contains(':') && !local_host.starts_with('[') {
+            format!("[{}]:{}", local_host, local_port)
+        } else {
+            format!("{}:{}", local_host, local_port)
+        };
         let listener = tokio::net::TcpListener::bind(&bind_addr)
             .await
             .map_err(|e| format!("Gagal membuka port lokal {}: {}", bind_addr, e))?;
@@ -1741,6 +1855,10 @@ echo "---END---"
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
         {
             let mut tunnels = self.active_tunnels.lock();
+            if tunnels.contains_key(tunnel_id) {
+                drop(listener);
+                return Err("Tunnel ini sudah aktif".into());
+            }
             tunnels.insert(tunnel_id.to_string(), (info.clone(), cancel.clone(), cancel_notify.clone()));
         }
 
@@ -3836,21 +3954,14 @@ echo "---END---"
                             return Err(err_msg);
                         }
                     }
-                } else if err_str.to_lowercase().contains("permission")
-                    || err_str.contains("Status(3)")
-                    || err_str.contains("Failure")
-                {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dst_client.raw.remove(&dst_path)).await;
-                    match tokio::time::timeout(std::time::Duration::from_secs(10), dst_client.open_write_create(&dst_path)).await {
-                        Ok(Ok(h)) => h,
-                        _ => {
-                            src_client.close_handle(src_handle).await;
-                            let err_msg = format!("Failed to create destination remote file '{}': {}", dst_path, err_str);
-                            crate::commands::log_msg(&err_msg);
-                            Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
-                            return Err(err_msg);
-                        }
-                    }
+                } else if err_str.to_lowercase().contains("permission") {
+                    // Do NOT blindly remove existing destination files on Failure/Status(3)
+                    // because disk full, quota, or immutable flags would cause silent data loss.
+                    src_client.close_handle(src_handle).await;
+                    let err_msg = format!("Permission denied creating destination remote file '{}': {}", dst_path, err_str);
+                    crate::commands::log_msg(&err_msg);
+                    Self::emit_progress(&app, &transfer_id, &src_session_id, &file_name, &src_path, Some(dst_path), "remote-to-remote", 0, total_bytes, 0.0, "error", Some(err_msg.clone()));
+                    return Err(err_msg);
                 } else {
                     src_client.close_handle(src_handle).await;
                     let err_msg = format!("Failed to create destination remote file '{}': {}", dst_path, e);
@@ -5029,6 +5140,13 @@ echo "---END---"
             .unwrap_or("folder");
 
         let (dst_parent, dst_root) = resolve_remote_folder_target(&dst_parent_folder, folder_name);
+        if src_session_id == dst_session_id {
+            let src_check = src_folder_norm.trim_end_matches('/');
+            let dst_check = dst_root.trim_end_matches('/');
+            if dst_check == src_check || dst_check.starts_with(&format!("{}/", src_check)) {
+                return Err("Cannot copy a remote directory into itself or its subdirectory".into());
+            }
+        }
         let _ = concurrency;
         let global_notify = self.cancel_notify.clone();
 
@@ -5247,7 +5365,7 @@ echo "---END---"
                                             break;
                                         }
                                         let name = entry.file_name();
-                                        if name == "." || name == ".." {
+                                        if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
                                             continue;
                                         }
                                         let full_src = format!("{}/{}", current_dir.trim_end_matches('/'), name);
@@ -6433,14 +6551,22 @@ echo "---END---"
     pub fn close(&self, session_id: &str) {
         self.sessions.lock().remove(session_id);
         self.metrics_cache.lock().remove(session_id);
-        // Cancel any in-flight raw-binary upload streams for this session
-        let upload_streams = self.active_upload_streams.lock();
-        for stream in upload_streams.values() {
-            if stream.session_id == session_id {
-                stream.cancel_flag.store(true, Ordering::SeqCst);
+        // Cancel any in-flight raw-binary upload streams and active transfers for this session
+        {
+            let upload_streams = self.active_upload_streams.lock();
+            for stream in upload_streams.values() {
+                if stream.session_id == session_id {
+                    stream.cancel_flag.store(true, Ordering::SeqCst);
+                }
             }
         }
-        drop(upload_streams);
+        {
+            self.cancel_notify.notify_waiters();
+            let notifiers = self.folder_notifiers.lock();
+            for n in notifiers.values() {
+                n.notify_waiters();
+            }
+        }
         // Reap any live log streams for this session so no `tail -f` is left
         // running on the remote host after the user closes the tab.
         let mut streams = self.log_streams.lock();

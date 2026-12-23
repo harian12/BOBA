@@ -2192,6 +2192,7 @@ import { useVaultStore } from '../stores/vaultStore.js';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useAiAgentStore } from '../stores/aiAgentStore.js';
+import { isValidArchiveName, isValidOctalMode, shellQuote, shellQuotePath } from '../utils/shellSafe';
 
 const props = defineProps<{ tab: ActiveTab }>();
 
@@ -2845,18 +2846,25 @@ async function pasteClipboard(destSide: 'left' | 'right', destFolderOverride?: s
     }
     // KASUS 3: Antar Server atau Antar Lokal <-> Remote
     else {
+      let failedCount = 0;
       for (const item of clip.items) {
+        let transferred = false;
         if (clip.side === 'left' && destSide === 'right') {
-          await transferItemLeftToRight(item as any);
-          if (clip.mode === 'cut') {
+          transferred = await transferItemLeftToRight(item as any);
+          if (clip.mode === 'cut' && transferred) {
             await deleteItem('left', item as any, true);
           }
         } else if (clip.side === 'right' && destSide === 'left') {
-          await transferItemRightToLeft(item as any);
-          if (clip.mode === 'cut') {
+          transferred = await transferItemRightToLeft(item as any);
+          if (clip.mode === 'cut' && transferred) {
             await deleteItem('right', item as any, true);
           }
         }
+        if (!transferred) failedCount++;
+      }
+      if (failedCount > 0) {
+        dialogStore.showToast(`${failedCount} item gagal atau dibatalkan; sumber tidak dihapus.`, 'warning', 4000);
+        return;
       }
     }
 
@@ -3032,8 +3040,10 @@ function openChmodModal(side: 'left' | 'right', item: RemoteFileItem) {
   chmodModal.value.side = side;
   chmodModal.value.item = item;
   chmodModal.value.recursive = false;
-  const defaultOctal = item.is_dir ? '0755' : '0644';
-  setChmodFromOctal(defaultOctal);
+  const rawMode = typeof item.permissions === 'number' && item.permissions > 0
+    ? (item.permissions & 0o777).toString(8).padStart(3, '0')
+    : (item.is_dir ? '755' : '644');
+  setChmodFromOctal(`0${rawMode}`);
 }
 
 function updateOctalFromBits() {
@@ -3059,13 +3069,22 @@ function setChmodFromOctal(val: string) {
 async function applyChmod() {
   const m = chmodModal.value;
   if (!m.item) return;
+  const octalStr = m.octal.trim().replace(/^0+/, '') || '0';
+  const normalizedOctal = octalStr.padStart(3, '0');
+  if (!isValidOctalMode(normalizedOctal)) {
+    await dialogStore.alert({
+      title: 'Mode Izin Tidak Valid',
+      description: 'Masukkan mode oktal yang valid (contoh: 644, 755, 0600).',
+      variant: 'error',
+    });
+    return;
+  }
   const isLeft = m.side === 'left';
   const isSudo = isLeft ? isLeftSudoActive.value : isRightSudoActive.value;
   const sudoPfx = isSudo ? 'sudo ' : '';
   const activeId = isLeft ? await ensureLeftConnected() : await ensureConnected();
   const flag = m.recursive ? '-R ' : '';
-  const octalStr = m.octal.replace(/^0+/, '') || '0';
-  const cmd = `${sudoPfx}chmod ${flag}${octalStr} "${m.item.path}"`;
+  const cmd = `${sudoPfx}chmod ${flag}${normalizedOctal} -- ${shellQuote(m.item.path)}`;
   try {
     await tauriBridge.sshExecCommand(activeId, cmd);
     chmodModal.value.visible = false;
@@ -3103,25 +3122,24 @@ async function extractRemoteArchive(side: 'left' | 'right', item: RemoteFileItem
   });
   if (!confirm) return;
 
-  const cdTarget = (!currentDir || currentDir === '.' || currentDir === '~')
-    ? '$HOME'
-    : (currentDir.startsWith('~/') ? `$HOME/${currentDir.slice(2)}` : `"${currentDir}"`);
+  const cdTarget = shellQuotePath(currentDir);
+  const qItemPath = shellQuote(item.path);
 
   let extractCmd = '';
   const n = item.name.toLowerCase();
   if (n.endsWith('.tar.gz') || n.endsWith('.tgz')) {
-    extractCmd = `${sudoPfx}tar -xzf "${item.path}"`;
+    extractCmd = `${sudoPfx}tar -xzf ${qItemPath}`;
   } else if (n.endsWith('.tar.bz2')) {
-    extractCmd = `${sudoPfx}tar -xjf "${item.path}"`;
+    extractCmd = `${sudoPfx}tar -xjf ${qItemPath}`;
   } else if (n.endsWith('.tar.xz')) {
-    extractCmd = `${sudoPfx}tar -xJf "${item.path}"`;
+    extractCmd = `${sudoPfx}tar -xJf ${qItemPath}`;
   } else if (n.endsWith('.zip')) {
-    extractCmd = `(${sudoPfx}unzip -q -o "${item.path}" 2>/dev/null || ${sudoPfx}tar -xf "${item.path}")`;
+    extractCmd = `(${sudoPfx}unzip -q -o -- ${qItemPath} 2>/dev/null || ${sudoPfx}tar -xf ${qItemPath})`;
   } else {
-    extractCmd = `${sudoPfx}tar -xf "${item.path}"`;
+    extractCmd = `${sudoPfx}tar -xf ${qItemPath}`;
   }
 
-  const cmd = `cd ${cdTarget} && ${extractCmd} && echo "__BOBA_SUCCESS__"`;
+  const cmd = `cd -- ${cdTarget} && ${extractCmd} && echo "__BOBA_SUCCESS__"`;
 
   // Non-blocking background task in footer transfer queue
   const opId = queueStore.addOperation(activeId, 'extract', item.name, currentDir);
@@ -3168,12 +3186,17 @@ async function compressRemoteItem(side: 'left' | 'right', item: RemoteFileItem) 
   if (!targetArchive.endsWith('.tar.gz') && !targetArchive.endsWith('.tgz') && !targetArchive.endsWith('.tar.bz2') && !targetArchive.endsWith('.tar.xz') && !targetArchive.endsWith('.zip') && !targetArchive.endsWith('.tar')) {
     targetArchive += '.tar.gz';
   }
+  if (!isValidArchiveName(targetArchive)) {
+    await dialogStore.alert({
+      title: 'Nama Arsip Tidak Valid',
+      description: 'Nama arsip tidak boleh mengandung "/", "\\", "..", atau diawali "-".',
+      variant: 'error',
+    });
+    return;
+  }
 
-  const cdTarget = (!currentDir || currentDir === '.' || currentDir === '~')
-    ? '$HOME'
-    : (currentDir.startsWith('~/') ? `$HOME/${currentDir.slice(2)}` : `"${currentDir}"`);
-
-  const cmd = `cd ${cdTarget} && ${sudoPfx}tar -czf "${targetArchive}" "${item.name}" && echo "__BOBA_SUCCESS__"`;
+  const cdTarget = shellQuotePath(currentDir);
+  const cmd = `cd -- ${cdTarget} && ${sudoPfx}tar -czf ${shellQuote(targetArchive)} -- ${shellQuote(item.name)} && echo "__BOBA_SUCCESS__"`;
 
   // Non-blocking background task in footer transfer queue
   const displayTarget = currentDir === '.' ? targetArchive : `${currentDir.replace(/\/+$/, '')}/${targetArchive}`;
@@ -3686,14 +3709,18 @@ function navigateLocalForward() {
 }
 
 function navigateLocalUp() {
-  const current = localPathInput.value.replace(/\\+$/, '');
+  const current = localPathInput.value.replace(/[\\/]+$/, '');
   const lastSlash = Math.max(current.lastIndexOf('\\'), current.lastIndexOf('/'));
   let target = '';
   if (lastSlash > 0) {
     target = current.substring(0, lastSlash);
+    // Keep trailing backslash on Windows drive roots ("C:" -> "C:\\")
+    if (/^[a-zA-Z]:$/.test(target)) {
+      target += '\\';
+    }
   } else if (lastSlash === 0) {
     target = current.substring(0, 1) + '\\';
-  } else if (current.endsWith(':')) {
+  } else if (/^[a-zA-Z]:$/.test(current)) {
     target = current + '\\';
   }
   if (target) {
@@ -4516,7 +4543,7 @@ async function transferSelectedLeft() {
   const executing = new Set<Promise<void>>();
   for (const it of items) {
     await queueStore.waitForSlot(executing, 20);
-    const p = transferItemLeftToRight(it, true).finally(() => { executing.delete(p); });
+    const p: Promise<void> = transferItemLeftToRight(it, true).then(() => undefined).finally(() => { executing.delete(p); });
     executing.add(p);
   }
   await Promise.all(executing);
@@ -4532,7 +4559,7 @@ async function transferSelectedRight() {
   const executing = new Set<Promise<void>>();
   for (const it of items) {
     await queueStore.waitForSlot(executing, 20);
-    const p = transferItemRightToLeft(it, true).finally(() => { executing.delete(p); });
+    const p: Promise<void> = transferItemRightToLeft(it, true).then(() => undefined).finally(() => { executing.delete(p); });
     executing.add(p);
   }
   await Promise.all(executing);
@@ -4541,44 +4568,40 @@ async function transferSelectedRight() {
 }
 
 // Transfer Operations (Upload & Download Stream for File & Folder, plus Server-to-Server)
-async function transferItemLeftToRight(item: LocalFileItem | RemoteFileItem, skipRefresh = false) {
+// Return true ONLY when transfer completes cleanly; false on user cancel, skip, or error.
+async function transferItemLeftToRight(item: LocalFileItem | RemoteFileItem, skipRefresh = false): Promise<boolean> {
   if (leftPaneTarget.value === 'local') {
     if (rightPaneTarget.value === 'local') {
-      await copyLocalToLocal(item as LocalFileItem, rightLocalPathInput.value, false);
+      return await copyLocalToLocal(item as LocalFileItem, rightLocalPathInput.value, false);
     } else {
-      // Local to Right Pane
-      await uploadLocalItem(item as LocalFileItem, skipRefresh);
+      return await uploadLocalItem(item as LocalFileItem, skipRefresh);
     }
   } else {
-    // Left Pane is Remote Session
     if (rightPaneTarget.value === 'local') {
-      await downloadLeftRemoteToRightLocal(item as RemoteFileItem, skipRefresh);
+      return await downloadLeftRemoteToRightLocal(item as RemoteFileItem, skipRefresh);
     } else {
-      // Remote Session -> Remote Session (Server to Server Pipe)
-      await transferRemoteToRemote(item as RemoteFileItem, skipRefresh);
+      return await transferRemoteToRemote(item as RemoteFileItem, skipRefresh);
     }
   }
 }
 
-async function transferItemRightToLeft(item: LocalFileItem | RemoteFileItem, skipRefresh = false) {
+async function transferItemRightToLeft(item: LocalFileItem | RemoteFileItem, skipRefresh = false): Promise<boolean> {
   if (rightPaneTarget.value === 'local') {
     if (leftPaneTarget.value === 'local') {
-      await copyLocalToLocal(item as LocalFileItem, localPathInput.value, true);
+      return await copyLocalToLocal(item as LocalFileItem, localPathInput.value, true);
     } else {
-      await uploadRightLocalToLeftRemote(item as LocalFileItem, skipRefresh);
+      return await uploadRightLocalToLeftRemote(item as LocalFileItem, skipRefresh);
     }
   } else {
     if (leftPaneTarget.value === 'local') {
-      // Right Pane Remote -> Local Machine
-      await downloadRemoteItem(item as RemoteFileItem, skipRefresh);
+      return await downloadRemoteItem(item as RemoteFileItem, skipRefresh);
     } else {
-      // Right Pane Remote -> Left Pane Remote (Inter-Server Pipe)
-      await transferRemoteRightToLeft(item as RemoteFileItem, skipRefresh);
+      return await transferRemoteRightToLeft(item as RemoteFileItem, skipRefresh);
     }
   }
 }
 
-async function copyLocalToLocal(srcItem: LocalFileItem, destDir: string, isDestLeft: boolean) {
+async function copyLocalToLocal(srcItem: LocalFileItem, destDir: string, isDestLeft: boolean): Promise<boolean> {
   const targetDir = destDir || localDrives.value[0]?.path || 'C:\\';
   const sep = targetDir.endsWith('\\') || targetDir.endsWith('/') ? '' : '\\';
   const targetPath = `${targetDir}${sep}${srcItem.name}`;
@@ -4587,16 +4610,18 @@ async function copyLocalToLocal(srcItem: LocalFileItem, destDir: string, isDestL
     dialogStore.showToast(`Berhasil disalin: ${srcItem.name}`, 'success');
     if (isDestLeft) await fetchLocalFiles();
     else await fetchRightLocalFiles();
+    return true;
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Salin Gagal',
       description: String(err),
       variant: 'error',
     });
+    return false;
   }
 }
 
-async function downloadLeftRemoteToRightLocal(file: RemoteFileItem, skipRefresh = false) {
+async function downloadLeftRemoteToRightLocal(file: RemoteFileItem, skipRefresh = false): Promise<boolean> {
   const destDir = rightLocalPathInput.value || localDrives.value[0]?.path || 'C:\\';
   const sep = destDir.endsWith('\\') || destDir.endsWith('/') ? '' : '\\';
   const targetLocalPath = `${destDir}${sep}${file.name}`;
@@ -4610,7 +4635,7 @@ async function downloadLeftRemoteToRightLocal(file: RemoteFileItem, skipRefresh 
         confirmText: 'Timpa File',
         isDestructive: true,
       });
-      if (!confirm) return;
+      if (!confirm) return false;
     }
   }
 
@@ -4660,16 +4685,18 @@ async function downloadLeftRemoteToRightLocal(file: RemoteFileItem, skipRefresh 
       }
     }
     if (!skipRefresh) await fetchRightLocalFiles();
+    return true;
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Download Failed',
       description: String(err),
       variant: 'error',
     });
+    return false;
   }
 }
 
-async function uploadRightLocalToLeftRemote(item: LocalFileItem, skipRefresh = false) {
+async function uploadRightLocalToLeftRemote(item: LocalFileItem, skipRefresh = false): Promise<boolean> {
   const sep = leftRemotePathInput.value.endsWith('/') ? '' : '/';
   const targetRemotePath = `${leftRemotePathInput.value === '.' ? '' : leftRemotePathInput.value}${sep}${item.name}`;
 
@@ -4682,7 +4709,7 @@ async function uploadRightLocalToLeftRemote(item: LocalFileItem, skipRefresh = f
         confirmText: 'Timpa File',
         isDestructive: true,
       });
-      if (!confirm) return;
+      if (!confirm) return false;
     }
   }
 
@@ -4741,16 +4768,18 @@ async function uploadRightLocalToLeftRemote(item: LocalFileItem, skipRefresh = f
       }
     }
     if (!skipRefresh) await fetchLeftRemoteFiles();
+    return true;
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Upload Failed',
       description: String(err),
       variant: 'error',
     });
+    return false;
   }
 }
 
-async function transferRemoteRightToLeft(item: RemoteFileItem, skipRefresh = false) {
+async function transferRemoteRightToLeft(item: RemoteFileItem, skipRefresh = false): Promise<boolean> {
   const sep = leftRemotePathInput.value.endsWith('/') ? '' : '/';
   const targetRemotePath = `${leftRemotePathInput.value === '.' ? '' : leftRemotePathInput.value}${sep}${item.name}`;
 
@@ -4764,7 +4793,7 @@ async function transferRemoteRightToLeft(item: RemoteFileItem, skipRefresh = fal
         confirmText: 'Timpa File',
         isDestructive: true,
       });
-      if (!confirm) return;
+      if (!confirm) return false;
     }
   }
 
@@ -4799,16 +4828,18 @@ async function transferRemoteRightToLeft(item: RemoteFileItem, skipRefresh = fal
     }
 
     if (!skipRefresh) await fetchLeftRemoteFiles();
+    return true;
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Inter-Server Transfer Failed',
       description: String(err),
       variant: 'error',
     });
+    return false;
   }
 }
 
-async function transferRemoteToRemote(item: RemoteFileItem, skipRefresh = false) {
+async function transferRemoteToRemote(item: RemoteFileItem, skipRefresh = false): Promise<boolean> {
   const sep = remotePathInput.value.endsWith('/') ? '' : '/';
   const targetRemotePath = `${remotePathInput.value === '.' ? '' : remotePathInput.value}${sep}${item.name}`;
 
@@ -4822,7 +4853,7 @@ async function transferRemoteToRemote(item: RemoteFileItem, skipRefresh = false)
         confirmText: 'Timpa File',
         isDestructive: true,
       });
-      if (!confirm) return;
+      if (!confirm) return false;
     }
   }
 
@@ -4857,15 +4888,17 @@ async function transferRemoteToRemote(item: RemoteFileItem, skipRefresh = false)
     }
 
     if (!skipRefresh) await fetchRemoteFiles();
+    return true;
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Inter-Server Transfer Failed',
       description: String(err),
       variant: 'error',
     });
+    return false;
   }
 }
-async function uploadLocalItem(item: LocalFileItem, skipRefresh = false) {
+async function uploadLocalItem(item: LocalFileItem, skipRefresh = false): Promise<boolean> {
   const sep = remotePathInput.value.endsWith('/') ? '' : '/';
   const targetRemotePath = `${remotePathInput.value === '.' ? '' : remotePathInput.value}${sep}${item.name}`;
 
@@ -4879,7 +4912,7 @@ async function uploadLocalItem(item: LocalFileItem, skipRefresh = false) {
         confirmText: 'Timpa File',
         isDestructive: true,
       });
-      if (!confirm) return;
+      if (!confirm) return false;
     }
   }
 
@@ -4942,16 +4975,18 @@ async function uploadLocalItem(item: LocalFileItem, skipRefresh = false) {
       }
     }
     if (!skipRefresh) await fetchRemoteFiles();
+    return true;
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Upload Failed',
       description: String(err),
       variant: 'error',
     });
+    return false;
   }
 }
 
-async function downloadRemoteItem(file: RemoteFileItem, skipRefresh = false) {
+async function downloadRemoteItem(file: RemoteFileItem, skipRefresh = false): Promise<boolean> {
   const sep = localPathInput.value.endsWith('\\') || localPathInput.value.endsWith('/') ? '' : '\\';
   const targetLocalPath = `${localPathInput.value}${sep}${file.name}`;
 
@@ -4965,7 +5000,7 @@ async function downloadRemoteItem(file: RemoteFileItem, skipRefresh = false) {
         confirmText: 'Timpa File',
         isDestructive: true,
       });
-      if (!confirm) return;
+      if (!confirm) return false;
     }
   }
 
@@ -5018,12 +5053,14 @@ async function downloadRemoteItem(file: RemoteFileItem, skipRefresh = false) {
       }
     }
     if (!skipRefresh) await fetchLocalFiles();
+    return true;
   } catch (err: any) {
     await dialogStore.alert({
       title: 'Download Failed',
       description: String(err),
       variant: 'error',
     });
+    return false;
   }
 }
 

@@ -514,11 +514,11 @@ function qi(name: string): string {
   return quoteIdent(engine.value, name);
 }
 
-function columnClause(c: DbColumnMeta): string {
+function columnClause(c: DbColumnMeta, includeInlinePk = false): string {
   let def = `${qi(c.name.trim())} ${normalizeSqlDataType(c.data_type)}`;
   if (!c.is_nullable) def += ' NOT NULL';
   if (c.default_value && String(c.default_value).trim()) def += ` DEFAULT ${String(c.default_value).trim()}`;
-  if (c.is_primary_key) def += ' PRIMARY KEY';
+  if (includeInlinePk && c.is_primary_key) def += ' PRIMARY KEY';
   return def;
 }
 
@@ -589,7 +589,7 @@ function alterStatements(): string[] {
   const stmts: string[] = [];
 
   for (const c of added) {
-    stmts.push(`ALTER TABLE ${table} ADD COLUMN ${columnClause(c)};`);
+    stmts.push(`ALTER TABLE ${table} ADD COLUMN ${columnClause(c, false)};`);
   }
 
   for (const { before, after, renamed } of modified) {
@@ -612,9 +612,9 @@ function alterStatements(): string[] {
       }
     } else if (engine.value === 'mysql' || engine.value === 'mariadb') {
       if (renamed) {
-        stmts.push(`ALTER TABLE ${table} CHANGE COLUMN ${qi(before.name)} ${columnClause(after)};`);
+        stmts.push(`ALTER TABLE ${table} CHANGE COLUMN ${qi(before.name)} ${columnClause(after, false)};`);
       } else {
-        stmts.push(`ALTER TABLE ${table} MODIFY COLUMN ${columnClause(after)};`);
+        stmts.push(`ALTER TABLE ${table} MODIFY COLUMN ${columnClause(after, false)};`);
       }
     } else if (isSqlite.value && renamed) {
       stmts.push(`ALTER TABLE ${table} RENAME COLUMN ${qi(before.name)} TO ${qi(after.name.trim())};`);
@@ -632,8 +632,13 @@ const generatedDdl = computed(() => {
   const name = tableName.value.trim() || 'nama_tabel';
 
   if (!props.tableToEdit) {
-    const colDefs = columns.value.map(c => `  ${columnClause(c)}`).join(',\n');
-    return `CREATE TABLE ${qi(name)} (\n${colDefs}\n);`;
+    const pkCols = columns.value.filter(c => c.is_primary_key);
+    const useTablePk = pkCols.length > 1;
+    const lines = columns.value.map(c => `  ${columnClause(c, !useTablePk)}`);
+    if (useTablePk) {
+      lines.push(`  PRIMARY KEY (${pkCols.map(c => qi(c.name.trim())).join(', ')})`);
+    }
+    return `CREATE TABLE ${qi(name)} (\n${lines.join(',\n')}\n);`;
   }
 
   const stmts = alterStatements();

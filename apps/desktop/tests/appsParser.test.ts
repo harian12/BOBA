@@ -97,10 +97,10 @@ test('quotes names so spaces and quotes cannot break out of the shell', () => {
 test('wraps log commands in sudo consistently with the docker feature', () => {
   const target = { kind: 'docker', name: 'web' } as const;
   assert.equal(buildLogCommandWithSudo(target, 200, false, false), "docker logs --tail 200 'web'");
-  assert.equal(buildLogCommandWithSudo(target, 200, false, true), "sudo docker logs --tail 200 'web'");
+  assert.equal(buildLogCommandWithSudo(target, 200, false, true), "sudo -n docker logs --tail 200 'web'");
   assert.equal(
     buildLogCommandWithSudo(target, 200, false, true, "s3cr3t"),
-    "echo 's3cr3t' | sudo -S docker logs --tail 200 'web'"
+    "echo 's3cr3t' | sudo -S -p '' docker logs --tail 200 'web'"
   );
 });
 

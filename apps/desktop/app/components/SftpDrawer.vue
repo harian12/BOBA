@@ -779,9 +779,17 @@ async function handleDrop(event: DragEvent) {
   }
 }
 
-async function traverseEntry(entry: any, currentRelPath: string, result: { file: File; relativePath: string }[]) {
+async function traverseEntry(entry: any, currentRelPath: string, result: { file: File; relativePath: string }[], depth = 0) {
+  if (!entry || depth > 64) return;
   if (entry.isFile) {
-    const file: File = await new Promise((resolve) => entry.file(resolve));
+    const file = await new Promise<File | null>((resolve) => {
+      try {
+        entry.file((f: File) => resolve(f), () => resolve(null));
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!file) return;
     const relPath = currentRelPath ? `${currentRelPath}/${entry.name}` : entry.name;
     result.push({ file, relativePath: relPath });
   } else if (entry.isDirectory) {
@@ -789,10 +797,16 @@ async function traverseEntry(entry: any, currentRelPath: string, result: { file:
     // Read all entries in directory in batches (Chromium returns max 100 per readEntries)
     const readAllEntries = async (): Promise<any[]> => {
       let all: any[] = [];
-      let batch: any[] = await new Promise(res => dirReader.readEntries(res));
-      while (batch.length > 0) {
+      for (let guard = 0; guard < 10000; guard++) {
+        const batch: any[] = await new Promise((res) => {
+          try {
+            dirReader.readEntries((entries: any[]) => res(entries || []), () => res([]));
+          } catch {
+            res([]);
+          }
+        });
+        if (!batch.length) break;
         all = all.concat(batch);
-        batch = await new Promise(res => dirReader.readEntries(res));
       }
       return all;
     };
@@ -800,7 +814,7 @@ async function traverseEntry(entry: any, currentRelPath: string, result: { file:
     const subEntries = await readAllEntries();
     const nextRelPath = currentRelPath ? `${currentRelPath}/${entry.name}` : entry.name;
     for (const sub of subEntries) {
-      await traverseEntry(sub, nextRelPath, result);
+      await traverseEntry(sub, nextRelPath, result, depth + 1);
     }
   }
 }

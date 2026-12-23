@@ -1,3 +1,5 @@
+import { isValidPortNumber, isValidWgCidr, isValidWgPublicKey, shellQuote } from './shellSafe.ts';
+
 export interface WireguardPeer {
   name: string;
   publicKey: string;
@@ -205,8 +207,8 @@ export function parseWireguardStatus(rawOutput: string): WireguardServerStatus {
           const hs = line.replace('latest handshake:', '').trim();
           currentRuntimePeer.latestHandshake = hs;
           // Determine if handshake happened recently (< 3 minutes)
-          if (hs && !hs.includes('day') && !hs.includes('hour')) {
-            const minMatch = hs.match(/(\d+)\s*minute/);
+          if (hs && !/(year|month|week|day|hour)/i.test(hs)) {
+            const minMatch = hs.match(/(\d+)\s*minute/i);
             if (!minMatch || parseInt(minMatch[1] || '0', 10) < 3) {
               currentRuntimePeer.isActive = true;
             }
@@ -385,10 +387,24 @@ export function buildInstallWireguardScript(
 ): string {
   const sudo = formatSudoPrefix(useSudo, sudoPass);
   const serverAddress = options.serverAddress || '10.99.0.1/24';
-  const listenPort = options.listenPort || 51820;
+  const listenPort = options.listenPort ?? 51820;
+
+  if (!isValidWgCidr(serverAddress)) {
+    throw new Error(`Invalid WireGuard server address CIDR: ${serverAddress}`);
+  }
+  if (!isValidPortNumber(listenPort)) {
+    throw new Error(`Invalid WireGuard listen port: ${listenPort}`);
+  }
+  if (options.serverPrivateKey && !isValidWgPublicKey(options.serverPrivateKey)) {
+    throw new Error('Invalid WireGuard server private key format');
+  }
+  if (options.serverPublicKey && !isValidWgPublicKey(options.serverPublicKey)) {
+    throw new Error('Invalid WireGuard server public key format');
+  }
 
   return `
 set -e
+umask 077
 echo "=== 1. Memeriksa & Menginstal Paket WireGuard ==="
 if which apt-get >/dev/null 2>&1; then
   ${sudo}DEBIAN_FRONTEND=noninteractive apt-get update -y
@@ -412,12 +428,12 @@ echo "=== 3. Menyiapkan Kunci Server ==="
 ${sudo}mkdir -p /etc/wireguard
 ${sudo}chmod 700 /etc/wireguard
 
-SERVER_PRIV="${options.serverPrivateKey || ''}"
-SERVER_PUB="${options.serverPublicKey || ''}"
+SERVER_PRIV=${shellQuote(options.serverPrivateKey || '')}
+SERVER_PUB=${shellQuote(options.serverPublicKey || '')}
 
 if [ -z "$SERVER_PRIV" ] || [ -z "$SERVER_PUB" ]; then
   SERVER_PRIV=$(wg genkey)
-  SERVER_PUB=$(echo "$SERVER_PRIV" | wg pubkey)
+  SERVER_PUB=$(printf '%s' "$SERVER_PRIV" | wg pubkey)
 fi
 
 echo "=== 4. Mendeteksi Default Network Interface ==="
@@ -426,7 +442,7 @@ DEF_IFACE=$(ip route show default 2>/dev/null | awk '{print $5}' | head -n1)
 echo "Interface default: $DEF_IFACE"
 
 echo "=== 5. Membuat Konfigurasi /etc/wireguard/wg0.conf ==="
-cat << 'EOF' | ${sudo}tee /etc/wireguard/wg0.conf >/dev/null
+${sudo}sh -c 'umask 077; cat > /etc/wireguard/wg0.conf' << 'EOF'
 [Interface]
 Address = ${serverAddress}
 ListenPort = ${listenPort}
@@ -446,7 +462,10 @@ which firewall-cmd >/dev/null 2>&1 && (${sudo}firewall-cmd --add-port=${listenPo
 
 echo "=== 7. Mengaktifkan Service WireGuard wg0 ==="
 ${sudo}systemctl stop wg-quick@wg0 2>/dev/null || ${sudo}wg-quick down wg0 2>/dev/null || true
-${sudo}systemctl enable --now wg-quick@wg0 2>/dev/null || ${sudo}wg-quick up wg0 2>/dev/null || true
+if ! (${sudo}systemctl enable --now wg-quick@wg0 2>/dev/null || ${sudo}wg-quick up wg0); then
+  echo "WG_INSTALL_FAILED: gagal menjalankan wg0" >&2
+  exit 1
+fi
 
 echo "WG_INSTALL_SUCCESS:SERVER_PUBKEY=$SERVER_PUB"
 `.trim();
@@ -462,10 +481,20 @@ export function buildAddPeerCommand(
 ): string {
   const sudo = formatSudoPrefix(useSudo, sudoPass);
   const safeName = opts.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'user';
-  const clientIp = opts.clientIp.includes('/') ? opts.clientIp : `${opts.clientIp}/32`;
+  const clientIp = opts.clientIp.includes('/') ? opts.clientIp.trim() : `${opts.clientIp.trim()}/32`;
 
-  const privParam = opts.clientPrivateKey ? `C_PRIV="${opts.clientPrivateKey}"` : 'C_PRIV=$(wg genkey)';
-  const pubParam = opts.clientPublicKey ? `C_PUB="${opts.clientPublicKey}"` : 'C_PUB=$(echo "$C_PRIV" | wg pubkey)';
+  if (!isValidWgCidr(clientIp)) {
+    throw new Error(`Invalid client IP CIDR: ${clientIp}`);
+  }
+  if (opts.clientPrivateKey && !isValidWgPublicKey(opts.clientPrivateKey)) {
+    throw new Error('Invalid client private key format');
+  }
+  if (opts.clientPublicKey && !isValidWgPublicKey(opts.clientPublicKey)) {
+    throw new Error('Invalid client public key format');
+  }
+
+  const privParam = opts.clientPrivateKey ? `C_PRIV=${shellQuote(opts.clientPrivateKey)}` : 'C_PRIV=$(wg genkey)';
+  const pubParam = opts.clientPublicKey ? `C_PUB=${shellQuote(opts.clientPublicKey)}` : 'C_PUB=$(printf "%s" "$C_PRIV" | wg pubkey)';
 
   return `
 set -e
@@ -485,7 +514,7 @@ ${sudo}sed -i "s|CLIENT_PUB_PLACEHOLDER|$C_PUB|g" /etc/wireguard/wg0.conf
 ${sudo}chmod 600 /etc/wireguard/wg0.conf
 
 # Daftarkan langsung ke interface aktif
-${sudo}wg set wg0 peer "$C_PUB" allowed-ips "${clientIp}" 2>/dev/null || true
+${sudo}wg set wg0 peer "$C_PUB" allowed-ips ${shellQuote(clientIp)} 2>/dev/null || true
 
 echo "WG_ADD_PEER_SUCCESS:NAME=${safeName}|PRIV=$C_PRIV|PUB=$C_PUB|IP=${clientIp}"
 `.trim();
@@ -536,24 +565,89 @@ export function buildDeletePeerCommand(
   sudoPass?: string
 ): string {
   const sudo = formatSudoPrefix(useSudo, sudoPass);
+  const cleanKey = publicKey.trim();
+  if (!isValidWgPublicKey(cleanKey)) {
+    throw new Error('Invalid WireGuard public key format');
+  }
   const cleanName = clientName ? clientName.replace(/[^a-zA-Z0-9_\-]/g, '') : '';
+  const quotedKey = shellQuote(cleanKey);
 
+  // Parse [Interface] / [Peer] sections strictly and remove ONLY the [Peer] block whose PublicKey matches exactly.
   return `
+set -e
 # Hapus peer dari interface runtime
-${sudo}wg set wg0 peer "${publicKey}" remove 2>/dev/null || true
+${sudo}wg set wg0 peer ${quotedKey} remove 2>/dev/null || true
 
-# Hapus blok peer dari file konfigurasi menggunakan awk
-${sudo}awk -v key="${publicKey}" -v name="${cleanName}" '
-  BEGIN { RS = ""; ORS = "\\n\\n" }
-  (index($0, key) == 0) && (name == "" || index($0, name) == 0) { print }
-' /etc/wireguard/wg0.conf | ${sudo}tee /etc/wireguard/wg0.conf.tmp >/dev/null
+TMP_CONF="/etc/wireguard/wg0.conf.tmp.$$"
+${sudo}awk -v key=${quotedKey} '
+  function flush_block() {
+    if (in_peer && match_key) {
+      pending_comments = ""
+      block = ""
+      in_peer = 0
+      match_key = 0
+      return
+    }
+    if (pending_comments != "") printf "%s", pending_comments
+    if (block != "") printf "%s", block
+    pending_comments = ""
+    block = ""
+    in_peer = 0
+    match_key = 0
+  }
+  {
+    trimmed = $0
+    sub(/^[ \t]+/, "", trimmed)
+    sub(/[ \t\r]+$/, "", trimmed)
+    if (trimmed ~ /^\[Peer\]$/) {
+      flush_block()
+      in_peer = 1
+      block = $0 "\\n"
+      next
+    }
+    if (trimmed ~ /^\[Interface\]$/) {
+      flush_block()
+      in_peer = 0
+      block = $0 "\\n"
+      next
+    }
+    if (in_peer) {
+      block = block $0 "\\n"
+      if (trimmed ~ /^PublicKey[ \t]*=/) {
+        val = trimmed
+        sub(/^PublicKey[ \t]*=[ \t]*/, "", val)
+        sub(/[ \t]+$/, "", val)
+        if (val == key) match_key = 1
+      }
+      next
+    }
+    if (trimmed ~ /^#/) {
+      pending_comments = pending_comments $0 "\\n"
+      next
+    }
+    if (pending_comments != "") {
+      printf "%s", pending_comments
+      pending_comments = ""
+    }
+    print
+  }
+  END { flush_block() }
+' /etc/wireguard/wg0.conf | ${sudo}sh -c 'umask 077; cat > "$1"' _ "$TMP_CONF"
 
-${sudo}mv /etc/wireguard/wg0.conf.tmp /etc/wireguard/wg0.conf
-${sudo}chmod 600 /etc/wireguard/wg0.conf
+# Safety guard: only overwrite wg0.conf if temp file still contains [Interface]
+if ${sudo}grep -q '^\\[Interface\\]' "$TMP_CONF"; then
+  ${sudo}chmod 600 "$TMP_CONF"
+  ${sudo}mv "$TMP_CONF" /etc/wireguard/wg0.conf
+else
+  ${sudo}rm -f "$TMP_CONF"
+  echo "WG_DELETE_PEER_ERROR: hasil konfigurasi tidak valid (tanpa [Interface])" >&2
+  exit 1
+fi
 
 # Jika ada file .conf di /root atau /home atau /etc/wireguard, bersihkan juga
-if [ -n "${cleanName}" ]; then
-  ${sudo}rm -f "/root/${cleanName}.conf" "/home/*/${cleanName}.conf" "/etc/wireguard/clients/${cleanName}.conf" "/etc/wireguard/${cleanName}.conf" 2>/dev/null || true
+if [ -n ${shellQuote(cleanName)} ]; then
+  ${sudo}rm -f "/root/${cleanName}.conf" "/etc/wireguard/clients/${cleanName}.conf" "/etc/wireguard/${cleanName}.conf" 2>/dev/null || true
+  ${sudo}find /home -maxdepth 2 -type f -name ${shellQuote(`${cleanName}.conf`)} -delete 2>/dev/null || true
 fi
 echo "WG_DELETE_PEER_SUCCESS"
 `.trim();
@@ -615,13 +709,19 @@ export function buildPeerLogsCommand(
   sudoPass?: string
 ): string {
   const sudo = formatSudoPrefix(useSudo, sudoPass);
-  const shortKey = publicKey.slice(0, 10);
+  const cleanKey = publicKey.trim();
+  if (!isValidWgPublicKey(cleanKey)) {
+    throw new Error('Invalid WireGuard public key format');
+  }
+  const shortKey = cleanKey.slice(0, 10);
+  const quotedKey = shellQuote(cleanKey);
+  const quotedShort = shellQuote(shortKey);
   return [
     'echo "=== STATUS RUNTIME PEER (wg show wg0) ==="',
-    `${sudo}wg show wg0 2>/dev/null | grep -A 5 -F "${publicKey}" || echo "(Peer belum pernah mengirim handshake/traffic)"`,
+    `${sudo}wg show wg0 2>/dev/null | grep -A 5 -F -- ${quotedKey} || echo "(Peer belum pernah mengirim handshake/traffic)"`,
     'echo ""',
     'echo "=== LOG KERNEL / DMESG TERKAIT KEY INI ==="',
-    `(${sudo}dmesg -T 2>/dev/null || ${sudo}dmesg 2>/dev/null) | grep -i -F "${shortKey}" | tail -n 30 || echo "(Tidak ada log kernel dmesg spesifik key ini)"`,
+    `(${sudo}dmesg -T 2>/dev/null || ${sudo}dmesg 2>/dev/null) | grep -i -F -- ${quotedShort} | tail -n 30 || echo "(Tidak ada log kernel dmesg spesifik key ini)"`,
     'echo ""',
     'echo "=== STATISTIK TRANSFER PACKET (IP ROUTE / CONNTRACK) ==="',
     `(${sudo}conntrack -L -p udp --dport 51820 2>/dev/null || ${sudo}ss -u -a -p 2>/dev/null | grep 51820) | tail -n 10 || echo "(Koneksi UDP aktif tidak terdeteksi di conntrack)"`,
@@ -658,10 +758,15 @@ export function buildPeerLiveStreamCommand(
   useSudo = false,
   sudoPass?: string
 ): string {
+  const cleanKey = publicKey.trim();
+  if (!isValidWgPublicKey(cleanKey)) {
+    throw new Error('Invalid WireGuard public key format');
+  }
   const auth = useSudo && sudoPass?.trim()
     ? `echo '${sudoPass.replace(/'/g, "'\\''")}' | sudo -S -v 2>/dev/null || true`
     : '';
   const sudo = useSudo ? 'sudo ' : '';
+  const quotedKey = shellQuote(cleanKey);
 
   return `
 ${auth}
@@ -671,7 +776,7 @@ echo "module wireguard +p" | ${sudo}tee /sys/kernel/debug/dynamic_debug/control 
 # Live stream: Update peer runtime activity (handshake, bytes Rx/Tx, endpoint) continuously
 while true; do
   echo "--- [LIVE $(date +'%T')] ---"
-  ${sudo}wg show wg0 2>/dev/null | grep -A 5 -F "${publicKey}" || echo "(Menunggu traffic peer...)"
+  ${sudo}wg show wg0 2>/dev/null | grep -A 5 -F -- ${quotedKey} || echo "(Menunggu traffic peer...)"
   sleep 2
 done
 `.trim();

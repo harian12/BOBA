@@ -2188,7 +2188,24 @@ async fn resolve_db_config_with_tunnel_shared(
         .to_string();
 
     let tunnel_sess_id = format!("db_ssh_{}", ssh_sid);
-    if force_reconnect_ssh {
+    // Do NOT tear down the shared SSH session or unrelated DB tunnels when a single
+    // job asks for force_reconnect_ssh. Only tear down the specific target tunnel if
+    // the caller requested a reconnect AND no other job owns it.
+    let remote_host = config
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let default_port = match engine.as_str() {
+        "postgres" | "postgresql" => 5432,
+        "redis" => 6379,
+        _ => 3306,
+    };
+    let remote_port = config.port.unwrap_or(default_port);
+
+    if force_reconnect_ssh && !ssh_manager.has_active_session(&tunnel_sess_id) {
         for t in ssh_manager.list_active_tunnels(Some(&tunnel_sess_id)) {
             let _ = ssh_manager.stop_tunnel(&t.tunnel_id).await;
         }
@@ -2233,20 +2250,6 @@ async fn resolve_db_config_with_tunnel_shared(
             .map_err(|e| format!("Gagal membuka koneksi SSH untuk tunnel database: {}", e))?;
     }
 
-    let remote_host = config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("127.0.0.1")
-        .to_string();
-    let default_port = match engine.as_str() {
-        "postgres" | "postgresql" => 5432,
-        "redis" => 6379,
-        _ => 3306,
-    };
-    let remote_port = config.port.unwrap_or(default_port);
-
     let existing = ssh_manager
         .list_active_tunnels(Some(&tunnel_sess_id))
         .into_iter()
@@ -2256,7 +2259,7 @@ async fn resolve_db_config_with_tunnel_shared(
         t.local_port
     } else {
         let tunnel_id = format!("db_tun_{}_{}_{}", ssh_sid, remote_host, remote_port);
-        let info = ssh_manager
+        match ssh_manager
             .start_tunnel(
                 &tunnel_sess_id,
                 &tunnel_id,
@@ -2266,8 +2269,19 @@ async fn resolve_db_config_with_tunnel_shared(
                 &remote_host,
                 remote_port,
             )
-            .await?;
-        info.local_port
+            .await
+        {
+            Ok(info) => info.local_port,
+            Err(_) => {
+                // Handle concurrent creation race by re-checking active tunnels
+                ssh_manager
+                    .list_active_tunnels(Some(&tunnel_sess_id))
+                    .into_iter()
+                    .find(|t| t.tunnel_id == tunnel_id || (t.remote_host == remote_host && t.remote_port == remote_port))
+                    .map(|t| t.local_port)
+                    .ok_or_else(|| format!("Gagal membuka SSH tunnel untuk {}:{}", remote_host, remote_port))?
+            }
+        }
     };
 
     config.host = Some("127.0.0.1".to_string());

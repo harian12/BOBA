@@ -297,6 +297,7 @@ pub enum Dialect {
 enum St {
     Normal,
     Single,
+    AfterSingleQuote,
     Double,
     Backtick,
     LineComment,
@@ -316,6 +317,9 @@ struct Splitter {
     star: bool,
     block_first: bool,
     block_depth: u32,
+    sqlite_word: Vec<u8>,
+    sqlite_trigger_seen: bool,
+    sqlite_begin_depth: u32,
     tag: Vec<u8>,
     closing: Vec<u8>,
     body_start: usize,
@@ -335,6 +339,9 @@ impl Splitter {
             star: false,
             block_first: false,
             block_depth: 0,
+            sqlite_word: Vec::new(),
+            sqlite_trigger_seen: false,
+            sqlite_begin_depth: 0,
             tag: Vec::new(),
             closing: Vec::new(),
             body_start: 0,
@@ -361,13 +368,25 @@ impl Splitter {
                     self.esc = false;
                 } else if allows_backslash && b == b'\\' {
                     self.esc = true;
-                } else if (self.st == St::Single && b == b'\'')
-                    || (self.st == St::Double && b == b'"')
-                {
+                } else if self.st == St::Single && b == b'\'' {
+                    // Wait one byte to distinguish closing quote from doubled '' inside E'...'
+                    self.st = St::AfterSingleQuote;
+                } else if self.st == St::Double && b == b'"' {
                     self.st = St::Normal;
                     self.pg_escape_str = false;
                 }
                 false
+            }
+            St::AfterSingleQuote => {
+                if b == b'\'' {
+                    // Doubled quote stays inside the same literal (preserving pg_escape_str)
+                    self.st = St::Single;
+                    false
+                } else {
+                    self.st = St::Normal;
+                    self.pg_escape_str = false;
+                    self.normal(b)
+                }
             }
             St::Backtick => {
                 if b == b'`' {
@@ -388,6 +407,7 @@ impl Splitter {
                         // MySQL conditional comment is executable content
                         self.has_content = true;
                     }
+                    self.cand = if b == b'/' { b'/' } else { 0 };
                     self.star = b == b'*';
                 } else if self.dialect == Dialect::Postgres && self.cand == b'/' && b == b'*' {
                     self.cand = 0;
@@ -395,6 +415,7 @@ impl Splitter {
                     self.star = false;
                 } else if self.star && b == b'/' {
                     self.star = false;
+                    self.cand = 0;
                     if self.dialect == Dialect::Postgres && self.block_depth > 1 {
                         self.block_depth -= 1;
                     } else {
@@ -459,8 +480,29 @@ impl Splitter {
             }
             self.has_content = true;
         }
+        if self.dialect == Dialect::Sqlite {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.sqlite_word.push(b.to_ascii_uppercase());
+            } else if !self.sqlite_word.is_empty() {
+                match self.sqlite_word.as_slice() {
+                    b"TRIGGER" => self.sqlite_trigger_seen = true,
+                    b"BEGIN" | b"CASE" if self.sqlite_trigger_seen => self.sqlite_begin_depth += 1,
+                    b"END" if self.sqlite_trigger_seen && self.sqlite_begin_depth > 0 => {
+                        self.sqlite_begin_depth -= 1;
+                    }
+                    _ => {}
+                }
+                self.sqlite_word.clear();
+            }
+        }
         match b {
-            b';' => return true,
+            b';' => {
+                if self.dialect == Dialect::Sqlite && self.sqlite_trigger_seen && self.sqlite_begin_depth > 0 {
+                    self.has_content = true;
+                    return false;
+                }
+                return true;
+            }
             b'\'' => {
                 // Detect PostgreSQL E'...' / e'...' escape string literal
                 let is_pg_e = self.dialect == Dialect::Postgres && {
@@ -520,6 +562,9 @@ impl Splitter {
         self.star = false;
         self.block_first = false;
         self.block_depth = 0;
+        self.sqlite_word.clear();
+        self.sqlite_trigger_seen = false;
+        self.sqlite_begin_depth = 0;
         self.tag.clear();
         self.closing.clear();
         self.at_file_start = false;
@@ -1966,26 +2011,47 @@ impl Watermark {
 struct SharedErrorLog {
     path: String,
     lines: u64,
+    writer: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl SharedErrorLog {
+    fn new(path: String) -> Self {
+        Self { path, lines: 0, writer: None }
+    }
+
     fn write(&mut self, idx: u64, sql: &str, err: &str) {
-        if self.lines >= MAX_ERROR_LOG_LINES {
+        if self.lines >= MAX_ERROR_LOG_LINES || self.path.is_empty() {
             return;
         }
         self.lines += 1;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
+        if self.writer.is_none() {
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                self.writer = Some(std::io::BufWriter::with_capacity(16 * 1024, f));
+            }
+        }
+        if let Some(ref mut w) = self.writer {
             let _ = writeln!(
-                f,
+                w,
                 "#{} | {} | {}",
                 idx,
                 err.replace(['\r', '\n'], " "),
                 preview(sql)
             );
+            if self.lines % 16 == 0 {
+                let _ = w.flush();
+            }
+        }
+    }
+}
+
+impl Drop for SharedErrorLog {
+    fn drop(&mut self) {
+        if let Some(ref mut w) = self.writer {
+            let _ = w.flush();
         }
     }
 }
@@ -2136,10 +2202,7 @@ async fn drive_sql_parallel(
     let worker_count = conns.len();
     let mut watermark = Watermark::new_with_snapshot(resume, prog.committed_snapshot());
     let committed_off_shared = Arc::new(AtomicU64::new(resume));
-    let err_log = Arc::new(Mutex::new(SharedErrorLog {
-        path: prog.error_log.clone(),
-        lines: 0,
-    }));
+    let err_log = Arc::new(Mutex::new(SharedErrorLog::new(prog.error_log.clone())));
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<ParallelWorkerDone>();
     let mut worker_txs = Vec::with_capacity(worker_count);
     let mut free_workers: std::collections::VecDeque<usize> = (0..worker_count).collect();
@@ -2563,10 +2626,7 @@ async fn drive_csv_parallel(
     let worker_count = conns.len();
     let mut watermark = Watermark::new_with_snapshot(resume, prog.committed_snapshot());
     let committed_off_shared = Arc::new(AtomicU64::new(resume));
-    let err_log = Arc::new(Mutex::new(SharedErrorLog {
-        path: prog.error_log.clone(),
-        lines: 0,
-    }));
+    let err_log = Arc::new(Mutex::new(SharedErrorLog::new(prog.error_log.clone())));
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<ParallelWorkerDone>();
     let mut worker_txs = Vec::with_capacity(worker_count);
     let mut free_workers: std::collections::VecDeque<usize> = (0..worker_count).collect();

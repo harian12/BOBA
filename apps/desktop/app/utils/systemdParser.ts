@@ -27,7 +27,8 @@ export interface SystemdSocket {
  */
 export function safeUnitName(unit: string): string {
   if (!unit || typeof unit !== 'string') return '';
-  return unit.trim().replace(/[^a-zA-Z0-9_@\-\.:\\]/g, '');
+  const cleaned = unit.trim().replace(/[^a-zA-Z0-9_@\-\.:]/g, '').replace(/^-+/, '');
+  return cleaned;
 }
 
 /**
@@ -142,7 +143,7 @@ export function parseSystemdTimers(output: string): SystemdTimer[] {
     if (!trimmed || trimmed.startsWith('NEXT') || trimmed.includes('timers listed')) continue;
 
     // Pattern: [timings...] <unit.timer> <activates>
-    const match = trimmed.match(/^(.*?)\s+([a-zA-Z0-9_@\-\.:\\]+\.timer)\s+([a-zA-Z0-9_@\-\.:\\]+)\s*$/);
+    const match = trimmed.match(/^(.*?)\s+([a-zA-Z0-9_@\-\.:]+\.timer)\s+([a-zA-Z0-9_@\-\.:]+)\s*$/);
     if (match && match[1] !== undefined && match[2] && match[3]) {
       const unit = match[2];
       const activates = match[3];
@@ -151,15 +152,15 @@ export function parseSystemdTimers(output: string): SystemdTimer[] {
       let next = '';
       let last = '';
 
-      const naMatch = timingPart.match(/^n\/a\s+n\/a\s*(.*)$/);
+      const naMatch = timingPart.match(/^n\/a\s+n\/a\s*(.*)$/i);
       if (naMatch) {
         next = 'n/a';
         last = naMatch[1]?.trim() || 'n/a';
       } else {
-        const leftIdx = timingPart.indexOf('left');
-        if (leftIdx !== -1) {
-          next = timingPart.substring(0, leftIdx + 4).trim();
-          last = timingPart.substring(leftIdx + 4).trim();
+        const leftMatch = timingPart.match(/^(.*?\bleft)\b\s*(.*)$/i);
+        if (leftMatch) {
+          next = leftMatch[1]?.trim() || '';
+          last = leftMatch[2]?.trim() || '';
         } else {
           next = timingPart;
         }
@@ -190,7 +191,8 @@ export function parseSystemdSockets(output: string): SystemdSocket[] {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('LISTEN') || trimmed.includes('sockets listed')) continue;
 
-    const match = trimmed.match(/^(\S+)\s+([a-zA-Z0-9_@\-\.:\\]+\.socket)\s+([a-zA-Z0-9_@\-\.:\\]+)\s*$/);
+    const match = trimmed.match(/^(.+?)\s{2,}([a-zA-Z0-9_@\-\.:]+\.socket)\s+([a-zA-Z0-9_@\-\.:]+)\s*$/)
+      || trimmed.match(/^(\S+)\s+([a-zA-Z0-9_@\-\.:]+\.socket)\s+([a-zA-Z0-9_@\-\.:]+)\s*$/);
     if (match && match[1] && match[2] && match[3]) {
       result.push({
         listen: match[1],

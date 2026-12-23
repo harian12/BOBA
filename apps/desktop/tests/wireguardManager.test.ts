@@ -286,8 +286,9 @@ test('command builders contain expected flags and keywords', () => {
   assert.match(addPeerCmd, /### Client: test-device/);
   assert.match(addPeerCmd, /WG_ADD_PEER_SUCCESS/);
 
-  const deletePeerCmd = buildDeletePeerCommand('pubkeyToRemove==', 'hari', false);
-  assert.match(deletePeerCmd, /wg set wg0 peer "pubkeyToRemove==" remove/);
+  const validPubKey = 'A'.repeat(43) + '=';
+  const deletePeerCmd = buildDeletePeerCommand(validPubKey, 'hari', false);
+  assert.match(deletePeerCmd, new RegExp(`wg set wg0 peer '${validPubKey}' remove`));
   assert.match(deletePeerCmd, /awk/);
   assert.match(deletePeerCmd, /hari/);
 
@@ -302,8 +303,8 @@ test('command builders contain expected flags and keywords', () => {
   assert.match(logsCmd, /dmesg/);
   assert.match(logsCmd, /wg show wg0/);
 
-  const peerLogsCmd = buildPeerLogsCommand('myPublicKey123456789==', true, 'pass');
-  assert.match(peerLogsCmd, /myPublicKey123456789==/);
+  const peerLogsCmd = buildPeerLogsCommand(validPubKey, true, 'pass');
+  assert.match(peerLogsCmd, new RegExp(validPubKey));
   assert.match(peerLogsCmd, /dmesg/);
 
   const debugCmd = buildEnableDynamicDebugCommand(true, 'pass');
@@ -312,7 +313,7 @@ test('command builders contain expected flags and keywords', () => {
   const liveServiceCmd = buildWireguardLiveStreamCommand(true, 'pass');
   assert.match(liveServiceCmd, /journalctl -fu wg-quick@wg0/);
 
-  const livePeerCmd = buildPeerLiveStreamCommand('myPublicKey123456789==', true, 'pass');
+  const livePeerCmd = buildPeerLiveStreamCommand(validPubKey, true, 'pass');
   assert.match(livePeerCmd, /wg show wg0/);
-  assert.match(livePeerCmd, /myPublicKey123456789==/);
+  assert.match(livePeerCmd, new RegExp(validPubKey));
 });

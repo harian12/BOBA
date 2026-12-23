@@ -20,16 +20,23 @@ export const useDbmsStore = defineStore('dbms', () => {
     return vaultStore.vault.db_snippets || [];
   });
 
+  function simpleHash(input: string): string {
+    let h = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      h ^= input.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+  }
+
   async function getErdLayoutPath(dbId: string, dbName: string): Promise<string> {
     const appData = await tauriBridge.getAppDataDir();
-    // Use .boba/erd-layouts to keep it clean. For simplicity, just appData + boba-erd-layouts
-    // because getAppDataDir already includes the app bundle identifier on some platforms,
-    // but on dev it might just be Roaming\com.boba.app.
     const dir = `${appData}/erd-layouts`;
     await tauriBridge.fsCreateDir(dir).catch(() => {}); // ignore if exists
-    // Sanitize dbName to prevent path traversal
-    const safeDbName = dbName.replace(/[^a-zA-Z0-9_-]/g, '_');
-    return `${dir}/erd_layout_${dbId}_${safeDbName}.json`;
+    const safeDbId = String(dbId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeDbName = String(dbName || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const hash = simpleHash(`${dbId}\0${dbName}`);
+    return `${dir}/erd_layout_${safeDbId}_${safeDbName}_${hash}.json`;
   }
 
   async function loadErdLayout(dbId: string, dbName: string): Promise<Record<string, { x: number; y: number }>> {

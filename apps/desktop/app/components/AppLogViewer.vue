@@ -801,7 +801,7 @@ async function logFileMissing(): Promise<boolean> {
   try {
     const out = await tauriBridge.sshExecCommand(
       props.sessionId,
-      buildLogExistsCommand(target.name)
+      buildLogExistsCommand(target.name, useSudo.value)
     );
     return out.includes('__BOBA_MISSING__');
   } catch {
@@ -819,41 +819,55 @@ function missingLogMessage(): string {
   return `File log tidak ditemukan: ${target.name}. PM2 mungkin menulis log ke lokasi lain — cek dengan: pm2 describe ${app?.name}`;
 }
 
+let snapshotSeq = 0;
+let streamSeq = 0;
+let pendingLogLine = '';
+
 async function loadSnapshot() {
   if (!selected.value || !props.sessionId) return;
+  const seq = ++snapshotSeq;
   isLoadingLog.value = true;
   logError.value = null;
   try {
     if (!hasLogTarget(selected.value)) {
+      if (seq !== snapshotSeq) return;
       logError.value = missingLogMessage();
       logLines.value = [];
       return;
     }
     if (await logFileMissing()) {
+      if (seq !== snapshotSeq) return;
       logError.value = missingLogMessage();
       logLines.value = [];
       return;
     }
     const cmd = buildLogCommandWithSudo(logTargetFor(selected.value), snapshotLines.value, false, useSudo.value);
     const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
-    logLines.value = out.split('\n').slice(-MAX_LINES);
+    if (seq !== snapshotSeq) return;
+    logLines.value = out.split(/\r?\n/).slice(-MAX_LINES);
     unseenLines.value = 0;
     await scrollToBottom();
   } catch (err: any) {
+    if (seq !== snapshotSeq) return;
     logError.value = err.message || String(err);
     logLines.value = [];
   } finally {
-    isLoadingLog.value = false;
+    if (seq === snapshotSeq) isLoadingLog.value = false;
   }
 }
 
 async function startStream() {
   if (!selected.value || !props.sessionId) return;
   if (isStarting.value) return;
+  // Reset stopRequested so auto-reconnect works again after user stopped or switched apps
+  stopRequested = false;
+  pendingLogLine = '';
+  const seq = ++streamSeq;
   isStarting.value = true;
   logError.value = null;
   try {
     if (await logFileMissing()) {
+      if (seq !== streamSeq) return;
       logError.value = missingLogMessage();
       return;
     }
@@ -861,34 +875,64 @@ async function startStream() {
     const cmd = buildLogCommandWithSudo(target, snapshotLines.value, true, useSudo.value);
     const label = `${target.kind}:${target.name}`;
     const id = await tauriBridge.sshStartLogStream(props.sessionId, cmd, label);
+    if (seq !== streamSeq || stopRequested) {
+      await tauriBridge.sshStopLogStream(id).catch(() => {});
+      return;
+    }
     streamId = id;
 
-    unlistenChunk = await tauriBridge.onLogStreamChunk(id, (chunk: string) => {
-      for (const raw of chunk.split('\n')) {
+    const uChunk = await tauriBridge.onLogStreamChunk(id, (chunk: string) => {
+      if (seq !== streamSeq || streamId !== id) return;
+      const combined = pendingLogLine + chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const parts = combined.split('\n');
+      pendingLogLine = parts.pop() ?? '';
+      let added = 0;
+      for (const raw of parts) {
         if (raw === '' && logLines.value.length === 0) continue;
         logLines.value.push(raw);
+        added += 1;
       }
       if (logLines.value.length > MAX_LINES) {
         logLines.value.splice(0, logLines.value.length - MAX_LINES);
       }
-      // While paused or scrolled away, only count what is arriving so the user
-      // knows how much they are missing instead of silently losing track of it.
-      if (isPaused.value || !isPinnedToBottom.value) {
-        unseenLines.value += 1;
-      } else {
-        nextTick(() => scrollToBottom());
+      if (added > 0) {
+        if (isPaused.value || !isPinnedToBottom.value) {
+          unseenLines.value += added;
+        } else {
+          nextTick(() => scrollToBottom());
+        }
       }
     });
 
-    unlistenEnded = await tauriBridge.onLogStreamEnded(id, () => {
-      isLive.value = false;
-      streamId = null;
+    const uEnded = await tauriBridge.onLogStreamEnded(id, () => {
+      if (seq !== streamSeq) {
+        uChunk();
+        uEnded();
+        return;
+      }
+      if (pendingLogLine) {
+        logLines.value.push(pendingLogLine);
+        pendingLogLine = '';
+      }
+      const oldChunk = unlistenChunk;
+      const oldEnded = unlistenEnded;
       unlistenChunk = null;
       unlistenEnded = null;
-      // A stream that ends on its own means the connection dropped. Silently
-      // going idle would leave the user believing the log is still arriving.
+      if (oldChunk) oldChunk();
+      if (oldEnded) oldEnded();
+      isLive.value = false;
+      streamId = null;
       if (!stopRequested) scheduleReconnect();
     });
+
+    if (seq !== streamSeq || stopRequested) {
+      uChunk();
+      uEnded();
+      await tauriBridge.sshStopLogStream(id).catch(() => {});
+      return;
+    }
+    unlistenChunk = uChunk;
+    unlistenEnded = uEnded;
 
     isLive.value = true;
     isPaused.value = false;
@@ -896,12 +940,13 @@ async function startStream() {
     streamStatus.value = 'live';
     reconnectAttempt.value = 0;
   } catch (err: any) {
+    if (seq !== streamSeq) return;
     logError.value = err.message || String(err);
     isLive.value = false;
     streamId = null;
     if (!stopRequested) scheduleReconnect();
   } finally {
-    isStarting.value = false;
+    if (seq === streamSeq) isStarting.value = false;
   }
 }
 

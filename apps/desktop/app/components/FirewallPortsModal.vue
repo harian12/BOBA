@@ -524,6 +524,7 @@ import { Icon } from '@iconify/vue';
 import { tauriBridge } from '../services/tauriBridge';
 import { useDialogStore } from '../stores/dialogStore';
 import { parseListeningPorts, parseUfwStatus, buildUfwCommand, buildSsCommand, type ListeningPortItem, type FirewallStatus } from '../utils/firewallParser.js';
+import { isValidCidrOrIp, isValidUfwAction, isValidUfwPortSpec, isValidUfwProto, shellQuote } from '../utils/shellSafe';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -627,9 +628,7 @@ async function fetchData() {
 async function execUfwAction(cmdAction: 'enable' | 'disable' | 'reload') {
   isActionLoading.value = true;
   try {
-    const cmd = buildUfwCommand(cmdAction, '', useSudo.value);
-    // Add force for enable/disable to avoid prompts
-    const finalCmd = cmdAction === 'enable' ? `${cmd} --force` : cmd;
+    const finalCmd = buildUfwCommand(cmdAction, '', useSudo.value, cmdAction === 'enable');
     await tauriBridge.sshExecCommand(props.sessionId, finalCmd);
     const actionLabel = cmdAction === 'enable' ? 'diaktifkan' : cmdAction === 'disable' ? 'dinonaktifkan' : 'dimuat ulang (reload)';
     const msg = `UFW firewall berhasil ${actionLabel}`;
@@ -671,8 +670,8 @@ async function deleteRule(index: number) {
   isActionLoading.value = true;
   deletingRuleIndex.value = index;
   try {
-    const cmd = buildUfwCommand('delete', index.toString(), useSudo.value);
-    await tauriBridge.sshExecCommand(props.sessionId, `${cmd} --force`);
+    const cmd = buildUfwCommand('delete', index.toString(), useSudo.value, true);
+    await tauriBridge.sshExecCommand(props.sessionId, cmd);
     const msg = `Rule firewall [${index}] berhasil dihapus`;
     setFlashMessage(msg);
     dialogStore.showToast(msg, 'success', 2500);
@@ -686,27 +685,42 @@ async function deleteRule(index: number) {
 }
 
 async function submitAddRule() {
-  if (!newRule.value.port) return;
+  const portInput = newRule.value.port.trim();
+  if (!portInput) return;
+  const action = newRule.value.action.trim().toLowerCase();
+  const proto = newRule.value.protocol.trim().toLowerCase();
+  const from = newRule.value.from.trim();
+
+  if (!isValidUfwAction(action)) {
+    dialogStore.showToast('Aksi firewall tidak valid.', 'error');
+    return;
+  }
+  if (!isValidUfwPortSpec(portInput)) {
+    dialogStore.showToast('Format port tidak valid (contoh: 80, 8000:8080, 443/tcp).', 'error');
+    return;
+  }
+  if (!isValidUfwProto(proto)) {
+    dialogStore.showToast('Protokol tidak valid (tcp/udp).', 'error');
+    return;
+  }
+  if (from && !isValidCidrOrIp(from)) {
+    dialogStore.showToast('Alamat IP/CIDR sumber tidak valid.', 'error');
+    return;
+  }
+
   isActionLoading.value = true;
   try {
-    // Build rule string: allow|deny|reject [from <ip>] to any port <port> [proto <proto>]
-    let ruleStr = `${newRule.value.action}`;
-    if (newRule.value.from && newRule.value.from.trim() !== '') {
-      ruleStr += ` from ${newRule.value.from.trim()}`;
+    const args: string[] = [action];
+    if (from) {
+      args.push('from', shellQuote(from));
     }
-    
-    // Add port and protocol
-    if (newRule.value.port.includes('/')) {
-      ruleStr += ` to any port ${newRule.value.port}`; // user typed 80/tcp manually
-    } else {
-      ruleStr += ` to any port ${newRule.value.port}`;
-      if (newRule.value.protocol) {
-        ruleStr += ` proto ${newRule.value.protocol}`;
-      }
+    args.push('to', 'any', 'port', shellQuote(portInput));
+    if (!portInput.includes('/') && proto) {
+      args.push('proto', proto);
     }
 
     const base = useSudo.value ? 'sudo ufw' : 'ufw';
-    await tauriBridge.sshExecCommand(props.sessionId, `${base} ${ruleStr}`);
+    await tauriBridge.sshExecCommand(props.sessionId, `${base} ${args.join(' ')}`);
     
     const msg = `Aturan firewall (${newRule.value.action.toUpperCase()} port ${newRule.value.port}) berhasil ditambahkan`;
     setFlashMessage(msg);

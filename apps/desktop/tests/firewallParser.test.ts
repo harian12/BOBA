@@ -116,10 +116,10 @@ test('parseUfwStatus inactive', () => {
 });
 
 test('buildUfwCommand and others', () => {
-  assert.equal(buildUfwCommand('allow', '80/tcp'), 'sudo ufw allow 80/tcp');
+  assert.equal(buildUfwCommand('allow', '80/tcp'), "sudo ufw allow '80/tcp'");
   assert.equal(buildUfwCommand('delete', 2), 'sudo ufw delete 2');
   assert.equal(buildUfwCommand('enable'), 'sudo ufw enable');
-  assert.equal(buildUfwCommand('allow', '80', false), 'ufw allow 80');
+  assert.equal(buildUfwCommand('allow', '80', false), "ufw allow '80'");
   
   assert.equal(buildSsCommand(), 'sudo ss -tulpn');
   assert.equal(buildSsCommand(false), 'ss -tulpn');

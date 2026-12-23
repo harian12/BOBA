@@ -36,7 +36,7 @@ const STREAM_ROW_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const META_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const WRITER_JOIN_ABORT_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITER_JOIN_ABORT_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GZIP_ASYNC_THRESHOLD: usize = 16 * 1024;
@@ -728,8 +728,8 @@ fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out:
         ColKind::Uint32 => row.try_get::<u32, _>(idx).map(|v| write_int(v, out)).is_ok(),
         ColKind::Uint16 => row.try_get::<u16, _>(idx).map(|v| write_int(v, out)).is_ok(),
         ColKind::Uint8 => row.try_get::<u8, _>(idx).map(|v| write_int(v, out)).is_ok(),
-        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_f64(v, out)).is_ok(),
-        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_f64(v as f64, out)).is_ok(),
+        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_pg_f64(v, out)).is_ok(),
+        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_pg_f32(v, out)).is_ok(),
         ColKind::Decimal => row.try_get::<rust_decimal::Decimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::BigDecimal => row.try_get::<bigdecimal::BigDecimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Str => row.try_get::<&str, _>(idx).map(|s| write_mysql_escaped_str(s, out)).is_ok(),
@@ -830,8 +830,8 @@ fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &m
         ColKind::Int64 => row.try_get::<i64, _>(idx).map(|v| write_int(v, out)).is_ok(),
         ColKind::Int32 => row.try_get::<i32, _>(idx).map(|v| write_int(v, out)).is_ok(),
         ColKind::Int16 => row.try_get::<i16, _>(idx).map(|v| write_int(v, out)).is_ok(),
-        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_f64(v, out)).is_ok(),
-        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_f64(v as f64, out)).is_ok(),
+        ColKind::Float64 => row.try_get::<f64, _>(idx).map(|v| write_pg_f64(v, out)).is_ok(),
+        ColKind::Float32 => row.try_get::<f32, _>(idx).map(|v| write_pg_f32(v, out)).is_ok(),
         ColKind::BigDecimal => row.try_get::<bigdecimal::BigDecimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Decimal => row.try_get::<rust_decimal::Decimal, _>(idx).map(|v| { let _ = write!(out, "{}", v); }).is_ok(),
         ColKind::Uuid => row.try_get::<uuid::Uuid, _>(idx).map(|u| { let _ = write!(out, "'{}'", u); }).is_ok(),
@@ -4702,11 +4702,16 @@ pub async fn run_streaming_dump(
                         }
                         if e != "STOPPED" && stop_signal.load(Ordering::Relaxed) == STOP_NONE {
                             crate::commands::log_msg(&format!(
-                                "[dbms_dump] Membatalkan worker tabel lain karena error: {}",
+                                "[dbms_dump] Menghentikan worker tabel lain secara kooperatif karena error: {}",
                                 e
                             ));
-                            worker_set.abort_all();
-                            break;
+                            // Cooperative stop so blocking disk writers finish cleanly before returning
+                            let _ = stop_signal.compare_exchange(
+                                STOP_NONE,
+                                STOP_PAUSE,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
                         }
                     }
                     Err(e) => {
@@ -4716,8 +4721,12 @@ pub async fn run_streaming_dump(
                         if first_err.is_none() {
                             first_err = Some(format!("Task panic: {}", e));
                         }
-                        worker_set.abort_all();
-                        break;
+                        let _ = stop_signal.compare_exchange(
+                            STOP_NONE,
+                            STOP_PAUSE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                     }
                 }
             }

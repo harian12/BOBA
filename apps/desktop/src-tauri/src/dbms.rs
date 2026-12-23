@@ -816,18 +816,96 @@ fn is_select_like_for_engine(stmt: &str, engine: &str) -> bool {
             | "DESC"
             | "EXPLAIN"
             | "PRAGMA"
-            | "WITH"
             | "VALUES"
             | "TABLE"
             | "CALL"
     ) {
         return true;
     }
+    if upper == "WITH" {
+        // Data-modifying CTEs (WITH d AS (DELETE ...) SELECT ...) are NOT read-only
+        return !has_dml_keyword_outside_strings(rest, engine);
+    }
     if is_mysql && matches!(upper.as_str(), "CHECK" | "OPTIMIZE" | "REPAIR" | "ANALYZE") {
         return true;
     }
     if matches!(upper.as_str(), "INSERT" | "UPDATE" | "DELETE") {
         return has_top_level_returning_keyword(rest, engine);
+    }
+    false
+}
+
+fn has_dml_keyword_outside_strings(sql: &str, engine: &str) -> bool {
+    let eng = engine.to_ascii_lowercase();
+    let is_mysql = matches!(eng.as_str(), "mysql" | "mariadb");
+    let is_pg = matches!(eng.as_str(), "postgres" | "postgresql");
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_escape = false;
+    while i < len {
+        let b = bytes[i];
+        let next = if i + 1 < len { Some(bytes[i + 1]) } else { None };
+        if in_single {
+            if in_escape && b == b'\\' && next.is_some() { i += 2; continue; }
+            if b == b'\'' {
+                if next == Some(b'\'') { i += 2; continue; }
+                in_single = false;
+            }
+            i += 1; continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if next == Some(b'"') { i += 2; continue; }
+                in_double = false;
+            }
+            i += 1; continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if next == Some(b'`') { i += 2; continue; }
+                in_backtick = false;
+            }
+            i += 1; continue;
+        }
+        if (b == b'-' && next == Some(b'-')) || (is_mysql && b == b'#') {
+            while i < len && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if is_pg && bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' { depth += 1; i += 2; }
+                else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' { depth -= 1; i += 2; }
+                else { i += 1; }
+            }
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            in_escape = is_mysql || (is_pg && i > 0 && matches!(bytes[i - 1], b'E' | b'e'));
+            i += 1; continue;
+        }
+        if b == b'"' { in_double = true; i += 1; continue; }
+        if !is_pg && b == b'`' { in_backtick = true; i += 1; continue; }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            let word = &bytes[start..i];
+            if word.eq_ignore_ascii_case(b"INSERT")
+                || word.eq_ignore_ascii_case(b"UPDATE")
+                || word.eq_ignore_ascii_case(b"DELETE")
+                || word.eq_ignore_ascii_case(b"MERGE")
+            {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
     }
     false
 }
@@ -1353,9 +1431,12 @@ impl DbmsManager {
 
     pub fn pause_streaming_dump(&self, dump_id: &str) -> bool {
         if let Some(sig) = self.active_dumps.lock().get(dump_id) {
-            sig.store(
+            // Never downgrade STOP_CANCEL back to STOP_PAUSE
+            let _ = sig.compare_exchange(
+                crate::dbms_dump::STOP_NONE,
                 crate::dbms_dump::STOP_PAUSE,
-                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
             );
             true
         } else {
@@ -1628,6 +1709,9 @@ impl DbmsManager {
                 Ok(format!("Connected to SQLite database successfully! Version: {}", row.0))
             }
             "redis" => {
+                if config.ssl == Some(true) {
+                    return Err("Redis TLS (rediss://) belum didukung pada build ini.".to_string());
+                }
                 let url = Self::build_redis_url(config);
 
                 let client = redis::Client::open(url).map_err(|e| format!("Redis Client error: {}", e))?;
@@ -2139,6 +2223,9 @@ impl DbmsManager {
                 })
             }
             "redis" => {
+                if config.ssl == Some(true) {
+                    return Err("Redis TLS (rediss://) belum didukung pada build ini.".to_string());
+                }
                 let url = Self::build_redis_url(config);
                 let client = redis::Client::open(url).map_err(|e| format!("Redis Client error: {}", e))?;
                 let mut conn = client
@@ -3247,6 +3334,9 @@ impl DbmsManager {
                 })
             }
             "redis" => {
+                if config.ssl == Some(true) {
+                    return Err("Redis TLS (rediss://) belum didukung pada build ini.".to_string());
+                }
                 let url = Self::build_redis_url(config);
 
                 let client = redis::Client::open(url).map_err(|e| format!("Redis error: {}", e))?;

@@ -967,6 +967,7 @@ import {
   type DockerVolume,
   type DockerNetwork
 } from '../utils/dockerParser';
+import { isValidDockerRef, shellQuote } from '../utils/shellSafe';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -1152,15 +1153,23 @@ async function fetchData(silent: boolean = false) {
 }
 
 function execContainerShell(c: DockerContainer) {
-  const cmd = buildDockerCommand(`docker exec -it ${c.names} sh`, useSudo.value);
+  if (!isValidDockerRef(c.names)) {
+    dialogStore.showToast('Nama container tidak valid.', 'error');
+    return;
+  }
+  const cmd = buildDockerCommand(`docker exec -it -- ${shellQuote(c.names)} sh`, useSudo.value);
   tauriBridge.sshWrite(props.sessionId, `${cmd}\n`);
   emit('close');
 }
 
 async function runContainerAction(c: DockerContainer, action: 'start' | 'stop' | 'restart') {
+  if (!isValidDockerRef(c.id)) {
+    dialogStore.showToast('ID container tidak valid.', 'error');
+    return;
+  }
   actionLoadingId.value = c.id;
   try {
-    const cmd = buildDockerCommand(`docker ${action} ${c.id}`, useSudo.value);
+    const cmd = buildDockerCommand(`docker ${action} -- ${shellQuote(c.id)}`, useSudo.value);
     await tauriBridge.sshExecCommand(props.sessionId, cmd);
     const actionLabel = action === 'restart' ? 'Restart' : action === 'start' ? 'Start' : 'Stop';
     const msg = `${actionLabel} container "${c.names}" berhasil`;
@@ -1205,9 +1214,13 @@ async function confirmDeleteContainer(c: DockerContainer) {
   });
   if (!ok) return;
 
+  if (!isValidDockerRef(c.id)) {
+    dialogStore.showToast('ID container tidak valid.', 'error');
+    return;
+  }
   actionLoadingId.value = c.id;
   try {
-    const cmd = buildDockerCommand(`docker rm -f ${c.id}`, useSudo.value);
+    const cmd = buildDockerCommand(`docker rm -f -- ${shellQuote(c.id)}`, useSudo.value);
     await tauriBridge.sshExecCommand(props.sessionId, cmd);
     const msg = `Container "${c.names}" berhasil dihapus`;
     setFlashMessage(msg);
@@ -1230,9 +1243,13 @@ async function confirmDeleteImage(img: DockerImage) {
   });
   if (!ok) return;
 
+  if (!isValidDockerRef(img.id)) {
+    dialogStore.showToast('ID image tidak valid.', 'error');
+    return;
+  }
   actionLoadingId.value = img.id;
   try {
-    const cmd = buildDockerCommand(`docker rmi ${img.id}`, useSudo.value);
+    const cmd = buildDockerCommand(`docker rmi -- ${shellQuote(img.id)}`, useSudo.value);
     await tauriBridge.sshExecCommand(props.sessionId, cmd);
     const msg = `Image "${imgLabel}" berhasil dihapus`;
     setFlashMessage(msg);
@@ -1254,9 +1271,13 @@ async function confirmDeleteVolume(v: DockerVolume) {
   });
   if (!ok) return;
 
+  if (!isValidDockerRef(v.name)) {
+    dialogStore.showToast('Nama volume tidak valid.', 'error');
+    return;
+  }
   actionLoadingId.value = v.name;
   try {
-    const cmd = buildDockerCommand(`docker volume rm ${v.name}`, useSudo.value);
+    const cmd = buildDockerCommand(`docker volume rm -- ${shellQuote(v.name)}`, useSudo.value);
     await tauriBridge.sshExecCommand(props.sessionId, cmd);
     const msg = `Volume "${v.name}" berhasil dihapus`;
     setFlashMessage(msg);
@@ -1278,9 +1299,13 @@ async function confirmDeleteNetwork(net: DockerNetwork) {
   });
   if (!ok) return;
 
+  if (!isValidDockerRef(net.id)) {
+    dialogStore.showToast('ID network tidak valid.', 'error');
+    return;
+  }
   actionLoadingId.value = net.id;
   try {
-    const cmd = buildDockerCommand(`docker network rm ${net.id}`, useSudo.value);
+    const cmd = buildDockerCommand(`docker network rm -- ${shellQuote(net.id)}`, useSudo.value);
     await tauriBridge.sshExecCommand(props.sessionId, cmd);
     const msg = `Network "${net.name}" berhasil dihapus`;
     setFlashMessage(msg);
@@ -1306,10 +1331,11 @@ async function openLogs(c: DockerContainer) {
 }
 
 async function fetchLogs(c: DockerContainer) {
-  if (!c) return;
+  if (!c || !isValidDockerRef(c.id)) return;
+  const safeTail = Math.max(10, Math.min(5000, Number(logTailLines.value) || 100));
   isLogsLoading.value = true;
   try {
-    const cmd = buildDockerCommand(`docker logs --tail ${logTailLines.value} ${c.id}`, useSudo.value);
+    const cmd = buildDockerCommand(`docker logs --tail ${safeTail} -- ${shellQuote(c.id)}`, useSudo.value);
     const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
     logContent.value = out;
 

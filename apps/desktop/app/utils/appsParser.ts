@@ -311,7 +311,7 @@ export function buildLogCommand(target: LogTarget, lines: number, follow: boolea
     }
     case 'file':
     default:
-      return `tail -n ${n}${f} ${shellQuote(target.name)}`;
+      return `tail -n ${n}${f} ${shellArgForPath(target.name)}`;
   }
 }
 
@@ -342,9 +342,9 @@ export function buildLogCommandWithSudo(
   if (!useSudo) return base;
   if (sudoPass && sudoPass.trim()) {
     const escaped = sudoPass.replace(/'/g, "'\\''");
-    return `echo '${escaped}' | sudo -S ${base}`;
+    return `echo '${escaped}' | sudo -S -p '' ${base}`;
   }
-  return `sudo ${base}`;
+  return `sudo -n ${base}`;
 }
 
 /** PM2 writes logs to ~/.pm2/logs/<name>-out.log and <name>-error.log. */
@@ -369,8 +369,9 @@ export function resolvePm2LogPath(
  * Check the file exists before tailing, so we can explain a missing log instead
  * of dumping a raw `tail: cannot open ...` message into the viewer.
  */
-export function buildLogExistsCommand(path: string): string {
-  return `test -f ${shellArgForPath(path)} && echo __BOBA_EXISTS__ || echo __BOBA_MISSING__`;
+export function buildLogExistsCommand(path: string, useSudo: boolean = false): string {
+  const pfx = useSudo ? 'sudo -n ' : '';
+  return `${pfx}test -f ${shellArgForPath(path)} && echo __BOBA_EXISTS__ || echo __BOBA_MISSING__`;
 }
 
 /** A path argument that keeps a leading `~` expandable by the shell. */

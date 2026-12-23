@@ -338,7 +338,8 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue';
 import { Icon } from '@iconify/vue';
-import { parseCrontab, serializeCrontab, describeCronSchedule, type CronJobItem } from '../utils/cronParser';
+import { parseCrontabDocument, serializeCrontab, describeCronSchedule, isValidCronSchedule, type CronJobItem } from '../utils/cronParser';
+import { shellQuote } from '../utils/shellSafe';
 import { tauriBridge } from '../services/tauriBridge';
 import { useDialogStore } from '../stores/dialogStore';
 
@@ -363,6 +364,9 @@ const isLoading = ref(false);
 const runningJobId = ref<string | null>(null);
 const deletingJobId = ref<string | null>(null);
 const jobs = ref<CronJobItem[]>([]);
+const cronEnvLines = ref<string[]>([]);
+const cronHeaderComments = ref<string[]>([]);
+let fetchSeq = 0;
 
 const showForm = ref(false);
 const editingJob = ref<CronJobItem | null>(null);
@@ -384,35 +388,47 @@ const humanSchedule = computed(() => describeCronSchedule(computedSchedule.value
 
 const fetchData = async () => {
   if (!props.isOpen || !props.sessionId) return;
+  const seq = ++fetchSeq;
+  const tabAtStart = activeTab.value;
   isLoading.value = true;
   jobs.value = [];
+  cronEnvLines.value = [];
+  cronHeaderComments.value = [];
 
-  const cmd = activeTab.value === 'user'
-    ? (useSudo.value ? 'sudo crontab -l' : 'crontab -l')
+  const cmd = tabAtStart === 'user'
+    ? (useSudo.value ? 'sudo crontab -l 2>/dev/null || true' : 'crontab -l 2>/dev/null || true')
     : (useSudo.value ? 'sudo cat /etc/crontab' : 'cat /etc/crontab');
 
   try {
     const res = await tauriBridge.sshExecCommand(props.sessionId, cmd);
-    jobs.value = parseCrontab(res || '', activeTab.value);
+    if (seq !== fetchSeq || activeTab.value !== tabAtStart) return;
+    const doc = parseCrontabDocument(res || '', tabAtStart);
+    jobs.value = doc.jobs;
+    cronEnvLines.value = doc.envLines;
+    cronHeaderComments.value = doc.headerComments;
   } catch (e: any) {
+    if (seq !== fetchSeq) return;
     dialogStore.showToast(`Error: ${e.message || e}`, 'error');
   } finally {
-    isLoading.value = false;
+    if (seq === fetchSeq) isLoading.value = false;
   }
 };
 
 const doSaveJobs = async (newJobsList: CronJobItem[]) => {
   try {
-    const serialized = serializeCrontab(newJobsList) + '\n';
-    const base64 = btoa(unescape(encodeURIComponent(serialized)));
+    const serialized = serializeCrontab(newJobsList, cronEnvLines.value, cronHeaderComments.value);
+    const bytes = new TextEncoder().encode(serialized);
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    const base64 = btoa(bin);
 
     let cmd = '';
     if (activeTab.value === 'user') {
       const setCmd = useSudo.value ? 'sudo crontab -' : 'crontab -';
-      cmd = `echo "${base64}" | base64 -d | ${setCmd}`;
+      cmd = `printf '%s' ${shellQuote(base64)} | base64 -d | ${setCmd}`;
     } else {
       const setCmd = useSudo.value ? 'sudo tee /etc/crontab > /dev/null' : 'tee /etc/crontab > /dev/null';
-      cmd = `echo "${base64}" | base64 -d | ${setCmd}`;
+      cmd = `printf '%s' ${shellQuote(base64)} | base64 -d | ${setCmd}`;
     }
 
     await tauriBridge.sshExecCommand(props.sessionId, cmd);
@@ -420,6 +436,7 @@ const doSaveJobs = async (newJobsList: CronJobItem[]) => {
     await fetchData();
   } catch (e: any) {
     dialogStore.showToast(`Gagal menyimpan: ${e.message || e}`, 'error');
+    throw e;
   }
 };
 
@@ -427,7 +444,20 @@ const runJob = async (job: CronJobItem) => {
   runningJobId.value = job.id;
   try {
     dialogStore.showToast('Menjalankan cron job...', 'info', 2000);
-    const cmdToRun = useSudo.value ? `sudo ${job.command}` : job.command;
+    let rawCmd = job.command.trim();
+    let runUser = '';
+    if (job.source === 'system') {
+      // /etc/crontab format: <schedule> <user> <command>
+      const m = rawCmd.match(/^([a-zA-Z_][a-zA-Z0-9_.\-]*)\s+([\s\S]+)$/);
+      if (m && m[1] && m[2]) {
+        runUser = m[1];
+        rawCmd = m[2];
+      }
+    }
+    const quotedCmd = shellQuote(rawCmd);
+    const cmdToRun = runUser && useSudo.value
+      ? `sudo -u ${shellQuote(runUser)} sh -c ${quotedCmd}`
+      : (useSudo.value ? `sudo sh -c ${quotedCmd}` : `sh -c ${quotedCmd}`);
     const output = await tauriBridge.sshExecCommand(props.sessionId, cmdToRun);
     dialogStore.showToast(`Cron job selesai: ${output ? output.slice(0, 100) : 'Tanpa error'}`, 'success', 3000);
   } catch (e: any) {
@@ -500,8 +530,13 @@ const editJob = (job: CronJobItem) => {
 };
 
 const saveForm = async () => {
-  if (!formCommand.value.trim()) {
+  const cleanCmd = formCommand.value.replace(/[\r\n]+/g, ' ').trim();
+  if (!cleanCmd) {
     dialogStore.showToast('Command harus diisi', 'error');
+    return;
+  }
+  if (!isValidCronSchedule(computedSchedule.value)) {
+    dialogStore.showToast(`Jadwal cron tidak valid: ${computedSchedule.value}`, 'error');
     return;
   }
 
@@ -514,7 +549,7 @@ const saveForm = async () => {
     dayOfMonth: formDom.value,
     month: formMonth.value,
     dayOfWeek: formDow.value,
-    command: formCommand.value.trim(),
+    command: cleanCmd,
     comment: formComment.value.trim() || undefined,
     enabled: editingJob.value ? editingJob.value.enabled : true,
     humanDescription: humanSchedule.value,
@@ -529,8 +564,12 @@ const saveForm = async () => {
     newJobsList.push(newJob);
   }
 
-  await doSaveJobs(newJobsList);
-  showForm.value = false;
+  try {
+    await doSaveJobs(newJobsList);
+    showForm.value = false;
+  } catch {
+    // toast already shown by doSaveJobs; keep form open
+  }
 };
 
 watch(activeTab, () => {

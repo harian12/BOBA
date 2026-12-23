@@ -39,6 +39,7 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
   let batchTimer: any = null;
   let isCancellingAll = false;
   let cancelAllTimeout: any = null;
+  const cancelledIds = new Set<string>();
   const isRetryingAll = ref(false);
   const concurrencyChangeResolvers: Set<() => void> = new Set();
 
@@ -153,7 +154,10 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
     }
 
     tauriBridge.onSftpProgress((payload: any) => {
-      if (isCancellingAll) {
+      if (cancelledIds.has(payload.transfer_id)) {
+        return;
+      }
+      if (isCancellingAll && payload.status === 'transferring') {
         return;
       }
       const item = transferMap.get(payload.transfer_id) || transfers.value.find(t => t.id === payload.transfer_id);
@@ -389,6 +393,11 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
         tauriBridge.sshExecCommand(item.sessionId, cleanCmd).catch(() => {});
       }
       // Langsung hapus item dari antrean agar tidak nyangkut di list UI
+      cancelledIds.add(transferId);
+      if (cancelledIds.size > 500) {
+        const first = cancelledIds.values().next().value;
+        if (first) cancelledIds.delete(first);
+      }
       transferMap.delete(transferId);
       transfers.value = transfers.value.filter(t => t.id !== transferId);
       triggerRef(transfers);
@@ -400,7 +409,16 @@ export const useTransferQueueStore = defineStore('transferQueue', () => {
     if (cancelAllTimeout) clearTimeout(cancelAllTimeout);
     cancelAllTimeout = setTimeout(() => {
       isCancellingAll = false;
-    }, 2000);
+    }, 1500);
+
+    for (const t of transfers.value) {
+      if (t.status === 'transferring' || t.status === 'pending') {
+        cancelledIds.add(t.id);
+      }
+    }
+    const resolvers = Array.from(concurrencyChangeResolvers);
+    concurrencyChangeResolvers.clear();
+    resolvers.forEach(r => r());
 
     tauriBridge.sftpCancelAll().catch(() => {});
     if (batchTimer) {

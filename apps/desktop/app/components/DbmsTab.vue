@@ -2804,7 +2804,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted, markRaw } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import { Icon } from '@iconify/vue';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { useDialogStore } from '../stores/dialogStore.js';
@@ -2813,7 +2813,7 @@ import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
 import { useDbImportQueueStore } from '../stores/dbImportQueueStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
-import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery, getSqlSuggestions, type SqlSuggestionItem } from '../utils/dbmsSql.js';
+import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, splitSqlStatements, buildSelectTableQuery, getSqlSuggestions, type SqlSuggestionItem } from '../utils/dbmsSql.js';
 import {
   buildPersistedDbmsWorkspace,
   cancelPendingDbmsWorkspaceSave,
@@ -3097,10 +3097,7 @@ async function executeAddColumn() {
   if (!addColumnSqlPreview.value || !props.tab.dbConnection) return;
   executing.value = true;
   try {
-    const queries = addColumnSqlPreview.value
-      .split(';')
-      .map(q => q.trim())
-      .filter(q => q.length > 0);
+    const queries = splitSqlStatements(addColumnSqlPreview.value);
 
     for (const q of queries) {
       await tauriBridge.dbmsExecuteQuery(
@@ -3575,21 +3572,22 @@ function toggleSelectAllRows() {
 
 async function confirmBulkDeleteRows() {
   if (selectedRowIndices.value.length === 0 || !activeTable.value || !queryResult.value) return;
-  const pk = getTablePrimaryKey(activeTable.value);
-  if (!pk || queryResult.value.columns.indexOf(pk.name) === -1) {
+  const pks = getTablePrimaryKeys(activeTable.value);
+  const cols = queryResult.value.columns;
+  const pkInfos = pks.map(pk => ({ pk, idx: cols.indexOf(pk.name) }));
+  if (pkInfos.length === 0 || pkInfos.some(p => p.idx === -1)) {
     await dialogStore.alert({
       title: 'Hapus Massal Tidak Didukung',
-      description: `Tabel "${activeTable.value.name}" tidak memiliki primary key yang terlihat pada hasil query.`,
+      description: `Tabel "${activeTable.value.name}" tidak memiliki seluruh kolom primary key yang terlihat pada hasil query.`,
       variant: 'error',
     });
     return;
   }
 
-  const pkIdx = queryResult.value.columns.indexOf(pk.name);
   const selectedRows = selectedRowIndices.value.map(idx => queryResult.value?.rows[idx]).filter((r): r is any[] => Boolean(r));
-  const pkValues = selectedRows.map(r => r[pkIdx]).filter(v => v !== null && v !== undefined);
+  const validRows = selectedRows.filter(r => pkInfos.every(p => r[p.idx] !== null && r[p.idx] !== undefined));
 
-  if (pkValues.length === 0) {
+  if (validRows.length === 0) {
     await dialogStore.alert({
       title: 'Hapus Gagal',
       description: 'Tidak ada nilai primary key yang valid pada baris yang dipilih.',
@@ -3599,9 +3597,9 @@ async function confirmBulkDeleteRows() {
   }
 
   const confirmed = await dialogStore.confirm({
-    title: `Hapus ${pkValues.length} Baris Terpilih?`,
-    description: `Apakah Anda yakin ingin menghapus ${pkValues.length} baris data dari tabel "${activeTable.value.name}"? Tindakan ini tidak dapat dibatalkan.`,
-    confirmText: `Hapus ${pkValues.length} Baris`,
+    title: `Hapus ${validRows.length} Baris Terpilih?`,
+    description: `Apakah Anda yakin ingin menghapus ${validRows.length} baris data dari tabel "${activeTable.value.name}"? Tindakan ini tidak dapat dibatalkan.`,
+    confirmText: `Hapus ${validRows.length} Baris`,
     isDestructive: true,
   });
 
@@ -3610,8 +3608,17 @@ async function confirmBulkDeleteRows() {
   const targetTab = activeQueryTab.value;
   const page = currentPage.value;
   const tableName = activeTable.value.name;
-  const inList = pkValues.map(v => sqlLiteral(engine.value, v)).join(', ');
-  const sql = `DELETE FROM ${qi(tableName)} WHERE ${qi(pk.name)} IN (${inList});`;
+  let whereClause = '';
+  if (pkInfos.length === 1) {
+    const only = pkInfos[0]!;
+    const inList = validRows.map(r => sqlLiteral(engine.value, r[only.idx])).join(', ');
+    whereClause = `${qi(only.pk.name)} IN (${inList})`;
+  } else {
+    whereClause = validRows
+      .map(r => `(${pkInfos.map(p => `${qi(p.pk.name)} = ${sqlLiteral(engine.value, r[p.idx])}`).join(' AND ')})`)
+      .join(' OR ');
+  }
+  const sql = `DELETE FROM ${qi(tableName)} WHERE ${whereClause};`;
 
   if (targetTab) {
     targetTab.text = sql;
@@ -4248,6 +4255,7 @@ const cancelledQueryIds = new Set<string>();
 const queryReqSeqByTab: Record<string, number> = {};
 const countReqSeqByTab: Record<string, number> = {};
 let explainReqSeq = 0;
+let schemaReqSeq = 0;
 
 const activeTabQueryId = computed<string | null>(() => {
   const id = activeQueryTabId.value;
@@ -4653,10 +4661,7 @@ async function executeEditColumn() {
   if (!editColumnSqlPreview.value || !props.tab.dbConnection) return;
   executing.value = true;
   try {
-    const stmts = editColumnSqlPreview.value
-      .split(';')
-      .map(s => s.trim())
-      .filter(s => s.length > 0);
+    const stmts = splitSqlStatements(editColumnSqlPreview.value);
 
     for (const stmt of stmts) {
       await tauriBridge.dbmsExecuteQuery(
@@ -5231,8 +5236,44 @@ const filteredTables = computed(() => {
   );
 });
 
-function getTablePrimaryKey(tbl: DbTableMeta) {
-  return tbl.columns.find(c => c.is_primary_key);
+function getTablePrimaryKeys(tbl: DbTableMeta) {
+  return tbl.columns.filter(c => c.is_primary_key);
+}
+
+function buildRowPkWhereClause(
+  tbl: DbTableMeta,
+  columns: string[],
+  row: any[]
+): { ok: true; whereClause: string; summary: string } | { ok: false; reason: string } {
+  const pks = getTablePrimaryKeys(tbl);
+  if (pks.length === 0) {
+    return { ok: false, reason: `Tabel "${tbl.name}" tidak memiliki primary key.` };
+  }
+  const parts: string[] = [];
+  const summaryParts: string[] = [];
+  for (const pk of pks) {
+    const idx = columns.indexOf(pk.name);
+    if (idx === -1) {
+      return {
+        ok: false,
+        reason: `Kolom primary key "${pk.name}" tidak terlihat pada hasil query sehingga baris tidak dapat ditunjuk secara unik.`,
+      };
+    }
+    const val = row[idx];
+    if (val === null || val === undefined) {
+      return {
+        ok: false,
+        reason: `Nilai primary key "${pk.name}" pada baris ini kosong sehingga baris tidak dapat ditunjuk secara unik.`,
+      };
+    }
+    parts.push(`${qi(pk.name)} = ${sqlLiteral(engine.value, val)}`);
+    summaryParts.push(`${pk.name} = "${val}"`);
+  }
+  return {
+    ok: true,
+    whereClause: parts.join(' AND '),
+    summary: summaryParts.join(', '),
+  };
 }
 
 const engine = computed(() => (props.tab.dbConnection?.engine || '').toLowerCase());
@@ -5244,14 +5285,17 @@ function qi(name: string): string {
 
 async function loadSchemaOverview() {
   if (!props.tab.dbConnection) return;
+  const reqSeq = ++schemaReqSeq;
+  const requestedDb = activeDatabase.value;
   loadingSchema.value = true;
   schemaError.value = null;
 
   try {
     const overview = await tauriBridge.dbmsGetSchemaOverview(
       props.tab.dbConnection,
-      activeDatabase.value || undefined
+      requestedDb || undefined
     );
+    if (isComponentUnmounted || reqSeq !== schemaReqSeq) return;
     schemaOverview.value = overview;
     if (overview.current_database) {
       activeDatabase.value = overview.current_database;
@@ -5266,6 +5310,7 @@ async function loadSchemaOverview() {
     if (engine.value !== 'redis' && engine.value !== 'mongodb') {
       try {
         const fks = await tauriBridge.dbmsGetForeignKeys(props.tab.dbConnection, activeDatabase.value || undefined);
+        if (isComponentUnmounted || reqSeq !== schemaReqSeq) return;
         foreignKeysList.value = fks || [];
       } catch (fkErr) {
         console.debug('Failed to load foreign keys for schema overview', fkErr);
@@ -5702,7 +5747,8 @@ async function executeQuery(customQuery?: string, overrideTab?: SubQueryTab | nu
     if (queryReqSeqByTab[reqKey] !== reqId) return false;
     if (targetTabId && !queryTabs.value.some(t => t.id === targetTabId)) return false;
 
-    const rawResList = resList.map(r => markRaw(r));
+    // Keep reactive so inline edits, modal edits, and rollbacks immediately update displayRowEntries
+    const rawResList = resList;
     if (targetTab) {
       targetTab.queryResults = rawResList;
       targetTab.activeResultIndex = Math.max(0, rawResList.length - 1);
@@ -6483,7 +6529,13 @@ async function confirmTruncateTable(tbl: DbTableMeta) {
 
 async function openRenameTableModal(tbl: DbTableMeta) {
   const currentName = tbl.name;
-  const newName = window.prompt(`Masukkan nama baru untuk tabel "${currentName}":`, currentName);
+  const newName = await dialogStore.prompt({
+    title: 'Ubah Nama Tabel',
+    description: `Masukkan nama baru untuk tabel "${currentName}":`,
+    defaultValue: currentName,
+    placeholder: currentName,
+    confirmText: 'Ubah Nama',
+  });
   if (!newName || !newName.trim() || newName.trim() === currentName || !props.tab.dbConnection) return;
 
   const trimmedNewName = newName.trim();
@@ -6531,7 +6583,13 @@ async function handleCloneTable(tbl: DbTableMeta) {
   }
 
   const defaultNewName = `${tbl.name}_copy`;
-  const targetName = window.prompt(`Masukkan nama tabel baru untuk menduplikasi "${tbl.name}":`, defaultNewName);
+  const targetName = await dialogStore.prompt({
+    title: 'Duplikat Tabel',
+    description: `Masukkan nama tabel baru untuk menduplikasi "${tbl.name}":`,
+    defaultValue: defaultNewName,
+    placeholder: defaultNewName,
+    confirmText: 'Duplikat',
+  });
   if (!targetName || !targetName.trim() || targetName.trim() === tbl.name) return;
 
   const newTbl = targetName.trim();
@@ -6797,8 +6855,6 @@ async function commitPendingEdits() {
   }
 
   try {
-    const pk = getTablePrimaryKey(table);
-
     // 1. Process modified existing rows (UPDATE)
     const editsByRow: Record<number, PendingCellEdit[]> = {};
     editsSnapshot.forEach(edit => {
@@ -6808,44 +6864,25 @@ async function commitPendingEdits() {
     });
 
     if (Object.keys(editsByRow).length > 0) {
-      const pkIdx = pk ? result.columns.indexOf(pk.name) : -1;
-
-      if (!pk || pkIdx === -1) {
-        rollbackPendingEdits();
-        await dialogStore.alert({
-          title: 'Perubahan Tidak Dapat Disimpan',
-          description:
-            `Tabel "${table.name}" tidak memiliki primary key yang terlihat pada hasil query, ` +
-            'sehingga baris yang diubah tidak dapat ditunjuk secara unik. ' +
-            'Gunakan tab Query untuk menulis pernyataan UPDATE/DELETE dengan klausa WHERE yang eksplisit.',
-          variant: 'error',
-        });
-        return;
-      }
-
       const tableIdent = qi(table.name);
-      const pkIdent = qi(pk.name);
 
       for (const edits of Object.values(editsByRow)) {
         const row = edits[0]?.rowSnapshot;
         if (!row) continue;
-        const pkVal = row[pkIdx];
-
-        if (pkVal === null || pkVal === undefined) {
+        const pkResult = buildRowPkWhereClause(table, result.columns, row);
+        if (!pkResult.ok) {
           rollbackPendingEdits();
           await dialogStore.alert({
             title: 'Perubahan Tidak Dapat Disimpan',
-            description: `Nilai primary key ${pk.name} pada baris ini kosong, sehingga baris tidak dapat ditunjuk secara unik.`,
+            description: `${pkResult.reason} Gunakan tab Query untuk menulis UPDATE/DELETE dengan klausa WHERE yang eksplisit.`,
             variant: 'error',
           });
           return;
         }
 
-        const whereClause = `${pkIdent} = ${sqlLiteral(engine.value, pkVal)}`;
-
         const setClauses = edits.map(e => `${qi(e.colName)} = ${sqlLiteral(engine.value, e.newVal)}`);
 
-        const updateSql = `UPDATE ${tableIdent} SET ${setClauses.join(', ')} WHERE ${whereClause};`;
+        const updateSql = `UPDATE ${tableIdent} SET ${setClauses.join(', ')} WHERE ${pkResult.whereClause};`;
 
         await tauriBridge.dbmsExecuteQuery(
           dbConfig,
@@ -6933,39 +6970,24 @@ function rollbackPendingEdits() {
 
 async function handleDeleteRow(row: any[]) {
   if (!activeTable.value || !queryResult.value) return;
-  const pk = getTablePrimaryKey(activeTable.value);
-
-  if (!pk || queryResult.value.columns.indexOf(pk.name) === -1) {
+  const pkRes = buildRowPkWhereClause(activeTable.value, queryResult.value.columns, row);
+  if (!pkRes.ok) {
     await dialogStore.alert({
       title: 'Hapus Baris Tidak Didukung',
-      description:
-        `Tabel "${activeTable.value.name}" tidak memiliki primary key yang terlihat pada hasil query, ` +
-        'sehingga baris tidak dapat ditunjuk secara unik. Jalankan DELETE ... WHERE secara manual dari tab Query.',
+      description: `${pkRes.reason} Jalankan DELETE ... WHERE secara manual dari tab Query.`,
       variant: 'error',
     });
     return;
   }
 
-  const pkIdx = queryResult.value.columns.indexOf(pk.name);
-  const pkVal = row[pkIdx];
-
-  if (pkVal === null || pkVal === undefined) {
-    await dialogStore.alert({
-      title: 'Hapus Baris Tidak Didukung',
-      description: `Nilai primary key ${pk.name} pada baris ini kosong, sehingga baris tidak dapat ditunjuk secara unik.`,
-      variant: 'error',
-    });
-    return;
-  }
-
-  const pkClause = `${qi(pk.name)} = ${sqlLiteral(engine.value, pkVal)}`;
+  const pkClause = pkRes.whereClause;
 
   const targetTab = activeQueryTab.value;
   const page = currentPage.value;
   const tableName = activeTable.value.name;
   const confirm = await dialogStore.confirm({
     title: 'Hapus Baris Data?',
-    description: `Baris dengan ${pk.name} = "${pkVal}" akan dihapus dari tabel.`,
+    description: `Baris dengan ${pkRes.summary} akan dihapus dari tabel.`,
     confirmText: 'Hapus Baris',
     isDestructive: true,
   });
@@ -7295,6 +7317,17 @@ async function switchToDatabase(
   workspaceSaveEnabled = false;
   activeDatabase.value = nextDb;
   loadedWorkspaceDatabase = nextDb;
+  // Invalidate in-flight requests from the previous database so qtab_1 cannot collide across DBs
+  schemaReqSeq += 1;
+  explainReqSeq += 1;
+  for (const k of Object.keys(queryReqSeqByTab)) queryReqSeqByTab[k] = (queryReqSeqByTab[k] ?? 0) + 1;
+  for (const k of Object.keys(countReqSeqByTab)) countReqSeqByTab[k] = (countReqSeqByTab[k] ?? 0) + 1;
+  runningTabCounts.value = {};
+  activeQueryIdsByTab.value = {};
+  cancellingTabId.value = null;
+  editingCell.value = null;
+  tableIndexes.value = [];
+  foreignKeysList.value = [];
 
   const saved = connId
     ? await loadDbmsWorkspace(connId, tauriBridge, nextDb)
@@ -7408,7 +7441,7 @@ async function restoreWorkspaceAndLoadSchema() {
         scrollQueryTabIntoView(activeQueryTabId.value);
       }
       loadedWorkspaceDatabase = resolvedDb;
-    } else if (isQueryWorkspacePristine() || savedResolved) {
+    } else if (isQueryWorkspacePristine()) {
       applyPersistedWorkspace(savedResolved);
       await nextTick();
       if (isComponentUnmounted || seq !== databaseSwitchSeq) return;

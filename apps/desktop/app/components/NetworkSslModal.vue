@@ -692,6 +692,7 @@ import { ref, computed, onMounted, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { useDialogStore } from '../stores/dialogStore.js';
+import { isValidDnsType, isValidHostOrIp, isValidHttpUrl, shellQuote, splitHostPort } from '../utils/shellSafe';
 
 interface SslItem {
   hostPort: string;
@@ -826,11 +827,17 @@ async function checkSingleSsl(item: SslItem) {
   item.status = 'checking';
   item.error = undefined;
 
-  const [host, portStr] = item.hostPort.split(':');
-  const port = portStr || '443';
+  const parsed = splitHostPort(item.hostPort, '443');
+  if (!parsed) {
+    item.status = 'error';
+    item.error = 'Format domain/host:port tidak valid.';
+    return;
+  }
+  const { host, port } = parsed;
+  const connectTarget = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
 
-  // Remote openssl inspection script
-  const cmd = `echo | openssl s_client -servername ${host} -connect ${host}:${port} 2>/dev/null | openssl x509 -noout -dates -subject -issuer -ext subjectAltName 2>/dev/null`;
+  // Remote openssl inspection script with timeout and safe quoting
+  const cmd = `echo | timeout 10 openssl s_client -servername ${shellQuote(host)} -connect ${shellQuote(connectTarget)} 2>/dev/null | openssl x509 -noout -dates -subject -issuer -ext subjectAltName 2>/dev/null`;
 
   try {
     const output = await tauriBridge.sshExecCommand(props.sessionId, cmd);
@@ -913,11 +920,11 @@ async function autoScanVhosts() {
     const scanCmd = `grep -hroE 'server_name\\s+[^;]+;' /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | sed -e 's/server_name//' -e 's/;//' | tr ' ' '\\n' | grep -v '^$' | grep -v '_' | sort -u || true`;
     const out = await tauriBridge.sshExecCommand(props.sessionId, scanCmd);
     const domains = out
-      .split('\n')
+      .split(/\r?\n/)
       .map((d) => d.trim())
-      .filter((d) => d && !d.startsWith('#') && d.includes('.'));
+      .filter((d) => d && !d.startsWith('#') && d.includes('.') && isValidHostOrIp(d));
 
-    let addedCount = 0;
+    const addedItems: SslItem[] = [];
     for (const dom of domains) {
       const hostPort = `${dom}:443`;
       if (!sslItems.value.some((i) => i.hostPort === hostPort)) {
@@ -931,14 +938,18 @@ async function autoScanVhosts() {
           status: 'checking'
         };
         sslItems.value.push(item);
-        checkSingleSsl(item);
-        addedCount++;
+        addedItems.push(item);
       }
     }
 
+    const addedCount = addedItems.length;
     if (addedCount > 0) {
       saveSslDomains();
       dialogStore.showToast(`Ditemukan & ditambahkan ${addedCount} domain vhost baru!`, 'success');
+      const concurrency = 3;
+      for (let i = 0; i < addedItems.length; i += concurrency) {
+        await Promise.all(addedItems.slice(i, i + concurrency).map((it) => checkSingleSsl(it)));
+      }
     } else {
       dialogStore.showToast('Tidak ada domain baru yang ditemukan dari vhost.', 'info');
     }
@@ -953,13 +964,18 @@ async function autoScanVhosts() {
 async function runPing() {
   const target = pingTarget.value.trim();
   if (!target || isPingRunning.value) return;
+  if (!isValidHostOrIp(target)) {
+    dialogStore.showToast('Host/IP tujuan ping tidak valid.', 'error');
+    return;
+  }
+  const safeCount = Math.min(20, Math.max(1, Number(pingCount.value) || 4));
 
   isPingRunning.value = true;
-  pingRawOutput.value = `Menjalankan: ping -c ${pingCount.value} -W 3 ${target} ...\n`;
+  pingRawOutput.value = `Menjalankan: ping -c ${safeCount} -W 3 -- ${target} ...\n`;
   pingMetrics.value = null;
 
   try {
-    const cmd = `ping -c ${pingCount.value} -W 3 ${target}`;
+    const cmd = `ping -c ${safeCount} -W 3 -- ${shellQuote(target)}`;
     const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
     pingRawOutput.value = out;
 
@@ -994,14 +1010,30 @@ async function runPing() {
 async function runDnsLookup() {
   const target = dnsTarget.value.trim();
   if (!target || isDnsRunning.value) return;
+  if (!isValidHostOrIp(target)) {
+    dialogStore.showToast('Domain/host DNS tidak valid.', 'error');
+    return;
+  }
+  const safeType = dnsType.value.trim().toUpperCase();
+  if (!isValidDnsType(safeType)) {
+    dialogStore.showToast('Tipe record DNS tidak valid.', 'error');
+    return;
+  }
+  const rawResolver = dnsServer.value.trim().replace(/^@/, '');
+  if (rawResolver && !isValidHostOrIp(rawResolver)) {
+    dialogStore.showToast('DNS resolver tidak valid.', 'error');
+    return;
+  }
 
   isDnsRunning.value = true;
   dnsRawOutput.value = 'Menjalankan query DNS...\n';
   dnsRecords.value = [];
 
   try {
-    const resolver = dnsServer.value.trim() ? (dnsServer.value.startsWith('@') ? dnsServer.value : `@${dnsServer.value}`) : '';
-    const cmd = `if command -v dig >/dev/null 2>&1; then dig +noall +answer +comments ${target} ${dnsType.value} ${resolver}; else nslookup -type=${dnsType.value} ${target} ${resolver.replace('@', '')}; fi`;
+    const digResolver = rawResolver ? `@${shellQuote(rawResolver)}` : '';
+    const nsResolver = rawResolver ? shellQuote(rawResolver) : '';
+    const qTarget = shellQuote(target);
+    const cmd = `if command -v dig >/dev/null 2>&1; then dig +noall +answer +comments ${digResolver} ${qTarget} ${safeType}; else nslookup -type=${safeType} ${qTarget} ${nsResolver}; fi`;
     
     const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
     dnsRawOutput.value = out;
@@ -1035,6 +1067,10 @@ async function runDnsLookup() {
 async function runHttpProbe() {
   const url = httpUrl.value.trim();
   if (!url || isHttpRunning.value) return;
+  if (!isValidHttpUrl(url)) {
+    dialogStore.showToast('URL harus diawali http:// atau https:// yang valid.', 'error');
+    return;
+  }
 
   isHttpRunning.value = true;
   httpMetrics.value = null;
@@ -1044,7 +1080,7 @@ async function runHttpProbe() {
   try {
     const followFlag = httpFollowRedirects.value ? '-L' : '';
     const format = `\\n__METRICS__\\n%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}`;
-    const cmd = `curl -sI ${followFlag} -w "${format}" "${url}"`;
+    const cmd = `curl -sI --max-time 15 ${followFlag} -w "${format}" -- ${shellQuote(url)}`;
 
     const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
     const [rawHeaders, rawMetrics] = out.split('__METRICS__');
@@ -1087,13 +1123,18 @@ async function runHttpProbe() {
 async function runTraceroute() {
   const target = traceTarget.value.trim();
   if (!target || isTraceRunning.value) return;
+  if (!isValidHostOrIp(target)) {
+    dialogStore.showToast('Host/IP tujuan traceroute tidak valid.', 'error');
+    return;
+  }
 
   isTraceRunning.value = true;
   traceRawOutput.value = `Menelusuri rute hop ke ${target}...\n`;
   traceHops.value = [];
 
   try {
-    const cmd = `if command -v traceroute >/dev/null 2>&1; then traceroute -n -m 15 -w 2 ${target}; else tracepath -n -m 15 ${target}; fi`;
+    const qTarget = shellQuote(target);
+    const cmd = `if command -v traceroute >/dev/null 2>&1; then traceroute -n -m 15 -w 2 -- ${qTarget}; else tracepath -n -m 15 ${qTarget}; fi`;
     const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
     traceRawOutput.value = out;
 

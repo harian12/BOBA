@@ -439,6 +439,15 @@ function copyText(text: string) {
 
 async function applyFix(item: any) {
   if (!item.remediationCmd || applyingFixId.value) return;
+  const isCriticalAction = ['reboot_required', 'firewall_active', 'ssh_password_auth', 'ssh_root_login'].includes(item.id);
+  const confirmed = await dialogStore.confirm({
+    title: isCriticalAction ? `Konfirmasi Perbaikan: ${item.title}` : 'Terapkan Perbaikan Keamanan?',
+    description: `${item.remediationDesc || item.description}\n\nPerintah:\n${item.remediationCmd}`,
+    confirmText: 'Terapkan Perbaikan',
+    isDestructive: isCriticalAction,
+  });
+  if (!confirmed) return;
+
   applyingFixId.value = item.id;
   dialogStore.showToast(`Menerapkan perbaikan untuk ${item.title}...`, 'info');
 
@@ -463,7 +472,7 @@ function exportReportMarkdown() {
   md += `## Findings & Recommendations\n\n`;
 
   for (const item of r.items) {
-    const statusMark = item.status === 'pass' ? '[PASS]' : item.status === 'warn' ? '[WARN]' : '[FAIL]';
+    const statusMark = item.status === 'pass' ? '[PASS]' : item.status === 'info' ? '[INFO]' : item.status === 'warn' ? '[WARN]' : '[FAIL]';
     md += `### ${statusMark} ${item.title}\n`;
     md += `- **Category:** ${item.category}\n`;
     md += `- **Severity:** ${item.severity}\n`;

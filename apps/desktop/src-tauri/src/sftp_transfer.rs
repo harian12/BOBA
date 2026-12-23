@@ -44,9 +44,15 @@ pub fn is_handle_limit_error(err_str: &str) -> bool {
 }
 
 pub fn is_channel_broken_error(err_str: &str) -> bool {
-    err_str.contains("session closed")
-        || err_str.contains("channel closed")
-        || err_str.contains("Timeout")
+    let lower = err_str.to_lowercase();
+    lower.contains("session closed")
+        || lower.contains("channel closed")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("disconnected")
+        || lower.contains("unexpected eof")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
 }
 
 pub fn is_transient_sftp_error(err_str: &str) -> bool {
@@ -185,8 +191,14 @@ impl ConcurrencyGate {
     {
         loop {
             let notified = self.notify.notified();
+            let folder_notified = folder_notify.notified();
+            let global_notified = global_notify.notified();
             tokio::pin!(notified);
+            tokio::pin!(folder_notified);
+            tokio::pin!(global_notified);
             notified.as_mut().enable();
+            folder_notified.as_mut().enable();
+            global_notified.as_mut().enable();
 
             if is_cancelled() {
                 return None;
@@ -209,12 +221,12 @@ impl ConcurrencyGate {
 
             tokio::select! {
                 _ = notified => {}
-                _ = folder_notify.notified() => {
+                _ = folder_notified => {
                     if is_cancelled() {
                         return None;
                     }
                 }
-                _ = global_notify.notified() => {
+                _ = global_notified => {
                     if is_cancelled() {
                         return None;
                     }

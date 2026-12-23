@@ -236,5 +236,6 @@ test('buildKillSetupCommand contains kill and lockfile cleanup', () => {
   const killCmd = buildKillSetupCommand();
   assert.equal(killCmd.includes('kill -9'), true);
   assert.equal(killCmd.includes('/tmp/boba-setup.lock'), true);
-  assert.equal(killCmd.includes('pkill -9 -f "boba-setup"'), true);
+  assert.equal(killCmd.includes('pkill -9 -f "[b]oba-setup\\.sh"'), true);
+  assert.equal(killCmd.includes('"frontend"'), false);
 });

@@ -224,7 +224,7 @@ export function getPackageUpdateCommand(sw: SoftwareDefinition, os: OsInfo): str
   // PostgreSQL upstream (official pgdg repository)
   if (sw.id === 'postgres') {
     if (os.family === 'debian') {
-      return 'sudo sh -c "echo \\"deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main\\" > /etc/apt/sources.list.d/pgdg.list" && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/postgresql.gpg --yes && sudo -E env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 UCF_FORCE_CONFFOLD=1 apt-get update -y && sudo -E env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 UCF_FORCE_CONFFOLD=1 apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" postgresql postgresql-contrib';
+      return 'sudo sh -c "echo \\"deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main\\" > /etc/apt/sources.list.d/pgdg.list" && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/postgresql.gpg --yes && sudo -E env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 UCF_FORCE_CONFFOLD=1 apt-get update -y && sudo -E env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 UCF_FORCE_CONFFOLD=1 apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" postgresql postgresql-contrib';
     }
     if (os.family === 'rhel') {
       return 'sudo dnf upgrade -y postgresql-server postgresql-contrib 2>/dev/null || sudo yum upgrade -y postgresql-server';
@@ -311,6 +311,9 @@ export function getPackageUpdateCommand(sw: SoftwareDefinition, os: OsInfo): str
   if (os.family === 'arch') {
     return `sudo pacman -Sy --noconfirm ${pkgName}`;
   }
+  if (os.family === 'unknown') {
+    return `echo "OS/package manager tidak dikenali untuk update ${pkgName}" >&2; exit 1`;
+  }
 
   return `sudo -E env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 apt-get update && sudo -E env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 apt-get install --only-upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" ${pkgName}`;
 }
@@ -355,7 +358,7 @@ export function getPackageUninstallCommand(sw: SoftwareDefinition, os: OsInfo): 
     ].join('\n');
   }
   if (sw.id === 'composer') {
-    return 'sudo rm -f /usr/local/bin/composer /usr/bin/composer "$HOME/.config/composer" 2>/dev/null || true; echo "Composer berhasil dihapus"';
+    return 'sudo rm -f /usr/local/bin/composer /usr/bin/composer 2>/dev/null || true; rm -rf "$HOME/.config/composer" 2>/dev/null || true; echo "Composer berhasil dihapus"';
   }
   if (sw.id === 'pm2') {
     return 'sudo npm uninstall -g pm2 2>/dev/null || npm uninstall -g pm2 2>/dev/null || true; sudo rm -f /usr/local/bin/pm2 /usr/bin/pm2 2>/dev/null || true; echo "PM2 berhasil dihapus"';
@@ -460,7 +463,7 @@ export function getPackageUninstallCommand(sw: SoftwareDefinition, os: OsInfo): 
     pkgName = (isArch || isAlpine) ? 'mariadb' : 'mysql-server';
   } else if (sw.id === 'go') {
     pkgName = isDebian ? 'golang-go' : isRhel ? 'golang' : 'go';
-  } else if (sw.id === 'node') {
+  } else if (sw.id === 'nodejs') {
     pkgName = 'nodejs';
   } else if (sw.id === 'java') {
     pkgName = isDebian ? 'default-jdk' : isAlpine ? 'openjdk17' : isArch ? 'jdk-openjdk' : 'java-latest-openjdk-devel';
@@ -485,7 +488,7 @@ export function getPackageUninstallCommand(sw: SoftwareDefinition, os: OsInfo): 
  */
 export function buildSingleActionScript(actionTitle: string, cmd: string, options?: { wrapNohup?: boolean }): string {
   const baseScript = [
-    '#!/usr/bin/env bash',
+    '#!/usr/bin/env sh',
     '# Ensure non-interactive execution and keep existing configurations by default',
     'export DEBIAN_FRONTEND=noninteractive',
     'export NEEDRESTART_MODE=a',
@@ -604,16 +607,14 @@ export function buildKillSetupCommand(): string {
     '  kill -9 "$PID" 2>/dev/null || true',
     '  sudo -n kill -9 "$PID" 2>/dev/null || true',
     'fi',
-    'pkill -9 -f "boba-setup" 2>/dev/null || true',
-    'sudo -n pkill -9 -f "boba-setup" 2>/dev/null || true',
-    'pkill -9 -f "whiptail" 2>/dev/null || true',
-    'sudo -n pkill -9 -f "whiptail" 2>/dev/null || true',
-    'pkill -9 -f "needrestart" 2>/dev/null || true',
-    'sudo -n pkill -9 -f "needrestart" 2>/dev/null || true',
-    'pkill -9 -f "frontend" 2>/dev/null || true',
-    'sudo -n pkill -9 -f "frontend" 2>/dev/null || true',
-    'pkill -9 -f "pm2 update" 2>/dev/null || true',
-    'sudo -n pkill -9 -f "pm2 update" 2>/dev/null || true',
+    'pkill -9 -f "[b]oba-setup\\.sh" 2>/dev/null || true',
+    'sudo -n pkill -9 -f "[b]oba-setup\\.sh" 2>/dev/null || true',
+    'pkill -9 -f "[w]hiptail" 2>/dev/null || true',
+    'sudo -n pkill -9 -f "[w]hiptail" 2>/dev/null || true',
+    'pkill -9 -f "[n]eedrestart" 2>/dev/null || true',
+    'sudo -n pkill -9 -f "[n]eedrestart" 2>/dev/null || true',
+    'pkill -9 -f "[p]m2 update" 2>/dev/null || true',
+    'sudo -n pkill -9 -f "[p]m2 update" 2>/dev/null || true',
     'rm -f /tmp/boba-setup.lock /tmp/boba-setup.sh 2>/dev/null || true',
     'sudo -n rm -f /tmp/boba-setup.lock /tmp/boba-setup.sh /etc/apt/apt.conf.d/99boba-noninteractive 2>/dev/null || true',
     'echo "STOPPED"'

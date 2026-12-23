@@ -202,35 +202,43 @@ export const useDbImportQueueStore = defineStore('dbImportQueue', () => {
     }
   }
 
+  let listenerInitPromise: Promise<void> | null = null;
+
   async function ensureListener() {
     if (listenerInitialized || typeof window === 'undefined') return;
-    listenerInitialized = true;
+    if (listenerInitPromise) return listenerInitPromise;
 
-    await refreshJobs();
+    listenerInitPromise = (async () => {
+      await refreshJobs();
 
-    try {
-      await tauriBridge.onDbmsImportProgress(async (evt: DbImportProgressEvent) => {
-        let job = jobs.value.find(j => j.id === evt.importId);
-        let prevStatus = lastSeenStatus.get(evt.importId);
-        if (!job) {
-          await refreshJobs();
-          job = jobs.value.find(j => j.id === evt.importId);
-          if (!job) return;
-          // Use the refreshed status so late duplicate terminal events don't re-fire toasts
-          prevStatus = lastSeenStatus.get(evt.importId) ?? job.status;
-        } else {
-          prevStatus = prevStatus ?? job.status;
-        }
+      try {
+        await tauriBridge.onDbmsImportProgress(async (evt: DbImportProgressEvent) => {
+          let job = jobs.value.find(j => j.id === evt.importId);
+          let prevStatus = lastSeenStatus.get(evt.importId);
+          if (!job) {
+            await refreshJobs();
+            job = jobs.value.find(j => j.id === evt.importId);
+            if (!job) return;
+            // Use the refreshed status so late duplicate terminal events don't re-fire toasts
+            prevStatus = lastSeenStatus.get(evt.importId) ?? job.status;
+          } else {
+            prevStatus = prevStatus ?? job.status;
+          }
 
-        const applied = applyProgressEvent(evt);
-        if (applied) {
-          handleTransition(applied, prevStatus, evt);
-        }
-      });
-    } catch (err) {
-      listenerInitialized = false;
-      console.warn('Gagal mendaftarkan listener dbms-import-progress:', err);
-    }
+          const applied = applyProgressEvent(evt);
+          if (applied) {
+            handleTransition(applied, prevStatus, evt);
+          }
+        });
+        listenerInitialized = true;
+      } catch (err) {
+        listenerInitialized = false;
+        console.warn('Gagal mendaftarkan listener dbms-import-progress:', err);
+      } finally {
+        listenerInitPromise = null;
+      }
+    })();
+    return listenerInitPromise;
   }
 
   async function enqueueBatch(params: {

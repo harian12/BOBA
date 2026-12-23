@@ -821,6 +821,7 @@ import {
   type WireguardServerStatus,
   type WireguardPeer,
 } from '../utils/wireguardManager.js';
+import { isValidPeerName, shellQuote } from '../utils/shellSafe';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -1078,10 +1079,14 @@ async function submitAddUser() {
 // Resolve complete client config from server if available (e.g. angristan / pivpn / custom), or generate fallback
 async function resolvePeerConfigFile(peer: WireguardPeer): Promise<string> {
   const name = peer.name;
-  if (name && !name.startsWith('User-')) {
+  if (name && !name.startsWith('User-') && isValidPeerName(name)) {
     try {
       const sudo = useSudo.value ? 'sudo ' : '';
-      const checkCmd = `${sudo}cat /root/${name}.conf 2>/dev/null || ${sudo}cat /home/*/${name}.conf 2>/dev/null || ${sudo}cat /etc/wireguard/clients/${name}.conf 2>/dev/null || ${sudo}cat /etc/wireguard/${name}.conf 2>/dev/null || echo ""`;
+      const qFile = shellQuote(`${name}.conf`);
+      const qRoot = shellQuote(`/root/${name}.conf`);
+      const qClients = shellQuote(`/etc/wireguard/clients/${name}.conf`);
+      const qEtc = shellQuote(`/etc/wireguard/${name}.conf`);
+      const checkCmd = `${sudo}cat -- ${qRoot} 2>/dev/null || ${sudo}find /home -maxdepth 2 -type f -name ${qFile} -exec cat -- {} + 2>/dev/null || ${sudo}cat -- ${qClients} 2>/dev/null || ${sudo}cat -- ${qEtc} 2>/dev/null || echo ""`;
       const out = await tauriBridge.sshExecCommand(props.sessionId, checkCmd);
       if (out && out.includes('[Interface]') && (out.includes('PrivateKey') || out.includes('Address'))) {
         return out.trim() + '\n';

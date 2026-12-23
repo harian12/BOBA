@@ -1,3 +1,5 @@
+import { isValidLinuxUsername, shellQuote } from './shellSafe.ts';
+
 export type AuditStatus = 'pass' | 'warn' | 'fail' | 'info';
 export type AuditSeverity = 'critical' | 'high' | 'medium' | 'low';
 export type AuditCategory = 'ssh' | 'network' | 'auth' | 'system';
@@ -55,7 +57,7 @@ elif systemctl is-active --quiet firewalld 2>/dev/null || (command -v firewall-c
 elif systemctl is-active --quiet nftables 2>/dev/null || (${sudoPrefix}nft list ruleset 2>/dev/null | grep -q "table"); then
   echo "firewall_type:nftables"
   echo "firewall_status:active"
-elif ${sudoPrefix}iptables -L -n 2>/dev/null | grep -qv "Chain.*ACCEPT\\|need to be root\\|permission denied"; then
+elif ${sudoPrefix}iptables -L -n 2>/dev/null | grep -qE "^(DROP|REJECT|LOG|LIMIT|ufw-|f2b-|DOCKER-USER|INPUT|FORWARD)" && ${sudoPrefix}iptables -L -n 2>/dev/null | grep -qvE "^(Chain |target |\\s*$)"; then
   echo "firewall_type:iptables"
   echo "firewall_status:active"
 else
@@ -66,10 +68,14 @@ else
   fi
 fi
 
-${sudoPrefix}ss -H -tulpn 2>/dev/null | grep -E "(0\\.0\\.0\\.0|:::|\\*):(3306|5432|6379|27017|9200)\\b" || true
+${sudoPrefix}ss -H -tulpn 2>/dev/null | grep -E "(0\\.0\\.0\\.0|::|\\[::\\]|\\*):(3306|5432|6379|27017|9200)\\b" || true
 
 echo "===BOBA_SECTION:AUTH==="
-${sudoPrefix}awk -F: '($2 == "") {print "empty_pass:" $1}' /etc/shadow 2>/dev/null || true
+if ${sudoPrefix}test -r /etc/shadow 2>/dev/null; then
+  ${sudoPrefix}awk -F: '($2 == "") {print "empty_pass:" $1}' /etc/shadow 2>/dev/null || true
+else
+  echo "shadow_unreadable:yes"
+fi
 awk -F: '($3 == 0 && $1 != "root") {print "extra_uid_0:" $1}' /etc/passwd 2>/dev/null || true
 if systemctl is-active --quiet fail2ban 2>/dev/null; then
   echo "fail2ban:active"
@@ -135,11 +141,8 @@ export function parseSecurityAuditOutput(raw: string): SecurityAuditReport {
   const authSection = getSection('AUTH');
   const sysSection = getSection('SYSTEM');
 
-  // 1. SSH Root Login
-  let rootLoginMatch = sshSection.match(/^[^\n#]*permitrootlogin\s+([^\s#]+)/m);
-  if (!rootLoginMatch) {
-    rootLoginMatch = sshSection.match(/#\s*permitrootlogin\s+([^\s#]+)/m);
-  }
+  // 1. SSH Root Login (prefer active non-comment directive; fallback to sshd default)
+  const rootLoginMatch = sshSection.match(/^[ \t]*permitrootlogin[ \t]+([^\s#]+)/m);
   const rootLoginVal = rootLoginMatch ? rootLoginMatch[1]?.toLowerCase() : 'prohibit-password';
 
   if (rootLoginVal === 'no' || rootLoginVal === 'prohibit-password') {
@@ -176,11 +179,8 @@ export function parseSecurityAuditOutput(raw: string): SecurityAuditReport {
     });
   }
 
-  // 2. SSH Password Authentication
-  let passAuthMatch = sshSection.match(/^[^\n#]*passwordauthentication\s+([^\s#]+)/m);
-  if (!passAuthMatch) {
-    passAuthMatch = sshSection.match(/#\s*passwordauthentication\s+([^\s#]+)/m);
-  }
+  // 2. SSH Password Authentication (prefer active non-comment directive)
+  const passAuthMatch = sshSection.match(/^[ \t]*passwordauthentication[ \t]+([^\s#]+)/m);
   const passAuthVal = passAuthMatch ? passAuthMatch[1]?.toLowerCase() : 'yes';
 
   if (passAuthVal === 'no') {
@@ -247,15 +247,16 @@ export function parseSecurityAuditOutput(raw: string): SecurityAuditReport {
     });
   }
 
-  // 4. Database Port Exposure
+  // 4. Database Port Exposure (ignore loopback bindings like 127.0.0.1 or [::1])
   const exposedLines = firewallSection
     .split('\n')
-    .filter((l) => /:(3306|5432|6379|27017|9200)\b/.test(l));
+    .filter((l) => /(?:0\.0\.0\.0|::|\[::\]|\*):(3306|5432|6379|27017|9200)\b/.test(l) && !/127\.0\.0\.1|\[::1\]/.test(l));
   if (exposedLines.length > 0) {
-    const ports = exposedLines.map((l) => {
+    const ports = Array.from(new Set(exposedLines.map((l) => {
       const m = l.match(/:(\d+)\b/);
-      return m ? m[1] : 'DB';
-    });
+      return m?.[1] ?? '';
+    }).filter((p): p is string => /^\d+$/.test(p))));
+    const ufwDenyCmd = ports.length > 0 ? ports.map((p) => `sudo ufw deny ${p}`).join(' && ') : undefined;
     items.push({
       id: 'db_port_exposure',
       category: 'network',
@@ -263,8 +264,8 @@ export function parseSecurityAuditOutput(raw: string): SecurityAuditReport {
       description: `Layanan database (${ports.join(', ')}) mendengarkan port pada semua antarmuka (0.0.0.0 atau [::]).`,
       status: 'fail',
       severity: 'critical',
-      observedValue: `Port ${ports.join(', ')} listening on 0.0.0.0`,
-      remediationCmd: `Ganti bind-address di konfigurasi database ke 127.0.0.1, atau blokir port via firewall: sudo ufw deny 3306`,
+      observedValue: `Port ${ports.join(', ')} listening on public interface`,
+      remediationCmd: ufwDenyCmd,
       remediationDesc: 'Ubah bind-address database ke localhost (127.0.0.1) atau kunci akses port dari internet via UFW.'
     });
   } else {
@@ -301,15 +302,18 @@ export function parseSecurityAuditOutput(raw: string): SecurityAuditReport {
       status: 'warn',
       severity: 'medium',
       observedValue: 'Inactive',
-      remediationCmd: 'sudo apt-get update && sudo apt-get install -y fail2ban && sudo systemctl enable --now fail2ban',
+      remediationCmd: 'if command -v apt-get >/dev/null 2>&1; then sudo apt-get update && sudo apt-get install -y fail2ban; elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y fail2ban; elif command -v apk >/dev/null 2>&1; then sudo apk add fail2ban; else echo "Package manager tidak didukung"; exit 1; fi && sudo systemctl enable --now fail2ban',
       remediationDesc: 'Install dan aktifkan fail2ban untuk otomatis memblokir IP penyerang SSH.'
     });
   }
 
   // 6. User accounts without passwords
+  const shadowUnreadable = authSection.includes('shadow_unreadable:yes');
   const emptyPassLines = authSection.split('\n').filter((l) => l.startsWith('empty_pass:'));
   if (emptyPassLines.length > 0) {
-    const users = emptyPassLines.map((l) => l.replace('empty_pass:', '').trim());
+    const users = emptyPassLines.map((l) => l.replace('empty_pass:', '').trim()).filter(Boolean);
+    const validUsers = users.filter((u) => isValidLinuxUsername(u));
+    const safeCmd = validUsers.length > 0 ? validUsers.map((u) => `sudo passwd -l -- ${shellQuote(u)}`).join(' && ') : undefined;
     items.push({
       id: 'empty_passwords',
       category: 'auth',
@@ -318,8 +322,18 @@ export function parseSecurityAuditOutput(raw: string): SecurityAuditReport {
       status: 'fail',
       severity: 'critical',
       observedValue: users.join(', '),
-      remediationCmd: `sudo passwd -l ${users[0] || 'username'}`,
+      remediationCmd: safeCmd,
       remediationDesc: 'Kunci akun tanpa password atau beri password yang kuat.'
+    });
+  } else if (shadowUnreadable) {
+    items.push({
+      id: 'empty_passwords',
+      category: 'auth',
+      title: 'Tidak Dapat Membaca /etc/shadow',
+      description: 'Pemeriksaan akun tanpa password membutuhkan hak akses root/sudo.',
+      status: 'warn',
+      severity: 'medium',
+      observedValue: 'Permission Denied (aktifkan Sudo Mode)'
     });
   } else {
     items.push({

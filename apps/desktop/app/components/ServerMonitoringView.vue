@@ -1049,9 +1049,14 @@ function trimHistory() {
 function restartPolling() {
   clearTimer();
   pollSeq += 1;
-  inFlight.value = false;
+  // Do NOT clear inFlight while an older RPC is still running; let pollOnce's finally handle it
+  // or allow the new pollSeq to proceed once the timer ticks without double-firing.
   if (pollingInterval.value > 0 && activeTab.value === 'metrics') {
-    void pollOnce(pollSeq);
+    if (!inFlight.value) {
+      void pollOnce(pollSeq);
+    } else {
+      scheduleNextPoll(pollSeq);
+    }
   }
 }
 

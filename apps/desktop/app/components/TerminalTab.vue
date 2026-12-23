@@ -1282,7 +1282,13 @@ onUnmounted(() => {
   window.removeEventListener('click', closeContextMenu);
   window.removeEventListener('blur', closeContextMenu);
   window.removeEventListener('online', onNetworkOnline);
+  window.removeEventListener('resize', handleWindowResize);
+  if (resizeDebounceTimer) {
+    clearTimeout(resizeDebounceTimer);
+    resizeDebounceTimer = null;
+  }
   isExplicitlyClosed = true;
+  connectSeq += 1;
   cancelAutoReconnect();
   if (metricsInterval) {
     clearInterval(metricsInterval);
@@ -1752,28 +1758,41 @@ function handleWindowResize() {
   fitTerminal();
 }
 
+let connectSeq = 0;
+
 async function connectSsh() {
   if (!term || !fitAddon || isExplicitlyClosed) return;
+  const seq = ++connectSeq;
   props.tab.connected = false;
   props.tab.error = undefined;
 
   // Cleanup existing listeners and old SSH backend session before connecting
   cleanupListeners();
   await tauriBridge.sshClose(props.tab.id).catch(() => {});
+  if (seq !== connectSeq || isExplicitlyClosed || !term) return;
 
   term.writeln(`\x1b[36mConnecting to ${props.tab.sessionConfig.username}@${props.tab.sessionConfig.host}:${props.tab.sessionConfig.port}...\x1b[0m\r\n`);
 
   try {
     // Register listeners
-    unlistenData = await tauriBridge.onSshData(props.tab.id, (data) => {
-      if (term) term.write(data);
+    const uData = await tauriBridge.onSshData(props.tab.id, (data) => {
+      if (seq !== connectSeq || isExplicitlyClosed || !term) return;
+      term.write(data);
     });
 
-    unlistenClosed = await tauriBridge.onSshClosed(props.tab.id, () => {
+    const uClosed = await tauriBridge.onSshClosed(props.tab.id, () => {
+      if (seq !== connectSeq || isExplicitlyClosed) return;
       props.tab.connected = false;
-      // Auto reconnect on remote disconnection
       scheduleAutoReconnect();
     });
+
+    if (seq !== connectSeq || isExplicitlyClosed) {
+      uData();
+      uClosed();
+      return;
+    }
+    unlistenData = uData;
+    unlistenClosed = uClosed;
 
     // Lookup SSH key if key auth is used
     let keyItem;
@@ -1796,6 +1815,7 @@ async function connectSsh() {
       cols || 80,
       rows || 24
     );
+    if (seq !== connectSeq || isExplicitlyClosed || !term) return;
 
     // Clear previous disconnect messages / history on successful connect
     term.clear();
@@ -1807,12 +1827,13 @@ async function connectSsh() {
 
     // Fetch initial metrics
     setTimeout(() => {
-      if (!props.tab.connected || isExplicitlyClosed) return;
+      if (seq !== connectSeq || !props.tab.connected || isExplicitlyClosed) return;
       fetchMetrics();
       checkDockerAvailability();
       checkSystemdAvailability();
     }, 1000);
   } catch (err: any) {
+    if (seq !== connectSeq || isExplicitlyClosed) return;
     props.tab.connected = false;
     props.tab.error = String(err);
     if (term) term.writeln(`\x1b[31mConnection error: ${err}\x1b[0m\r\n`);

@@ -1,3 +1,5 @@
+import { shellQuote } from './shellSafe.ts';
+
 export interface ListeningPortItem {
   protocol: 'tcp' | 'udp' | 'tcp6' | 'udp6';
   localAddress: string;
@@ -14,7 +16,7 @@ export interface UfwRuleItem {
   index?: number;
   to: string;
   action: 'ALLOW' | 'DENY' | 'REJECT' | 'LIMIT';
-  direction: 'IN' | 'OUT';
+  direction: 'IN' | 'OUT' | 'FWD';
   from: string;
   comment?: string;
   raw: string;
@@ -138,13 +140,15 @@ export function parseListeningPorts(rawOutput: string): ListeningPortItem[] {
 }
 
 export function parseUfwStatus(rawOutput: string): FirewallStatus {
-  const lines = rawOutput.split('\n').map((l) => l.trim()).filter(Boolean);
+  const lower = rawOutput.toLowerCase();
+  const lines = rawOutput.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const activeLine = lines.find((l) => l.toLowerCase().startsWith('status:'));
   const active = activeLine ? activeLine.toLowerCase().includes('status: active') : false;
 
+  const isMissing = !activeLine && (lower.includes('command not found') || !rawOutput.trim());
   const status: FirewallStatus = {
     active,
-    type: 'ufw',
+    type: isMissing ? 'none' : 'ufw',
     rawOutput,
     rules: [],
   };
@@ -165,7 +169,7 @@ export function parseUfwStatus(rawOutput: string): FirewallStatus {
       rest = numberedMatch[2];
     }
 
-    const actionMatch = rest.match(/\s+(ALLOW|DENY|REJECT|LIMIT)(?:\s+(IN|OUT))?\s+/);
+    const actionMatch = rest.match(/\s+(ALLOW|DENY|REJECT|LIMIT)(?:\s+(IN|OUT|FWD))?\s+/);
     if (!actionMatch) continue;
 
     const actionPos = actionMatch.index!;
@@ -199,19 +203,25 @@ export function parseUfwStatus(rawOutput: string): FirewallStatus {
 export function buildUfwCommand(
   action: 'status' | 'allow' | 'deny' | 'delete' | 'enable' | 'disable' | 'reload',
   target?: string | number,
-  useSudo = true
+  useSudo = true,
+  force = false
 ): string {
   const base = useSudo ? 'sudo ufw' : 'ufw';
   if (action === 'status') {
-    return target ? `${base} status ${target}` : `${base} status numbered`;
+    const allowedTarget = target === 'verbose' || target === 'numbered' ? target : 'numbered';
+    return `${base} status ${allowedTarget}`;
   }
   if (action === 'delete') {
-    return `${base} delete ${target}`;
+    const idx = String(target ?? '').trim();
+    if (!/^\d+$/.test(idx)) {
+      throw new Error(`Invalid UFW rule index: ${idx}`);
+    }
+    return `${base} ${force ? '--force ' : ''}delete ${idx}`;
   }
-  if (['enable', 'disable', 'reload'].includes(action)) {
-    return `${base} ${action}`;
+  if (action === 'enable' || action === 'disable' || action === 'reload') {
+    return `${base} ${force && action === 'enable' ? '--force ' : ''}${action}`;
   }
-  return `${base} ${action} ${target}`;
+  return `${base} ${action} ${shellQuote(String(target ?? '').trim())}`;
 }
 
 export function buildSsCommand(useSudo = true): string {

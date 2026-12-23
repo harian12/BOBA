@@ -130,7 +130,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, nextTick, watch } from 'vue';
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue';
 import { useSessionStore } from '../stores/sessionStore.js';
 import { useDialogStore } from '../stores/dialogStore.js';
 import { tauriBridge } from '../services/tauriBridge.js';
@@ -146,12 +146,21 @@ const dialogStore = useDialogStore();
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const lineNumbersRef = ref<HTMLDivElement | null>(null);
 
-const content = ref(props.tab.editorFile?.content || '');
-const originalContent = ref(props.tab.editorFile?.originalContent || '');
+// Track original line endings so editing a CRLF file does not trigger false dirty or convert to LF
+const initialRaw = props.tab.editorFile?.content || '';
+const initialOrigRaw = props.tab.editorFile?.originalContent || initialRaw;
+const originalEol = ref<'\r\n' | '\n'>(initialOrigRaw.includes('\r\n') ? '\r\n' : '\n');
+const normalizeToLf = (s: string) => s.replace(/\r\n/g, '\n');
+const restoreEol = (s: string) => (originalEol.value === '\r\n' ? s.replace(/\n/g, '\r\n') : s);
+
+const content = ref(normalizeToLf(initialRaw));
+const originalContent = ref(normalizeToLf(initialOrigRaw));
 const isSaving = ref(false);
 const isReloading = ref(false);
 const saveSuccess = ref(false);
 const saveError = ref<string | null>(null);
+let saveSuccessTimer: ReturnType<typeof setTimeout> | null = null;
+let resizeObserver: ResizeObserver | null = null;
 
 const currentLine = ref(1);
 const currentCol = ref(1);
@@ -160,11 +169,11 @@ const isDirty = computed(() => {
   return content.value !== originalContent.value;
 });
 
-// Update dirty state in store
-watch(isDirty, (newDirty) => {
+// Keep store content & dirty state in sync on every edit (not just false -> true transition)
+watch(content, (val) => {
   if (props.tab.editorFile) {
-    props.tab.editorFile.isDirty = newDirty;
-    props.tab.editorFile.content = content.value;
+    props.tab.editorFile.content = restoreEol(val);
+    props.tab.editorFile.isDirty = val !== originalContent.value;
   }
 });
 
@@ -255,49 +264,56 @@ function handleKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  // Tab key handling: Insert 2 spaces
+  // Tab key handling: Insert 2 spaces while preserving native Undo/Redo stack when possible
   if (e.key === 'Tab') {
     e.preventDefault();
-    if (!textareaRef.value) return;
+    const el = textareaRef.value;
+    if (!el) return;
 
-    const start = textareaRef.value.selectionStart;
-    const end = textareaRef.value.selectionEnd;
-
-    // Set textarea value to: text before caret + 2 spaces + text after caret
-    content.value = content.value.substring(0, start) + '  ' + content.value.substring(end);
-
-    nextTick(() => {
-      if (textareaRef.value) {
-        textareaRef.value.selectionStart = textareaRef.value.selectionEnd = start + 2;
-        updateCursorPos();
-      }
-    });
+    const inserted = typeof document.execCommand === 'function' && document.execCommand('insertText', false, '  ');
+    if (!inserted) {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      content.value = content.value.substring(0, start) + '  ' + content.value.substring(end);
+      nextTick(() => {
+        if (textareaRef.value) {
+          textareaRef.value.selectionStart = textareaRef.value.selectionEnd = start + 2;
+          updateCursorPos();
+        }
+      });
+    } else {
+      nextTick(() => updateCursorPos());
+    }
   }
 }
 
 async function saveFile() {
-  if (isSaving.value || !props.tab.editorFile) return;
+  if (isSaving.value || isReloading.value || !props.tab.editorFile) return;
   isSaving.value = true;
   saveError.value = null;
   saveSuccess.value = false;
 
   const parentSessionId = props.tab.editorFile.parentSessionId;
   const remotePath = props.tab.editorFile.path;
+  const payload = restoreEol(content.value);
 
   try {
     if (parentSessionId === 'local') {
-      await tauriBridge.fsWriteTextFile(remotePath, content.value);
+      await tauriBridge.fsWriteTextFile(remotePath, payload);
     } else {
-      await tauriBridge.sftpWriteFile(parentSessionId, remotePath, content.value);
+      await tauriBridge.sftpWriteFile(parentSessionId, remotePath, payload);
     }
     originalContent.value = content.value;
     if (props.tab.editorFile) {
-      props.tab.editorFile.originalContent = content.value;
+      props.tab.editorFile.content = payload;
+      props.tab.editorFile.originalContent = payload;
       props.tab.editorFile.isDirty = false;
     }
     saveSuccess.value = true;
-    setTimeout(() => {
+    if (saveSuccessTimer) clearTimeout(saveSuccessTimer);
+    saveSuccessTimer = setTimeout(() => {
       saveSuccess.value = false;
+      saveSuccessTimer = null;
     }, 2500);
   } catch (err: any) {
     saveError.value = String(err);
@@ -307,7 +323,7 @@ async function saveFile() {
 }
 
 async function reloadFromRemote() {
-  if (isReloading.value || !props.tab.editorFile) return;
+  if (isReloading.value || isSaving.value || !props.tab.editorFile) return;
 
   if (isDirty.value) {
     const confirm = await dialogStore.confirm({
@@ -328,8 +344,10 @@ async function reloadFromRemote() {
     const fresh = parentSessionId === 'local'
       ? await tauriBridge.fsReadTextFile(path)
       : await tauriBridge.sftpReadFile(parentSessionId, path);
-    content.value = fresh;
-    originalContent.value = fresh;
+    originalEol.value = fresh.includes('\r\n') ? '\r\n' : '\n';
+    const norm = normalizeToLf(fresh);
+    content.value = norm;
+    originalContent.value = norm;
     if (props.tab.editorFile) {
       props.tab.editorFile.content = fresh;
       props.tab.editorFile.originalContent = fresh;
@@ -346,7 +364,28 @@ onMounted(() => {
   nextTick(() => {
     textareaRef.value?.focus();
     updateCursorPos();
+    if (textareaRef.value) {
+      viewportHeight.value = textareaRef.value.clientHeight || 800;
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver((entries) => {
+          const h = entries[0]?.contentRect.height;
+          if (h && h > 0) viewportHeight.value = h;
+        });
+        resizeObserver.observe(textareaRef.value);
+      }
+    }
   });
+});
+
+onUnmounted(() => {
+  if (saveSuccessTimer) {
+    clearTimeout(saveSuccessTimer);
+    saveSuccessTimer = null;
+  }
+  if (resizeObserver) {
+    resizeObserver.disconnect();
+    resizeObserver = null;
+  }
 });
 </script>
 

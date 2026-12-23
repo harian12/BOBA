@@ -237,6 +237,113 @@ export function highlightSql(sql: string): string {
   return result;
 }
 
+export function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let buf = '';
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+
+    if (inLineComment) {
+      buf += ch;
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      buf += ch;
+      if (ch === '*' && next === '/') {
+        buf += '/';
+        i++;
+        inBlockComment = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      buf += ch;
+      if (ch === '\\' && next !== undefined) {
+        buf += next;
+        i++;
+      } else if (ch === "'" && next === "'") {
+        buf += "'";
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      buf += ch;
+      if (ch === '"' && next === '"') {
+        buf += '"';
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      buf += ch;
+      if (ch === '`' && next === '`') {
+        buf += '`';
+        i++;
+      } else if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      buf += '--';
+      i++;
+      inLineComment = true;
+      continue;
+    }
+    if (ch === '#') {
+      buf += ch;
+      inLineComment = true;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      buf += '/*';
+      i++;
+      inBlockComment = true;
+      continue;
+    }
+    if (ch === "'") {
+      buf += ch;
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      buf += ch;
+      inDouble = true;
+      continue;
+    }
+    if (ch === '`') {
+      buf += ch;
+      inBacktick = true;
+      continue;
+    }
+    if (ch === ';') {
+      const trimmed = buf.trim();
+      if (trimmed) statements.push(trimmed);
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+
+  const tail = buf.trim();
+  if (tail) statements.push(tail);
+  return statements;
+}
+
 export function formatSql(sql: string): string {
   if (!sql || !sql.trim()) return '';
 
@@ -248,27 +355,35 @@ export function formatSql(sql: string): string {
     'UNION', 'VALUES', 'SET'
   ];
 
-  const lines = sql.split(/\r?\n/);
+  // Tokenize string literals and comments so formatting never splits inside them
+  const placeholders: string[] = [];
+  const mask = (seg: string) => {
+    const id = `__BOBA_SQL_TOK_${placeholders.length}__`;
+    placeholders.push(seg);
+    return id;
+  };
+  const masked = sql.replace(
+    /(--[^\r\n]*|#[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|`(?:``|[^`])*`)/g,
+    (m) => mask(m)
+  );
+
+  const lines = masked.split(/\r?\n/);
   const formattedLines: string[] = [];
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
-    if (trimmed.startsWith('--') || trimmed.startsWith('#') || trimmed.startsWith('/*')) {
-      formattedLines.push(trimmed);
-      continue;
-    }
-
     let processed = trimmed;
     for (const kw of keywordsToNewline) {
       const reg = new RegExp(`(?<=^|\\s)${kw.replace(/ /g, '\\s+')}(?=\\s|$)`, 'gi');
       processed = processed.replace(reg, `\n${kw}`);
     }
-
     formattedLines.push(...processed.split('\n').map(l => l.trim()).filter(Boolean));
   }
 
-  return formattedLines.join('\n');
+  return formattedLines
+    .join('\n')
+    .replace(/__BOBA_SQL_TOK_(\d+)__/g, (_, i) => placeholders[Number(i)] ?? '');
 }
 
 export type SqlSuggestionType = 'table' | 'column' | 'keyword' | 'function';
@@ -520,9 +635,11 @@ export function getSqlSuggestions(options: GetSqlSuggestionsOptions): SqlSuggest
 
     if (!q) {
       if (allowEmpty && prevWord && lowerVal.startsWith(`${prevWord} `)) {
-        const prevStart = textBeforeCursor.lastIndexOf(prevWordRaw);
+        // Search only inside the current statement (not previous statements before ';')
+        const prevInStmt = stmt.toLowerCase().lastIndexOf(prevWord.toLowerCase());
+        const replaceAt = prevInStmt >= 0 ? stmtOffset + prevInStmt : tokenStart;
         pushScored(
-          { value: entry.value, type: entry.type, replaceStart: prevStart >= 0 ? prevStart : tokenStart },
+          { value: entry.value, type: entry.type, replaceStart: replaceAt },
           110 - Math.min(20, Math.floor(entry.value.length / 4))
         );
       }

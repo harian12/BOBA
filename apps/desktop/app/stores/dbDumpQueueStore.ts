@@ -59,85 +59,91 @@ export const useDbDumpQueueStore = defineStore('dbDumpQueue', () => {
     return pendingRefresh;
   }
 
+  let listenerInitPromise: Promise<void> | null = null;
+
   async function ensureListener() {
     if (listenerInitialized || typeof window === 'undefined') return;
-    listenerInitialized = true;
+    if (listenerInitPromise) return listenerInitPromise;
 
-    await refreshJobs();
+    listenerInitPromise = (async () => {
+      await refreshJobs();
 
-    try {
-      await tauriBridge.onDbmsDumpProgress(async (evt: DbDumpProgressEvent) => {
-        let job = jobs.value.find(j => j.id === evt.dumpId);
-        if (!job) {
-          await refreshJobs();
-          job = jobs.value.find(j => j.id === evt.dumpId);
-        }
-        if (!job) return;
+      try {
+        await tauriBridge.onDbmsDumpProgress(async (evt: DbDumpProgressEvent) => {
+          let job = jobs.value.find(j => j.id === evt.dumpId);
+          if (!job) {
+            await refreshJobs();
+            job = jobs.value.find(j => j.id === evt.dumpId);
+          }
+          if (!job) return;
 
-        // Guard against stale non-terminal events overwriting terminal or paused states after async refresh
-        if (TERMINAL_STATUSES.has(job.status) && !TERMINAL_STATUSES.has(evt.status)) {
-          return;
-        }
-        if ((job.status === 'paused' || job.status === 'interrupted') && evt.status === 'running') {
-          return;
-        }
-        if (evt.status === job.status && evt.dumpedRows < job.dumpedRows && evt.status === 'running') {
-          return;
-        }
+          // Guard against stale non-terminal events overwriting terminal states after async refresh
+          if (TERMINAL_STATUSES.has(job.status) && !TERMINAL_STATUSES.has(evt.status)) {
+            return;
+          }
+          // Allow explicit cross-window resume (paused/interrupted -> running when dumpedRows/elapsed progresses)
+          if (evt.status === job.status && evt.dumpedRows < job.dumpedRows && evt.status === 'running') {
+            return;
+          }
 
-        const prevStatus = job.status;
-        if (evt.currentTable) {
-          job.currentTable = evt.currentTable;
-        }
-        job.completedTables = evt.completedTables;
-        if (evt.totalTables > 0) {
-          job.totalTables = evt.totalTables;
-        }
-        job.dumpedRows = evt.dumpedRows;
-        if (evt.estimatedTotalRows > 0) {
-          job.estimatedTotalRows = evt.estimatedTotalRows;
-        }
-        job.bytesWritten = evt.bytesWritten;
-        job.elapsedMs = evt.elapsedMs;
-        job.rowsPerSec = evt.rowsPerSec;
-        job.percent = evt.percent;
-        job.status = evt.status;
-        job.retryAttempt = evt.retryAttempt;
-        job.maxRetries = evt.maxRetries;
-        job.canResume = evt.canResume;
-        if (evt.outputPath) {
-          job.outputPath = evt.outputPath;
-        }
-        job.message = evt.message;
+          const prevStatus = job.status;
+          if (evt.currentTable) {
+            job.currentTable = evt.currentTable;
+          }
+          job.completedTables = evt.completedTables;
+          if (evt.totalTables > 0) {
+            job.totalTables = evt.totalTables;
+          }
+          job.dumpedRows = evt.dumpedRows;
+          if (evt.estimatedTotalRows > 0) {
+            job.estimatedTotalRows = evt.estimatedTotalRows;
+          }
+          job.bytesWritten = evt.bytesWritten;
+          job.elapsedMs = evt.elapsedMs;
+          job.rowsPerSec = evt.rowsPerSec;
+          job.percent = evt.percent;
+          job.status = evt.status;
+          job.retryAttempt = evt.retryAttempt;
+          job.maxRetries = evt.maxRetries;
+          job.canResume = evt.canResume;
+          if (evt.outputPath) {
+            job.outputPath = evt.outputPath;
+          }
+          job.message = evt.message;
 
-        if (prevStatus !== 'completed' && evt.status === 'completed') {
-          dialogStore.showToast(
-            `Dump "${job.databaseName}" selesai! (${Number(evt.dumpedRows).toLocaleString('id-ID')} baris)`,
-            'success',
-            4500
-          );
-        } else if (prevStatus !== 'interrupted' && evt.status === 'interrupted') {
-          isTrayVisible.value = true;
-          isMinimized.value = false;
-          dialogStore.showToast(
-            `Koneksi dump "${job.databaseName}" terputus — progress tersimpan di checkpoint, siap dilanjutkan kapan saja.`,
-            'warning',
-            5000
-          );
-        } else if (prevStatus !== 'error' && evt.status === 'error') {
-          isTrayVisible.value = true;
-          isMinimized.value = false;
-          dialogStore.showToast(
-            `Dump "${job.databaseName}" gagal: ${evt.message}`,
-            'error',
-            5000
-          );
-        }
-      });
-    } catch (err) {
-      listenerInitialized = false;
-      console.warn('Gagal mendaftarkan listener dbms-dump-progress:', err);
-    }
+          if (prevStatus !== 'completed' && evt.status === 'completed') {
+            dialogStore.showToast(
+              `Dump "${job.databaseName}" selesai! (${Number(evt.dumpedRows).toLocaleString('id-ID')} baris)`,
+              'success',
+              4500
+            );
+          } else if (prevStatus !== 'interrupted' && evt.status === 'interrupted') {
+            isTrayVisible.value = true;
+            isMinimized.value = false;
+            dialogStore.showToast(
+              `Koneksi dump "${job.databaseName}" terputus — progress tersimpan di checkpoint, siap dilanjutkan kapan saja.`,
+              'warning',
+              5000
+            );
+          } else if (prevStatus !== 'error' && evt.status === 'error') {
+            isTrayVisible.value = true;
+            isMinimized.value = false;
+            dialogStore.showToast(
+              `Dump "${job.databaseName}" gagal: ${evt.message}`,
+              'error',
+              5000
+            );
+          }
+        });
+        listenerInitialized = true;
+      } catch (err) {
+        listenerInitialized = false;
+        console.warn('Gagal mendaftarkan listener dbms-dump-progress:', err);
+      } finally {
+        listenerInitPromise = null;
+      }
+    })();
+    return listenerInitPromise;
   }
 
   async function dispatchDump(params: {

@@ -1539,18 +1539,8 @@ async function fetchData(silent: boolean = false) {
   permissionError.value = null;
 
   try {
-    const combinedScript = `
-echo "---UNITS---"
-systemctl list-units --type=service --all --no-legend --no-pager --plain 2>/dev/null
-echo "---UNITFILES---"
-systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null
-echo "---TIMERS---"
-systemctl list-timers --all --no-legend --no-pager 2>/dev/null
-echo "---SOCKETS---"
-systemctl list-sockets --all --no-legend --no-pager 2>/dev/null
-echo "---END---"
-`;
-    const cmd = buildSystemdCommand(combinedScript.trim(), useSudo.value);
+    const s = useSudo.value ? 'sudo ' : '';
+    const cmd = `echo "---UNITS---" ; ${s}systemctl list-units --type=service --all --no-legend --no-pager --plain 2>/dev/null ; echo "---UNITFILES---" ; ${s}systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null ; echo "---TIMERS---" ; ${s}systemctl list-timers --all --no-legend --no-pager 2>/dev/null ; echo "---SOCKETS---" ; ${s}systemctl list-sockets --all --no-legend --no-pager 2>/dev/null ; echo "---END---"`;
     const rawOut = await tauriBridge.sshExecCommand(props.sessionId, cmd);
 
     if (rawOut.toLowerCase().includes('permission denied') || rawOut.toLowerCase().includes('interactive authentication required')) {

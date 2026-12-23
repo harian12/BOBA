@@ -14,13 +14,67 @@ export interface CronJobItem {
   source: 'user' | 'system' | 'custom';
 }
 
-export function isValidCronSchedule(schedule: string): boolean {
-  if (schedule.startsWith('@')) {
-    return ['@reboot', '@yearly', '@annually', '@monthly', '@weekly', '@daily', '@midnight', '@hourly'].includes(schedule.toLowerCase());
+export interface CronDocument {
+  envLines: string[];
+  headerComments: string[];
+  jobs: CronJobItem[];
+}
+
+function isValidCronField(field: string, min: number, max: number, names?: string[]): boolean {
+  if (!field) return false;
+  const upper = field.toUpperCase();
+  const segments = upper.split(',');
+  for (const seg of segments) {
+    if (!seg) return false;
+    const stepParts = seg.split('/');
+    if (stepParts.length > 2) return false;
+    const range = stepParts[0] || '';
+    const step = stepParts[1];
+    if (step !== undefined && (!/^\d+$/.test(step) || parseInt(step, 10) < 1)) return false;
+
+    if (range === '*') continue;
+    const rangeParts = range.split('-');
+    if (rangeParts.length > 2) return false;
+
+    const parseAtom = (atom: string): number | null => {
+      if (/^\d+$/.test(atom)) {
+        const n = parseInt(atom, 10);
+        return n >= min && n <= max ? n : null;
+      }
+      if (names) {
+        const idx = names.indexOf(atom);
+        if (idx !== -1) return min + idx;
+      }
+      return null;
+    };
+
+    const start = parseAtom(rangeParts[0] || '');
+    if (start === null) return false;
+    if (rangeParts.length === 2) {
+      const end = parseAtom(rangeParts[1] || '');
+      if (end === null || end < start) return false;
+    }
   }
-  const parts = schedule.trim().split(/\s+/);
+  return true;
+}
+
+const MONTH_NAMES = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+const DOW_NAMES = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+
+export function isValidCronSchedule(schedule: string): boolean {
+  const s = schedule.trim();
+  if (s.startsWith('@')) {
+    return ['@reboot', '@yearly', '@annually', '@monthly', '@weekly', '@daily', '@midnight', '@hourly'].includes(s.toLowerCase());
+  }
+  const parts = s.split(/\s+/);
   if (parts.length !== 5) return false;
-  return parts.every(p => /^[\*0-9a-zA-Z\-\/,]+$/.test(p));
+  return (
+    isValidCronField(parts[0] || '', 0, 59) &&
+    isValidCronField(parts[1] || '', 0, 23) &&
+    isValidCronField(parts[2] || '', 1, 31) &&
+    isValidCronField(parts[3] || '', 1, 12, MONTH_NAMES) &&
+    isValidCronField(parts[4] || '', 0, 7, DOW_NAMES)
+  );
 }
 
 export function describeCronSchedule(schedule: string): string {
@@ -55,8 +109,8 @@ export function describeCronSchedule(schedule: string): string {
     return `Setiap hari pukul ${pad(h)}:${pad(m)}`;
   }
 
-  const hari = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
-  if (/^\d+$/.test(m) && /^\d+$/.test(h) && dom === '*' && mon === '*' && /^[0-6]$/.test(dow)) {
+  const hari = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
+  if (/^\d+$/.test(m) && /^\d+$/.test(h) && dom === '*' && mon === '*' && /^[0-7]$/.test(dow)) {
     return `Setiap hari ${hari[parseInt(dow, 10)]} pukul ${pad(h)}:${pad(m)}`;
   }
 
@@ -67,15 +121,32 @@ export function describeCronSchedule(schedule: string): string {
   return `Jadwal kustom: ${schedule}`;
 }
 
-export function parseCrontab(rawText: string, source: 'user' | 'system' = 'user'): CronJobItem[] {
-  const lines = rawText.split('\n');
+export function parseCrontabDocument(rawText: string, source: 'user' | 'system' = 'user'): CronDocument {
+  const lines = rawText.split(/\r?\n/);
   const results: CronJobItem[] = [];
+  const envLines: string[] = [];
+  const headerComments: string[] = [];
   let currentComment = '';
+  let seenJobOrEnv = false;
 
-  for (let line of lines) {
+  for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) {
+      if (!seenJobOrEnv && currentComment) {
+        headerComments.push(...currentComment.split('\n').map((c) => `# ${c}`));
+      }
       currentComment = '';
+      continue;
+    }
+
+    // Preserve environment assignments (SHELL=, PATH=, MAILTO=, CRON_TZ=, etc.)
+    if (/^[A-Za-z_][A-Za-z0-9_]*\s*=/.test(trimmed)) {
+      if (!seenJobOrEnv && currentComment) {
+        headerComments.push(...currentComment.split('\n').map((c) => `# ${c}`));
+        currentComment = '';
+      }
+      envLines.push(trimmed);
+      seenJobOrEnv = true;
       continue;
     }
 
@@ -88,10 +159,10 @@ export function parseCrontab(rawText: string, source: 'user' | 'system' = 'user'
       const firstToken = tokens[0] || '';
       const firstFiveTokens = tokens.slice(0, 5).join(' ');
 
-      if (isValidCronSchedule(firstToken)) {
+      if (tokens.length >= 2 && isValidCronSchedule(firstToken)) {
         isEnabled = false;
         parseStr = stripped;
-      } else if (isValidCronSchedule(firstFiveTokens)) {
+      } else if (tokens.length >= 6 && isValidCronSchedule(firstFiveTokens)) {
         isEnabled = false;
         parseStr = stripped;
       } else {
@@ -121,6 +192,7 @@ export function parseCrontab(rawText: string, source: 'user' | 'system' = 'user'
     const command = parts.slice(commandStartIdx).join(' ');
     const scheduleParts = schedule.split(/\s+/);
     const isAlias = schedule.startsWith('@');
+    seenJobOrEnv = true;
 
     results.push({
       id: Math.random().toString(36).slice(2, 11),
@@ -141,21 +213,41 @@ export function parseCrontab(rawText: string, source: 'user' | 'system' = 'user'
     currentComment = '';
   }
 
-  return results;
+  return { envLines, headerComments, jobs: results };
 }
 
-export function serializeCrontab(items: CronJobItem[]): string {
-  return items.map(item => {
+export function parseCrontab(rawText: string, source: 'user' | 'system' = 'user'): CronJobItem[] {
+  return parseCrontabDocument(rawText, source).jobs;
+}
+
+export function serializeCrontab(
+  items: CronJobItem[],
+  envLines: string[] = [],
+  headerComments: string[] = []
+): string {
+  const blocks: string[] = [];
+  if (headerComments.length > 0) {
+    blocks.push(headerComments.join('\n'));
+  }
+  if (envLines.length > 0) {
+    blocks.push(envLines.join('\n'));
+  }
+  const jobBlocks = items.map(item => {
     let out = '';
     if (item.comment) {
-      out += item.comment.split('\n').map(c => `# ${c}`).join('\n') + '\n';
+      out += item.comment.split(/\r?\n/).map(c => `# ${c}`).join('\n') + '\n';
     }
     let line = '';
     if (!item.enabled) line += '# ';
-    line += `${item.schedule} ${item.command}`;
+    const cleanCmd = item.command.replace(/[\r\n]+/g, ' ').trim();
+    line += `${item.schedule} ${cleanCmd}`;
     out += line;
     return out;
-  }).join('\n');
+  });
+  if (jobBlocks.length > 0) {
+    blocks.push(jobBlocks.join('\n'));
+  }
+  return blocks.join('\n\n') + '\n';
 }
 
 export function buildCronSchedule(minute: string, hour: string, dom: string, month: string, dow: string): string {
