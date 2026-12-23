@@ -51,36 +51,36 @@
     </div>
 
     <!-- Pixel-exact Plot Surface -->
-    <div class="flex flex-col flex-1 min-h-[136px] bg-[#090c13] border border-[#192131] rounded-lg px-2.5 pt-2.5 pb-1.5">
+    <div class="flex flex-col h-[188px] shrink-0 bg-[#090c13] border border-[#192131] rounded-lg px-2.5 pt-2.5 pb-1.5 overflow-hidden">
       <div class="flex flex-1 min-h-0 gap-2">
         <!-- Y-Axis Labels -->
         <div
           class="relative w-11 shrink-0 select-none text-[10px] font-mono tabular-nums text-slate-400 text-right"
           aria-hidden="true"
         >
-          <span
-            v-for="(tick, idx) in renderedTicks"
-            :key="`yt-${idx}`"
-            class="absolute right-0 -translate-y-1/2 leading-none whitespace-nowrap"
-            :style="{ top: `${tick.pct}%` }"
-          >
-            {{ tick.label }}
-          </span>
+          <template v-if="plotHeight > 0">
+            <span
+              v-for="(tick, idx) in renderedTicks"
+              :key="`yt-${idx}`"
+              class="absolute right-0 -translate-y-1/2 leading-none whitespace-nowrap"
+              :style="{ top: `${tick.pct}%` }"
+            >
+              {{ tick.label }}
+            </span>
+          </template>
         </div>
 
         <!-- Inner Interactive Plot Area (100% aligned with crosshair math) -->
         <div
           ref="plotRef"
-          class="relative flex-1 min-w-0 cursor-crosshair select-none touch-none"
+          class="relative flex-1 min-w-0 min-h-0 h-full overflow-hidden cursor-crosshair select-none touch-none"
           @mousemove="handlePointerMove"
-          @mouseleave="emit('hover-index', null)"
+          @mouseleave="clearHover"
         >
           <svg
             v-if="plotWidth > 0 && plotHeight > 0"
-            :width="plotWidth"
-            :height="plotHeight"
             :viewBox="`0 0 ${plotWidth} ${plotHeight}`"
-            class="block w-full h-full overflow-visible"
+            class="absolute inset-0 block w-full h-full"
           >
             <defs>
               <linearGradient
@@ -265,7 +265,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import { buildAreaPath, buildMonotonePath, type PlotPoint } from '../utils/chartMath';
 
 export interface ChartSeriesInput {
@@ -323,7 +323,7 @@ const props = withDefaults(
     yMin: 0,
     formatTick: (v: number) => String(v),
     referenceLines: () => [],
-    hoverIndex: null,
+    hoverIndex: undefined,
     emptyLabel: 'Menunggu data...'
   }
 );
@@ -338,13 +338,16 @@ const uid = `c${Math.random().toString(36).slice(2, 8)}`;
 const plotRef = ref<HTMLElement | null>(null);
 const plotWidth = ref(0);
 const plotHeight = ref(0);
+const localHoverIndex = ref<number | null>(null);
 let resizeObserver: ResizeObserver | null = null;
 
 function measurePlot() {
   if (!plotRef.value) return;
   const rect = plotRef.value.getBoundingClientRect();
-  plotWidth.value = Math.max(0, Math.round(rect.width));
-  plotHeight.value = Math.max(0, Math.round(rect.height));
+  const nextW = Math.max(0, Math.floor(rect.width));
+  const nextH = Math.max(0, Math.floor(rect.height));
+  if (nextW !== plotWidth.value) plotWidth.value = nextW;
+  if (nextH !== plotHeight.value) plotHeight.value = nextH;
 }
 
 onMounted(() => {
@@ -465,10 +468,33 @@ const xLabels = computed(() => {
 });
 
 const activeHoverIdx = computed<number | null>(() => {
-  if (props.hoverIndex === null || sampleCount.value === 0) return null;
-  if (props.hoverIndex < 0 || props.hoverIndex >= sampleCount.value) return null;
-  return props.hoverIndex;
+  const idx = props.hoverIndex !== undefined ? props.hoverIndex : localHoverIndex.value;
+  if (idx === null || sampleCount.value === 0) return null;
+  if (idx < 0 || idx >= sampleCount.value) return null;
+  return idx;
 });
+
+watch(
+  () => [props.timestamps.length, props.timestamps[0], props.maxPoints] as const,
+  ([newLen, newFirst, newMax], [oldLen, oldFirst, oldMax]) => {
+    if (localHoverIndex.value === null) return;
+    if (newLen === 0 || newLen < oldLen || newMax !== oldMax) {
+      localHoverIndex.value = null;
+      return;
+    }
+    if (oldFirst !== undefined && newFirst !== oldFirst && newLen === oldLen) {
+      const next = localHoverIndex.value - 1;
+      localHoverIndex.value = next < 0 ? null : next;
+    } else if (localHoverIndex.value >= newLen) {
+      localHoverIndex.value = newLen - 1;
+    }
+  }
+);
+
+function clearHover() {
+  localHoverIndex.value = null;
+  emit('hover-index', null);
+}
 
 const hoverX = computed<number | null>(() => {
   if (activeHoverIdx.value === null || plotWidth.value <= 0) return null;
@@ -525,7 +551,7 @@ const tooltipStyle = computed(() => {
 
 function handlePointerMove(e: MouseEvent) {
   if (!plotRef.value || sampleCount.value === 0) {
-    emit('hover-index', null);
+    clearHover();
     return;
   }
   const rect = plotRef.value.getBoundingClientRect();
@@ -536,9 +562,10 @@ function handlePointerMove(e: MouseEvent) {
   const offset = Math.max(0, props.maxPoints - sampleCount.value);
   const idx = slot - offset;
   if (idx < 0 || idx >= sampleCount.value) {
-    emit('hover-index', null);
+    clearHover();
     return;
   }
+  localHoverIndex.value = idx;
   emit('hover-index', idx);
 }
 </script>

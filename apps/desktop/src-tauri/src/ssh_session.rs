@@ -1314,21 +1314,95 @@ echo "---TOPPROC---"
         // (`/usr/bin:/bin`). PM2 is usually installed outside that (npm global, nvm),
         // so `command -v pm2` alone would miss it entirely.
         let script = r#"
-export PATH="$HOME/.nvm/versions/node/$(ls -1 "$HOME/.nvm/versions/node" 2>/dev/null | tail -1)/bin:$HOME/.npm-global/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin:$PATH"
-PM2=""
-for c in "$(command -v pm2 2>/dev/null)" \
-         "$HOME/.npm-global/bin/pm2" \
-         "$(npm prefix -g 2>/dev/null)/bin/pm2" \
-         "/usr/local/bin/pm2" \
-         "/usr/bin/pm2" \
-         "$HOME/.nvm/versions/node/$(ls -1 "$HOME/.nvm/versions/node" 2>/dev/null | tail -1)/bin/pm2"; do
-  if [ -n "$c" ] && [ -x "$c" ]; then PM2="$c"; break; fi
-done
+export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$HOME/.nodenv/shims:$HOME/.local/share/pnpm:$HOME/.yarn/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin:/opt/homebrew/bin:$PATH"
+
+# Collect every candidate pm2 path across standard globals, nvm (all versions,
+# not just lexicographical tail -1), fnm, volta, asdf, mise, nodenv, pnpm, yarn,
+# bun, aaPanel/www, /opt/node*, and login shell PATH.
+find_pm2_bin() {
+  for c in \
+    "$(command -v pm2 2>/dev/null)" \
+    "$(command -v bash >/dev/null 2>&1 && bash -lc 'command -v pm2 2>/dev/null' 2>/dev/null | tail -n 1)" \
+    "$HOME/.npm-global/bin/pm2" \
+    "$HOME/.local/bin/pm2" \
+    "$HOME/.volta/bin/pm2" \
+    "$HOME/.asdf/shims/pm2" \
+    "$HOME/.local/share/mise/shims/pm2" \
+    "$HOME/.nodenv/shims/pm2" \
+    "$HOME/.local/share/pnpm/pm2" \
+    "$HOME/.yarn/bin/pm2" \
+    "$HOME/.bun/bin/pm2" \
+    "$(command -v npm >/dev/null 2>&1 && printf '%s/bin/pm2' "$(npm prefix -g 2>/dev/null)")" \
+    "/usr/local/bin/pm2" \
+    "/usr/bin/pm2" \
+    "/opt/homebrew/bin/pm2" \
+    "/usr/local/lib/node_modules/pm2/bin/pm2" \
+    "/usr/lib/node_modules/pm2/bin/pm2"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+      printf '%s\n' "$c"
+      return 0
+    fi
+  done
+
+  # Search all versioned Node directories (nvm, fnm, aaPanel, /opt/node*).
+  for base in \
+    "${NVM_DIR:-$HOME/.nvm}/versions/node" \
+    "$HOME/.nvm/versions/node" \
+    "/usr/local/nvm/versions/node" \
+    "/root/.nvm/versions/node" \
+    "$HOME/.local/share/fnm/node-versions" \
+    "$HOME/.fnm/node-versions" \
+    "/www/server/nvm/versions/node" \
+    "/www/server/nodejs" \
+    "/opt"; do
+    [ -d "$base" ] || continue
+    for c in "$base"/*/bin/pm2 "$base"/*/installation/bin/pm2 "$base"/node*/bin/pm2; do
+      if [ -f "$c" ] && [ -x "$c" ]; then
+        printf '%s\n' "$c"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+PM2="$(find_pm2_bin || true)"
+PM2_SUDO="no"
+
+# If the SSH user cannot see root's nvm/pm2 (0700), probe via passwordless sudo.
+if [ -z "$PM2" ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  PM2="$(sudo -n sh -c '
+    for c in \
+      "$(command -v pm2 2>/dev/null)" \
+      /root/.nvm/versions/node/*/bin/pm2 \
+      /usr/local/nvm/versions/node/*/bin/pm2 \
+      /root/.volta/bin/pm2 \
+      /root/.local/share/pnpm/pm2 \
+      /root/.npm-global/bin/pm2 \
+      /usr/local/bin/pm2 \
+      /usr/bin/pm2 \
+      /www/server/nvm/versions/node/*/bin/pm2 \
+      /www/server/nodejs/*/bin/pm2; do
+      if [ -n "$c" ] && [ -x "$c" ]; then printf "%s\n" "$c"; exit 0; fi
+    done
+  ' 2>/dev/null || true)"
+  if [ -n "$PM2" ]; then PM2_SUDO="yes"; fi
+fi
+
 echo "---PM2FOUND---"
 if [ -n "$PM2" ]; then echo "yes"; else echo "no"; fi
 echo "---END---"
 echo "---PM2---"
-if [ -n "$PM2" ]; then "$PM2" jlist 2>/dev/null || echo "[]"; else echo "[]"; fi
+if [ -n "$PM2" ]; then
+  PM2_DIR="$(dirname "$PM2")"
+  if [ "$PM2_SUDO" = "yes" ]; then
+    sudo -n env "PATH=$PM2_DIR:$PATH" "$PM2" jlist 2>/dev/null || echo "[]"
+  else
+    PATH="$PM2_DIR:$PATH" "$PM2" jlist 2>/dev/null || (command -v bash >/dev/null 2>&1 && bash -lc '"$1" jlist' _ "$PM2" 2>/dev/null) || echo "[]"
+  fi
+else
+  echo "[]"
+fi
 echo "---END---"
 echo "---DOCKER---"
 DOCKER=""

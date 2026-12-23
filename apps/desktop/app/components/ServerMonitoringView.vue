@@ -272,7 +272,7 @@
           />
         </section>
 
-        <!-- Synchronized 2x2 Telemetry Charts Grid -->
+        <!-- Telemetry Charts Grid (2x2) -->
         <section class="grid grid-cols-1 lg:grid-cols-2 gap-3.5" aria-label="Grafik telemetri real-time">
           <!-- CPU Chart -->
           <MetricChartCard
@@ -291,8 +291,6 @@
             :y-ticks="[0, 25, 50, 75, 100]"
             :format-tick="(v) => `${v}%`"
             :reference-lines="cpuRefLines"
-            :hover-index="hoveredIndex"
-            @hover-index="hoveredIndex = $event"
           />
 
           <!-- RAM & Swap Chart -->
@@ -312,8 +310,6 @@
             :y-ticks="[0, 25, 50, 75, 100]"
             :format-tick="(v) => `${v}%`"
             :reference-lines="ramRefLines"
-            :hover-index="hoveredIndex"
-            @hover-index="hoveredIndex = $event"
           />
 
           <!-- Load Average Chart -->
@@ -333,8 +329,6 @@
             :y-ticks="loadYTicks"
             :format-tick="(v) => (v >= 10 ? v.toFixed(0) : v.toFixed(1))"
             :reference-lines="loadRefLines"
-            :hover-index="hoveredIndex"
-            @hover-index="hoveredIndex = $event"
           >
             <template #note>
               <div
@@ -363,9 +357,7 @@
             :y-max="netAxisMax"
             :y-ticks="netYTicks"
             :format-tick="formatBytesPerSec"
-            :hover-index="hoveredIndex"
             :empty-label="metrics ? 'Menunggu sampel kedua untuk menghitung kecepatan...' : 'Menunggu data...'"
-            @hover-index="hoveredIndex = $event"
           />
         </section>
 
@@ -560,7 +552,6 @@ const maxPoints = ref<number>(60);
 const inFlight = ref(false);
 const lastLatencyMs = ref<number | null>(null);
 const lastUpdatedAt = ref<string>('');
-const hoveredIndex = ref<number | null>(null);
 
 const processSortBy = ref<'cpu' | 'mem'>('cpu');
 const processFilter = ref('');
@@ -914,7 +905,10 @@ const maxNetTx = computed(() =>
 
 const netAxisMax = computed(() => {
   const peak = Math.max(maxNetRx.value, maxNetTx.value, 1024);
-  return niceCeiling(peak * 1.15, 1024);
+  const padded = peak * 1.15;
+  let unit = 1024;
+  while (padded / unit >= 1024) unit *= 1024;
+  return niceCeiling(padded / unit, 1) * unit;
 });
 
 const netYTicks = computed(() => {
@@ -1050,10 +1044,6 @@ function trimHistory() {
   if (history.value.length <= maxPoints.value) return;
   const overflow = history.value.length - maxPoints.value;
   history.value.splice(0, overflow);
-  if (hoveredIndex.value !== null) {
-    const next = hoveredIndex.value - overflow;
-    hoveredIndex.value = next < 0 ? null : next;
-  }
 }
 
 function restartPolling() {
@@ -1088,7 +1078,6 @@ function manualRefresh() {
 
 function resetHistory() {
   history.value = [];
-  hoveredIndex.value = null;
 }
 
 // ---------------------------------------------------------------
@@ -1147,7 +1136,6 @@ watch(
     history.value = [];
     alertLog.value = [];
     alertTracker.reset();
-    hoveredIndex.value = null;
     lastLatencyMs.value = null;
     lastUpdatedAt.value = '';
     errorMsg.value = null;
