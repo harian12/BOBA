@@ -143,30 +143,38 @@ pub struct DbImportProgressEvent {
 
 pub type ImportCallback = Arc<dyn Fn(DbImportProgressEvent) + Send + Sync>;
 
-static ACTIVE_IMPORTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU8>>>> = OnceLock::new();
+static ACTIVE_IMPORTS: OnceLock<Mutex<HashMap<String, (u64, Arc<AtomicU8>)>>> = OnceLock::new();
+static NEXT_IMPORT_EPOCH: AtomicU64 = AtomicU64::new(1);
+const STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn active_imports() -> &'static Mutex<HashMap<String, Arc<AtomicU8>>> {
+fn active_imports() -> &'static Mutex<HashMap<String, (u64, Arc<AtomicU8>)>> {
     ACTIVE_IMPORTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Registers a job and returns its stop signal. Fails if the id is already running.
-pub fn register_import(import_id: &str) -> Result<Arc<AtomicU8>, String> {
+/// Registers a job and returns its unique epoch and stop signal. Fails if the id is already running.
+pub fn register_import(import_id: &str) -> Result<(u64, Arc<AtomicU8>), String> {
     let mut map = active_imports().lock();
     if map.contains_key(import_id) {
         return Err("Import dengan ID ini sedang berjalan".to_string());
     }
+    let epoch = NEXT_IMPORT_EPOCH.fetch_add(1, Ordering::Relaxed);
     let sig = Arc::new(AtomicU8::new(STOP_NONE));
-    map.insert(import_id.to_string(), sig.clone());
-    Ok(sig)
+    map.insert(import_id.to_string(), (epoch, sig.clone()));
+    Ok((epoch, sig))
 }
 
-pub fn unregister_import(import_id: &str) {
-    active_imports().lock().remove(import_id);
+pub fn unregister_import_if_matches(import_id: &str, epoch: u64) {
+    let mut map = active_imports().lock();
+    if let Some((cur_epoch, _)) = map.get(import_id) {
+        if *cur_epoch == epoch {
+            map.remove(import_id);
+        }
+    }
 }
 
 /// `cancel=false` pauses (keeps resume offset), `cancel=true` aborts.
 pub fn stop_import(import_id: &str, cancel: bool) -> bool {
-    if let Some(sig) = active_imports().lock().get(import_id) {
+    if let Some((_, sig)) = active_imports().lock().get(import_id) {
         let v = if cancel { STOP_CANCEL } else { STOP_PAUSE };
         // never downgrade a cancel into a pause
         let _ = sig.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
@@ -2172,6 +2180,86 @@ fn handle_parallel_done(
     }
 }
 
+async fn drain_in_flight_on_stop(
+    done_rx: &mut mpsc::UnboundedReceiver<ParallelWorkerDone>,
+    watermark: &mut Watermark,
+    committed_off_shared: &AtomicU64,
+    free_workers: &mut std::collections::VecDeque<usize>,
+    in_flight: &mut usize,
+    prog: &Progress,
+) {
+    let deadline = Instant::now() + STOP_DRAIN_TIMEOUT;
+    while *in_flight > 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            crate::commands::log_msg(&format!(
+                "[dbms_import] drain worker paralel timeout {}s ({} worker masih aktif), melepas koneksi",
+                STOP_DRAIN_TIMEOUT.as_secs(),
+                *in_flight
+            ));
+            break;
+        }
+        match tokio::time::timeout(remaining.min(STOP_POLL), done_rx.recv()).await {
+            Ok(Some(done)) => {
+                let _ = handle_parallel_done(
+                    done,
+                    watermark,
+                    committed_off_shared,
+                    free_workers,
+                    in_flight,
+                    prog,
+                );
+            }
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+}
+
+async fn drain_in_flight_checked(
+    done_rx: &mut mpsc::UnboundedReceiver<ParallelWorkerDone>,
+    watermark: &mut Watermark,
+    committed_off_shared: &AtomicU64,
+    free_workers: &mut std::collections::VecDeque<usize>,
+    in_flight: &mut usize,
+    stop: &AtomicU8,
+    prog: &Progress,
+) -> Result<(), Outcome> {
+    while *in_flight > 0 {
+        let sig = stop.load(Ordering::SeqCst);
+        if sig != STOP_NONE {
+            drain_in_flight_on_stop(
+                done_rx,
+                watermark,
+                committed_off_shared,
+                free_workers,
+                in_flight,
+                prog,
+            )
+            .await;
+            return Err(Outcome::Stopped {
+                cancel: sig == STOP_CANCEL,
+                offset: watermark.committed_off,
+            });
+        }
+        match tokio::time::timeout(STOP_POLL, done_rx.recv()).await {
+            Ok(Some(done)) => {
+                handle_parallel_done(
+                    done,
+                    watermark,
+                    committed_off_shared,
+                    free_workers,
+                    in_flight,
+                    prog,
+                )?;
+            }
+            Ok(None) => break,
+            Err(_) => prog.emit_tick(watermark.committed_off, 0, false),
+        }
+    }
+    Ok(())
+}
+
 fn fill_parallel_sql_batch<'a>(batch: &'a [Stmt], buf: &'a mut String) -> &'a str {
     if batch.len() == 1 {
         return &batch[0].sql;
@@ -2375,21 +2463,15 @@ async fn drive_sql_parallel(
 
             let sig = stop.load(Ordering::SeqCst);
             if sig != STOP_NONE {
-                while in_flight > 0 {
-                    match done_rx.recv().await {
-                        Some(done) => {
-                            let _ = handle_parallel_done(
-                                done,
-                                &mut watermark,
-                                &committed_off_shared,
-                                &mut free_workers,
-                                &mut in_flight,
-                                prog,
-                            );
-                        }
-                        None => break,
-                    }
-                }
+                drain_in_flight_on_stop(
+                    &mut done_rx,
+                    &mut watermark,
+                    &committed_off_shared,
+                    &mut free_workers,
+                    &mut in_flight,
+                    prog,
+                )
+                .await;
                 return Err(Outcome::Stopped {
                     cancel: sig == STOP_CANCEL,
                     offset: watermark.committed_off,
@@ -2415,38 +2497,28 @@ async fn drive_sql_parallel(
 
             match msg {
                 ReaderMsg::Eof => {
-                    while in_flight > 0 {
-                        match done_rx.recv().await {
-                            Some(done) => {
-                                handle_parallel_done(
-                                    done,
-                                    &mut watermark,
-                                    &committed_off_shared,
-                                    &mut free_workers,
-                                    &mut in_flight,
-                                    prog,
-                                )?;
-                            }
-                            None => break,
-                        }
-                    }
+                    drain_in_flight_checked(
+                        &mut done_rx,
+                        &mut watermark,
+                        &committed_off_shared,
+                        &mut free_workers,
+                        &mut in_flight,
+                        stop,
+                        prog,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 ReaderMsg::Err(e) => {
-                    while in_flight > 0 {
-                        if let Some(done) = done_rx.recv().await {
-                            let _ = handle_parallel_done(
-                                done,
-                                &mut watermark,
-                                &committed_off_shared,
-                                &mut free_workers,
-                                &mut in_flight,
-                                prog,
-                            );
-                        } else {
-                            break;
-                        }
-                    }
+                    drain_in_flight_on_stop(
+                        &mut done_rx,
+                        &mut watermark,
+                        &committed_off_shared,
+                        &mut free_workers,
+                        &mut in_flight,
+                        prog,
+                    )
+                    .await;
                     return Err(Outcome::Fatal {
                         msg: e,
                         offset: watermark.committed_off,
@@ -2523,21 +2595,16 @@ async fn drive_sql_parallel(
                         }
                     } else {
                         // Barrier: wait for all in-flight batches to commit before running non-INSERT SQL.
-                        while in_flight > 0 {
-                            match done_rx.recv().await {
-                                Some(done) => {
-                                    handle_parallel_done(
-                                        done,
-                                        &mut watermark,
-                                        &committed_off_shared,
-                                        &mut free_workers,
-                                        &mut in_flight,
-                                        prog,
-                                    )?;
-                                }
-                                None => break,
-                            }
-                        }
+                        drain_in_flight_checked(
+                            &mut done_rx,
+                            &mut watermark,
+                            &committed_off_shared,
+                            &mut free_workers,
+                            &mut in_flight,
+                            stop,
+                            prog,
+                        )
+                        .await?;
                         let kw = first_keyword(&first.sql);
                         if kw == "LOCK" {
                             table_locked = true;
@@ -2576,21 +2643,16 @@ async fn drive_sql_parallel(
                                 });
                             }
                         }
-                        while in_flight > 0 {
-                            match done_rx.recv().await {
-                                Some(done) => {
-                                    handle_parallel_done(
-                                        done,
-                                        &mut watermark,
-                                        &committed_off_shared,
-                                        &mut free_workers,
-                                        &mut in_flight,
-                                        prog,
-                                    )?;
-                                }
-                                None => break,
-                            }
-                        }
+                        drain_in_flight_checked(
+                            &mut done_rx,
+                            &mut watermark,
+                            &committed_off_shared,
+                            &mut free_workers,
+                            &mut in_flight,
+                            stop,
+                            prog,
+                        )
+                        .await?;
                         watermark.advance_barrier(first.end_offset);
                         watermark.committed_snap = prog.snapshot();
                         committed_off_shared.store(watermark.committed_off, Ordering::Relaxed);
@@ -2749,21 +2811,15 @@ async fn drive_csv_parallel(
 
             let sig = stop.load(Ordering::SeqCst);
             if sig != STOP_NONE {
-                while in_flight > 0 {
-                    match done_rx.recv().await {
-                        Some(done) => {
-                            let _ = handle_parallel_done(
-                                done,
-                                &mut watermark,
-                                &committed_off_shared,
-                                &mut free_workers,
-                                &mut in_flight,
-                                prog,
-                            );
-                        }
-                        None => break,
-                    }
-                }
+                drain_in_flight_on_stop(
+                    &mut done_rx,
+                    &mut watermark,
+                    &committed_off_shared,
+                    &mut free_workers,
+                    &mut in_flight,
+                    prog,
+                )
+                .await;
                 return Err(Outcome::Stopped {
                     cancel: sig == STOP_CANCEL,
                     offset: watermark.committed_off,
@@ -2786,38 +2842,28 @@ async fn drive_csv_parallel(
 
             match msg {
                 CsvReaderMsg::Eof => {
-                    while in_flight > 0 {
-                        match done_rx.recv().await {
-                            Some(done) => {
-                                handle_parallel_done(
-                                    done,
-                                    &mut watermark,
-                                    &committed_off_shared,
-                                    &mut free_workers,
-                                    &mut in_flight,
-                                    prog,
-                                )?;
-                            }
-                            None => break,
-                        }
-                    }
+                    drain_in_flight_checked(
+                        &mut done_rx,
+                        &mut watermark,
+                        &committed_off_shared,
+                        &mut free_workers,
+                        &mut in_flight,
+                        stop,
+                        prog,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 CsvReaderMsg::Err(e) => {
-                    while in_flight > 0 {
-                        if let Some(done) = done_rx.recv().await {
-                            let _ = handle_parallel_done(
-                                done,
-                                &mut watermark,
-                                &committed_off_shared,
-                                &mut free_workers,
-                                &mut in_flight,
-                                prog,
-                            );
-                        } else {
-                            break;
-                        }
-                    }
+                    drain_in_flight_on_stop(
+                        &mut done_rx,
+                        &mut watermark,
+                        &committed_off_shared,
+                        &mut free_workers,
+                        &mut in_flight,
+                        prog,
+                    )
+                    .await;
                     return Err(Outcome::Fatal {
                         msg: e,
                         offset: watermark.committed_off,
@@ -2968,6 +3014,31 @@ pub async fn run_import(
     stop: Arc<AtomicU8>,
     cb: ImportCallback,
 ) {
+    run_import_inner(resolver, req, None, stop, cb).await;
+}
+
+pub async fn run_import_registered(
+    resolver: ConfigResolver,
+    req: DbImportRequest,
+    epoch: u64,
+    stop: Arc<AtomicU8>,
+    cb: ImportCallback,
+) {
+    run_import_inner(resolver, req, Some(epoch), stop, cb).await;
+}
+
+async fn run_import_inner(
+    resolver: ConfigResolver,
+    req: DbImportRequest,
+    epoch: Option<u64>,
+    stop: Arc<AtomicU8>,
+    cb: ImportCallback,
+) {
+    let finish_registration = |id: &str| {
+        if let Some(ep) = epoch {
+            unregister_import_if_matches(id, ep);
+        }
+    };
     let mut resume = req.start_offset.unwrap_or(0);
     let total_bytes = std::fs::metadata(&req.file_path).map(|m| m.len()).unwrap_or(0);
     let error_log = format!("{}.import-errors.log", req.file_path);
@@ -2998,6 +3069,7 @@ pub async fn run_import(
         let unit_label = if is_csv { "baris" } else { "statement" };
         match outcome {
             Outcome::Completed => {
+                finish_registration(&req.import_id);
                 let msg = if prog.failed.load(Ordering::Relaxed) > 0 {
                     format!(
                         "Import selesai. {} {} dilewati, lihat log: {}",
@@ -3012,6 +3084,7 @@ pub async fn run_import(
                 return;
             }
             Outcome::Stopped { cancel, offset } => {
+                finish_registration(&req.import_id);
                 if cancel {
                     prog.emit_final("cancelled", "Import dibatalkan".to_string(), offset, true);
                 } else {
@@ -3020,10 +3093,12 @@ pub async fn run_import(
                 return;
             }
             Outcome::SqlError { msg, offset } => {
+                finish_registration(&req.import_id);
                 prog.emit_final("error", msg, offset, true);
                 return;
             }
             Outcome::Fatal { msg, offset } => {
+                finish_registration(&req.import_id);
                 prog.emit_final("error", msg, offset, false);
                 return;
             }
@@ -3036,6 +3111,7 @@ pub async fn run_import(
                 let wait_secs = if made_progress {
                     total_progress_retries += 1;
                     if total_progress_retries > MAX_TOTAL_PROGRESS_RETRIES {
+                        finish_registration(&req.import_id);
                         prog.emit_final(
                             "error",
                             format!(
@@ -3064,6 +3140,7 @@ pub async fn run_import(
                     attempt += 1;
                     prog.attempt.store(attempt, Ordering::Relaxed);
                     if attempt > MAX_RECONNECTS {
+                        finish_registration(&req.import_id);
                         prog.emit_final(
                             "error",
                             format!("Koneksi terputus dan gagal tersambung ulang: {}", msg),
@@ -3095,6 +3172,16 @@ pub async fn run_import(
                     }
                     tokio::time::sleep(STOP_POLL).await;
                     waited += STOP_POLL;
+                }
+                let sig = stop.load(Ordering::SeqCst);
+                if sig != STOP_NONE {
+                    finish_registration(&req.import_id);
+                    if sig == STOP_CANCEL {
+                        prog.emit_final("cancelled", "Import dibatalkan".to_string(), resume, true);
+                    } else {
+                        prog.emit_final("paused", "Import dijeda".to_string(), resume, true);
+                    }
+                    return;
                 }
             }
         }
@@ -4837,5 +4924,25 @@ mod tests {
         assert!(scanned[3].is_gzip);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unregister_import_if_matches_ignores_stale_epoch() {
+        let id = format!("test_epoch_{}", uuid::Uuid::new_v4());
+        let (ep1, sig1) = register_import(&id).unwrap();
+        assert!(register_import(&id).is_err());
+
+        unregister_import_if_matches(&id, ep1);
+        let (ep2, sig2) = register_import(&id).unwrap();
+        assert_ne!(ep1, ep2);
+
+        // Stale unregister from ep1 must NOT remove ep2's entry!
+        unregister_import_if_matches(&id, ep1);
+        assert!(stop_import(&id, false));
+        assert_eq!(sig1.load(Ordering::SeqCst), STOP_NONE);
+        assert_eq!(sig2.load(Ordering::SeqCst), STOP_PAUSE);
+
+        unregister_import_if_matches(&id, ep2);
+        assert!(!stop_import(&id, true));
     }
 }

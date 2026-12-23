@@ -2845,8 +2845,8 @@ fn pump_import_queue(
     let claimed = dbms_manager.claim_next_queued_import_jobs(&window_key);
     for (info, config, request) in claimed {
         let import_id = request.import_id.clone();
-        let stop = match crate::dbms_import::register_import(&import_id) {
-            Ok(sig) => sig,
+        let (epoch, stop) = match crate::dbms_import::register_import(&import_id) {
+            Ok(pair) => pair,
             Err(err) => {
                 if let Some(updated) = dbms_manager.mark_import_job_error(&import_id, err) {
                     emit_import_job_event(&app, &updated);
@@ -2892,14 +2892,14 @@ fn pump_import_queue(
                 .await
                 .unwrap_or(false);
             if !exists {
-                crate::dbms_import::unregister_import(&import_id);
+                crate::dbms_import::unregister_import_if_matches(&import_id, epoch);
                 let msg = format!("File tidak ditemukan: {}", request.file_path);
                 if let Some(updated) = dbms_after.mark_import_job_error(&import_id, msg) {
                     emit_import_job_event(&app_after, &updated);
                 }
             } else {
-                crate::dbms_import::run_import(resolver, request, stop, cb).await;
-                crate::dbms_import::unregister_import(&import_id);
+                crate::dbms_import::run_import_registered(resolver, request, epoch, stop, cb).await;
+                crate::dbms_import::unregister_import_if_matches(&import_id, epoch);
             }
             pump_import_queue(app_after, dbms_after, ssh_after, vault_after, wk_after);
         });
@@ -2996,8 +2996,8 @@ pub async fn dbms_import_start(
         return Err("File ini sedang antri atau berjalan di database ini".to_string());
     }
 
-    let stop = match crate::dbms_import::register_import(&request.import_id) {
-        Ok(s) => s,
+    let (epoch, stop) = match crate::dbms_import::register_import(&request.import_id) {
+        Ok(pair) => pair,
         Err(e) => {
             state.dbms_manager.remove_import_job(&request.import_id);
             return Err(e);
@@ -3031,8 +3031,8 @@ pub async fn dbms_import_start(
 
     let import_id = request.import_id.clone();
     tokio::spawn(async move {
-        crate::dbms_import::run_import(resolver, request, stop, cb).await;
-        crate::dbms_import::unregister_import(&import_id);
+        crate::dbms_import::run_import_registered(resolver, request, epoch, stop, cb).await;
+        crate::dbms_import::unregister_import_if_matches(&import_id, epoch);
     });
     Ok(())
 }
@@ -3215,6 +3215,9 @@ pub async fn dbms_import_stop_window(
     for id in active_ids {
         if crate::dbms_import::stop_import(&id, cancel) {
             count += 1;
+        } else if let Some(updated) = state.dbms_manager.force_stop_stale_import_job(&id, cancel) {
+            emit_import_job_event(&app, &updated);
+            count += 1;
         }
     }
     Ok(count)
@@ -3288,7 +3291,14 @@ pub async fn dbms_import_stop(
         emit_import_job_event(&app, &updated);
         return Ok(true);
     }
-    Ok(crate::dbms_import::stop_import(&import_id, cancel))
+    if crate::dbms_import::stop_import(&import_id, cancel) {
+        return Ok(true);
+    }
+    if let Some(updated) = state.dbms_manager.force_stop_stale_import_job(&import_id, cancel) {
+        emit_import_job_event(&app, &updated);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]

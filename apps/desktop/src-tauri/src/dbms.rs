@@ -1158,6 +1158,24 @@ impl DbmsManager {
         None
     }
 
+    pub fn force_stop_stale_import_job(&self, import_id: &str, cancel: bool) -> Option<DbImportJobInfo> {
+        let mut guard = self.import_jobs.lock();
+        if let Some(job) = guard.iter_mut().find(|j| j.info.id == import_id) {
+            if matches!(job.info.status.as_str(), "running" | "reconnecting") {
+                job.info.status = if cancel { "cancelled" } else { "paused" }.to_string();
+                job.info.rows_per_sec = 0;
+                job.info.can_resume = !cancel && job.info.resume_offset > 0;
+                job.info.message = if cancel {
+                    "Import dibatalkan (worker tidak aktif)".to_string()
+                } else {
+                    "Import dijeda (worker tidak aktif)".to_string()
+                };
+                return Some(job.info.clone());
+            }
+        }
+        None
+    }
+
     pub fn stop_window_import_jobs(
         &self,
         window_key: &str,
