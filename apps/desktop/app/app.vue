@@ -134,77 +134,161 @@
       <main class="flex-1 flex flex-col bg-boba-950 overflow-hidden">
         <!-- Tab Bar & Grid Layout Switcher -->
         <div class="h-9 bg-boba-900 border-b border-boba-800 flex items-center justify-between px-1 shrink-0">
-          <!-- Left: Tab List -->
+          <!-- Left: Tab List (DBMS tabs of the same connection are grouped by connection -> database) -->
           <div class="flex-1 flex items-center overflow-x-auto no-scrollbar h-full">
-            <div
-              v-for="tab in sessionStore.tabs"
-              :key="tab.id"
-              @click="sessionStore.activeTabId = tab.id"
-              @mousedown.middle.prevent="handleCloseTab(tab)"
-              @contextmenu.prevent="openTabContextMenu($event, tab)"
-              :class="[
-                'group flex items-center space-x-2 px-3 py-1.5 border-r border-boba-800 text-xs cursor-pointer font-mono transition h-full select-none',
-                sessionStore.activeTabId === tab.id
-                  ? ['bg-boba-950 text-slate-100 border-t-2 shadow-sm', getTabBadge(tab).activeBorder]
-                  : 'bg-boba-900 text-slate-400 hover:bg-boba-850 hover:text-slate-200 border-t-2 border-t-transparent'
-              ]"
-            >
-              <!-- Tab Type Icon -->
-              <Icon :icon="getTabIcon(tab)" class="w-3.5 h-3.5 shrink-0" />
-
-              <!-- Tab Category Badge (Distinct for SSH, DB, SFTP, FILE) -->
-              <span
+            <template v-for="entry in tabBarEntries" :key="entry.key">
+              <!-- Single Tab (SSH / SFTP / Editor / single-tab DBMS connection) -->
+              <div
+                v-if="entry.kind === 'single'"
+                @click="sessionStore.activeTabId = entry.tab.id"
+                @mousedown.middle.prevent="handleCloseTab(entry.tab)"
+                @contextmenu.prevent="openTabContextMenu($event, entry.tab)"
                 :class="[
-                  'text-[9px] px-1 py-0.2 rounded font-mono font-bold border shrink-0',
-                  getTabBadge(tab).color
+                  'group flex items-center space-x-2 px-3 py-1.5 border-r border-boba-800 text-xs cursor-pointer font-mono transition h-full select-none shrink-0',
+                  sessionStore.activeTabId === entry.tab.id
+                    ? ['bg-boba-950 text-slate-100 border-t-2 shadow-sm', getTabBadge(entry.tab).activeBorder]
+                    : 'bg-boba-900 text-slate-400 hover:bg-boba-850 hover:text-slate-200 border-t-2 border-t-transparent'
                 ]"
               >
-                {{ getTabBadge(tab).label }}
-              </span>
+                <!-- Tab Type Icon -->
+                <Icon :icon="getTabIcon(entry.tab)" class="w-3.5 h-3.5 shrink-0" />
 
-              <!-- Live Connected Dot (for SSH) -->
-              <span
-                v-if="tab.type === 'terminal'"
-                :class="['w-1.5 h-1.5 rounded-full shrink-0', tab.connected ? 'bg-emerald-400 shadow-[0_0_6px_#34d399]' : 'bg-amber-400 animate-pulse']"
-                :title="tab.connected ? 'Connected' : 'Connecting/Disconnected'"
-              ></span>
-
-              <span class="truncate max-w-[130px]" :title="tab.title">{{ tab.title }}</span>
-
-              <!-- Modified dirty indicator for editor tabs -->
-              <span
-                v-if="tab.type === 'editor' && tab.editorFile?.isDirty"
-                class="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0 animate-pulse"
-                title="Unsaved changes"
-              ></span>
-
-              <!-- Tab Quick Actions: Duplicate & Close -->
-              <div class="flex items-center space-x-1 shrink-0">
-                <!-- Duplicate Tab Button (Terminal only) -->
-                <button
-                  v-if="tab.type === 'terminal'"
-                  @click.stop="sessionStore.duplicateTab(tab.id)"
-                  title="Duplicate Tab (Open second SSH session)"
-                  class="opacity-0 group-hover:opacity-100 hover:text-sky-400 text-[11px] p-0.5 rounded hover:bg-boba-800 transition"
-                >
-                  <Icon icon="lucide:copy" class="w-3 h-3" />
-                </button>
-
-                <!-- Close Tab Button -->
-                <button
-                  @click.stop="handleCloseTab(tab)"
-                  :title="tab.type === 'dbms' ? 'Close DBMS Tab (Ctrl+Shift+W atau Klik Tengah)' : 'Close Tab (Ctrl+W atau Klik Tengah)'"
+                <!-- Tab Category Badge (Distinct for SSH, DB, SFTP, FILE) -->
+                <span
                   :class="[
-                    'text-[10px] p-0.5 rounded transition',
-                    sessionStore.activeTabId === tab.id
-                      ? 'opacity-100 text-slate-400 hover:text-rose-400 hover:bg-boba-800'
-                      : 'opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-400 hover:bg-boba-800'
+                    'text-[9px] px-1 py-0.2 rounded font-mono font-bold border shrink-0',
+                    getTabBadge(entry.tab).color
                   ]"
                 >
-                  <Icon icon="lucide:x" class="w-3 h-3" />
-                </button>
+                  {{ getTabBadge(entry.tab).label }}
+                </span>
+
+                <!-- Live Connected Dot (for SSH) -->
+                <span
+                  v-if="entry.tab.type === 'terminal'"
+                  :class="['w-1.5 h-1.5 rounded-full shrink-0', entry.tab.connected ? 'bg-emerald-400 shadow-[0_0_6px_#34d399]' : 'bg-amber-400 animate-pulse']"
+                  :title="entry.tab.connected ? 'Connected' : 'Connecting/Disconnected'"
+                ></span>
+
+                <span
+                  class="truncate max-w-[130px]"
+                  :title="entry.tab.type === 'dbms' && entry.tab.dbActiveDatabase ? `${entry.tab.title} — ${entry.tab.dbActiveDatabase}` : entry.tab.title"
+                >{{ entry.tab.title }}</span>
+                <span
+                  v-if="entry.tab.type === 'dbms' && entry.tab.dbActiveDatabase"
+                  class="text-[10px] text-sky-400/90 truncate max-w-[96px] shrink-0"
+                  :title="`Database: ${entry.tab.dbActiveDatabase}`"
+                >· {{ entry.tab.dbActiveDatabase }}</span>
+
+                <!-- Modified dirty indicator for editor tabs -->
+                <span
+                  v-if="entry.tab.type === 'editor' && entry.tab.editorFile?.isDirty"
+                  class="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0 animate-pulse"
+                  title="Unsaved changes"
+                ></span>
+
+                <!-- Tab Quick Actions: Duplicate & Close -->
+                <div class="flex items-center space-x-1 shrink-0">
+                  <!-- Duplicate Tab Button (Terminal & DBMS) -->
+                  <button
+                    v-if="entry.tab.type === 'terminal' || entry.tab.type === 'dbms'"
+                    @click.stop="sessionStore.duplicateTab(entry.tab.id)"
+                    :title="entry.tab.type === 'dbms' ? 'Duplicate Tab (Buka tab baru untuk koneksi ini)' : 'Duplicate Tab (Open second SSH session)'"
+                    class="opacity-0 group-hover:opacity-100 hover:text-sky-400 text-[11px] p-0.5 rounded hover:bg-boba-800 transition"
+                  >
+                    <Icon icon="lucide:copy" class="w-3 h-3" />
+                  </button>
+
+                  <!-- Close Tab Button -->
+                  <button
+                    @click.stop="handleCloseTab(entry.tab)"
+                    :title="entry.tab.type === 'dbms' ? 'Close DBMS Tab (Ctrl+Shift+W atau Klik Tengah)' : 'Close Tab (Ctrl+W atau Klik Tengah)'"
+                    :class="[
+                      'text-[10px] p-0.5 rounded transition',
+                      sessionStore.activeTabId === entry.tab.id
+                        ? 'opacity-100 text-slate-400 hover:text-rose-400 hover:bg-boba-800'
+                        : 'opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-400 hover:bg-boba-800'
+                    ]"
+                  >
+                    <Icon icon="lucide:x" class="w-3 h-3" />
+                  </button>
+                </div>
               </div>
-            </div>
+
+              <!-- Grouped DBMS Connection Cluster (Connection -> Database Tabs) -->
+              <div
+                v-else
+                :class="[
+                  'flex items-center h-full border-r border-boba-700/80 shrink-0 transition',
+                  entry.hasActive ? 'bg-indigo-950/30' : 'bg-boba-900/90'
+                ]"
+              >
+                <!-- Connection Header -->
+                <div
+                  @click="!entry.hasActive && (sessionStore.activeTabId = entry.primaryTab.id)"
+                  :class="[
+                    'group/hdr flex items-center space-x-1.5 px-2.5 h-full text-[11px] font-mono cursor-pointer select-none border-t-2 shrink-0 transition',
+                    entry.hasActive
+                      ? 'text-indigo-200 border-t-indigo-400/80 bg-indigo-950/40'
+                      : 'text-slate-400 border-t-transparent hover:text-slate-200 hover:bg-boba-850/60'
+                  ]"
+                  :title="`Koneksi: ${entry.label} (${entry.items.length} tab terbuka)`"
+                >
+                  <Icon :icon="getTabIcon(entry.primaryTab)" class="w-3.5 h-3.5 shrink-0" />
+                  <span
+                    :class="[
+                      'text-[9px] px-1 py-0.2 rounded font-mono font-bold border shrink-0',
+                      getTabBadge(entry.primaryTab).color
+                    ]"
+                  >
+                    {{ getTabBadge(entry.primaryTab).label }}
+                  </span>
+                  <span class="font-semibold truncate max-w-[110px]">{{ entry.label }}</span>
+                  <button
+                    @click.stop="sessionStore.duplicateTab(entry.primaryTab.id)"
+                    title="Buka tab baru untuk koneksi ini"
+                    class="opacity-60 group-hover/hdr:opacity-100 hover:text-sky-300 p-0.5 rounded hover:bg-boba-800 transition"
+                  >
+                    <Icon icon="lucide:plus" class="w-3 h-3" />
+                  </button>
+                </div>
+
+                <!-- Database Tabs Inside Connection -->
+                <div
+                  v-for="item in entry.items"
+                  :key="item.tab.id"
+                  @click="sessionStore.activeTabId = item.tab.id"
+                  @mousedown.middle.prevent="handleCloseTab(item.tab)"
+                  @contextmenu.prevent="openTabContextMenu($event, item.tab)"
+                  :title="`${entry.label} — ${item.dbLabel}${item.dupIndex ? ` (#${item.dupIndex})` : ''}`"
+                  :class="[
+                    'group flex items-center space-x-1.5 px-2.5 h-full border-l border-boba-800/80 text-[11px] font-mono cursor-pointer transition select-none shrink-0',
+                    sessionStore.activeTabId === item.tab.id
+                      ? 'bg-boba-950 text-sky-300 border-t-2 border-t-indigo-500 shadow-sm'
+                      : 'bg-transparent text-slate-400 hover:bg-boba-850 hover:text-slate-200 border-t-2 border-t-transparent'
+                  ]"
+                >
+                  <Icon icon="lucide:database" class="w-3 h-3 shrink-0 opacity-75" />
+                  <span class="truncate max-w-[105px]">{{ item.dbLabel }}</span>
+                  <span
+                    v-if="item.dupIndex"
+                    class="text-[9px] text-slate-400 bg-boba-800/90 px-1 rounded shrink-0"
+                  >#{{ item.dupIndex }}</span>
+                  <button
+                    @click.stop="handleCloseTab(item.tab)"
+                    title="Close DBMS Tab (Ctrl+Shift+W atau Klik Tengah)"
+                    :class="[
+                      'text-[10px] p-0.5 rounded transition',
+                      sessionStore.activeTabId === item.tab.id
+                        ? 'opacity-100 text-slate-400 hover:text-rose-400 hover:bg-boba-800'
+                        : 'opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-400 hover:bg-boba-800'
+                    ]"
+                  >
+                    <Icon icon="lucide:x" class="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+            </template>
 
             <!-- Empty State Tab Hint -->
             <div v-if="sessionStore.tabs.length === 0" class="px-3 text-xs text-slate-500 font-mono">
@@ -482,7 +566,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, onErrorCaptured } from 'vue';
+import { ref, computed, onMounted, onUnmounted, onErrorCaptured } from 'vue';
 import { Icon } from '@iconify/vue';
 import ServerMonitoringView from './components/ServerMonitoringView.vue';
 import Sidebar from './components/Sidebar.vue';
@@ -572,6 +656,76 @@ const { timeoutMinutes } = useAutoLock();
 // Header version pill. Read from the updater module so it can never drift from
 // the build: the literal string it replaced stayed at v0.2.5 for four releases.
 const { currentAppVersion } = useUpdater();
+
+type TabBarEntry =
+  | { kind: 'single'; key: string; tab: ActiveTab }
+  | {
+      kind: 'dbms-group';
+      key: string;
+      connectionId: string;
+      label: string;
+      primaryTab: ActiveTab;
+      items: Array<{ tab: ActiveTab; dbLabel: string; dupIndex: number }>;
+      hasActive: boolean;
+    };
+
+const tabBarEntries = computed<TabBarEntry[]>(() => {
+  const entries: TabBarEntry[] = [];
+  const dbmsByConn = new Map<string, ActiveTab[]>();
+
+  for (const tab of sessionStore.tabs) {
+    if (tab.type === 'dbms' && tab.dbConnection?.id) {
+      const connId = tab.dbConnection.id;
+      const list = dbmsByConn.get(connId);
+      if (list) list.push(tab);
+      else dbmsByConn.set(connId, [tab]);
+    }
+  }
+
+  const emittedConn = new Set<string>();
+  for (const tab of sessionStore.tabs) {
+    if (tab.type === 'dbms' && tab.dbConnection?.id) {
+      const connId = tab.dbConnection.id;
+      if (emittedConn.has(connId)) continue;
+      emittedConn.add(connId);
+      const groupTabs = dbmsByConn.get(connId) || [tab];
+      if (groupTabs.length === 1) {
+        entries.push({ kind: 'single', key: tab.id, tab });
+      } else {
+        const dbCounts = new Map<string, number>();
+        const dbSeen = new Map<string, number>();
+        for (const t of groupTabs) {
+          const base = (t.dbActiveDatabase || t.dbConnection?.database || '').trim() || 'Default DB';
+          dbCounts.set(base, (dbCounts.get(base) || 0) + 1);
+        }
+        const items = groupTabs.map((t) => {
+          const base = (t.dbActiveDatabase || t.dbConnection?.database || '').trim() || 'Default DB';
+          const count = dbCounts.get(base) || 1;
+          const idx = (dbSeen.get(base) || 0) + 1;
+          dbSeen.set(base, idx);
+          return {
+            tab: t,
+            dbLabel: base,
+            dupIndex: count > 1 ? idx : 0,
+          };
+        });
+        entries.push({
+          kind: 'dbms-group',
+          key: `dbgrp_${connId}`,
+          connectionId: connId,
+          label: tab.dbConnection?.name || tab.title,
+          primaryTab: tab,
+          items,
+          hasActive: groupTabs.some(t => t.id === sessionStore.activeTabId),
+        });
+      }
+    } else {
+      entries.push({ kind: 'single', key: tab.id, tab });
+    }
+  }
+
+  return entries;
+});
 
 function getTabBadge(tab: ActiveTab) {
   if (tab.type === 'terminal') {

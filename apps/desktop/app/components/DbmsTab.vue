@@ -151,8 +151,8 @@
           </div>
           <select
             v-if="schemaOverview?.databases && schemaOverview.databases.length > 1"
-            v-model="activeDatabase"
-            @change="handleDatabaseChange"
+            :value="activeDatabase"
+            @change="handleDatabaseChange(($event.target as HTMLSelectElement).value)"
             class="w-full bg-boba-950 border border-boba-700 rounded px-2 py-1 text-xs text-slate-200 focus:outline-none font-mono"
           >
             <option v-for="db in schemaOverview.databases" :key="db" :value="db">
@@ -2816,9 +2816,11 @@ import { useSessionStore } from '../stores/sessionStore.js';
 import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, buildSelectTableQuery, getSqlSuggestions, type SqlSuggestionItem } from '../utils/dbmsSql.js';
 import {
   buildPersistedDbmsWorkspace,
+  cancelPendingDbmsWorkspaceSave,
   loadDbmsWorkspace,
   saveDbmsWorkspaceNow,
   scheduleDbmsWorkspaceSave,
+  type PersistedDbmsWorkspace,
 } from '../utils/dbmsWorkspace.js';
 import DataImporterModal from './DataImporterModal.vue';
 import DatabaseDumpModal from './DatabaseDumpModal.vue';
@@ -4998,9 +5000,7 @@ async function executeCreateDatabase() {
     dialogStore.showToast(`Database ${newDbForm.value.name} berhasil dibuat`, 'success', 3000);
     const createdName = newDbForm.value.name.trim();
     isCreateDbModalOpen.value = false;
-    await loadSchemaOverview();
-    activeDatabase.value = createdName;
-    await loadSchemaOverview();
+    await switchToDatabase(createdName);
   } catch (err: any) {
     dialogStore.alert({
       title: 'Gagal Membuat Database',
@@ -5035,8 +5035,23 @@ async function confirmDropDatabase() {
       dropSql
     );
     dialogStore.showToast(`Database "${dbToDrop}" berhasil dihapus`, 'success', 3000);
+    const connId = props.tab.dbConnection?.id;
+    if (connId) {
+      cancelPendingDbmsWorkspaceSave(connId, dbToDrop);
+    }
+    workspaceSaveEnabled = false;
     activeDatabase.value = '';
+    loadedWorkspaceDatabase = '';
+    applyPersistedWorkspace(null);
     await loadSchemaOverview();
+    if (!isComponentUnmounted) {
+      if (activeDatabase.value) {
+        await switchToDatabase(activeDatabase.value, { skipFlushOld: true, loadSchema: false });
+        reconcileRestoredTableTabs();
+      } else {
+        workspaceSaveEnabled = true;
+      }
+    }
   } catch (err: any) {
     dialogStore.alert({
       title: 'Gagal Menghapus Database',
@@ -5263,8 +5278,13 @@ async function loadSchemaOverview() {
   }
 }
 
-function handleDatabaseChange() {
-  loadSchemaOverview();
+function handleDatabaseChange(nextDb?: string) {
+  const target = typeof nextDb === 'string' ? nextDb : activeDatabase.value;
+  if (target === loadedWorkspaceDatabase && target === activeDatabase.value) {
+    void loadSchemaOverview();
+    return;
+  }
+  void switchToDatabase(target);
 }
 
 async function fetchTableCount(tableName: string, targetTab: SubQueryTab | undefined = activeQueryTab.value) {
@@ -7161,10 +7181,70 @@ function handleWindowKeyDown(e: KeyboardEvent) {
 const restoredPendingLoadTabIds = new Set<string>();
 let workspaceSaveEnabled = false;
 let isComponentUnmounted = false;
+let loadedWorkspaceDatabase = activeDatabase.value;
+let databaseSwitchSeq = 0;
+
+watch(
+  activeDatabase,
+  (dbName) => {
+    // Keep top-level tab bar label in sync with the active database in this tab.
+    (props.tab as ActiveTab).dbActiveDatabase = dbName || '';
+  },
+  { immediate: true }
+);
+
+function isQueryWorkspacePristine(): boolean {
+  return (
+    queryTabs.value.length === 1 &&
+    queryTabs.value[0]?.id === 'qtab_1' &&
+    !queryTabs.value[0]?.text.trim() &&
+    !queryTabs.value[0]?.tableName &&
+    queryTabs.value[0]?.queryResults.length === 0 &&
+    activeQueryTabId.value === 'qtab_1'
+  );
+}
+
+function applyPersistedWorkspace(saved: PersistedDbmsWorkspace | null) {
+  restoredPendingLoadTabIds.clear();
+  tabScrollStates.clear();
+  showSuggestions.value = false;
+  if (!saved) {
+    const fresh = createDefaultTab('qtab_1', 'SQL 1', '', undefined, null, true);
+    queryTabs.value = [fresh];
+    activeQueryTabId.value = fresh.id;
+    pageInput.value = '1';
+    return;
+  }
+  const restoredTabs: SubQueryTab[] = saved.tabs.map(savedTab => {
+    const t = createDefaultTab(
+      savedTab.id,
+      savedTab.title,
+      savedTab.text,
+      savedTab.tableName,
+      null,
+      savedTab.showQueryEditor
+    );
+    t.currentPage = savedTab.currentPage;
+    t.pageSize = savedTab.pageSize;
+    t.activeViewTab = savedTab.activeViewTab;
+    t.filterState = {
+      active: savedTab.filterState.active,
+      rules: savedTab.filterState.rules.map(r => ({ ...r })),
+    };
+    t.sortState = { ...savedTab.sortState };
+    if (t.tableName && !t.showQueryEditor) {
+      restoredPendingLoadTabIds.add(t.id);
+    }
+    return t;
+  });
+  queryTabs.value = restoredTabs;
+  activeQueryTabId.value = saved.activeQueryTabId;
+  pageInput.value = String(activeQueryTab.value?.currentPage ?? 1);
+}
 
 function buildCurrentWorkspaceSnapshot() {
   return buildPersistedDbmsWorkspace({
-    activeDatabase: activeDatabase.value,
+    activeDatabase: loadedWorkspaceDatabase,
     activeQueryTabId: activeQueryTabId.value,
     tabs: queryTabs.value.map(t => ({
       id: t.id,
@@ -7184,13 +7264,54 @@ function buildCurrentWorkspaceSnapshot() {
 function scheduleCurrentWorkspaceSave() {
   const connId = props.tab.dbConnection?.id;
   if (!workspaceSaveEnabled || isComponentUnmounted || !connId) return;
-  scheduleDbmsWorkspaceSave(connId, buildCurrentWorkspaceSnapshot(), tauriBridge);
+  scheduleDbmsWorkspaceSave(
+    connId,
+    buildCurrentWorkspaceSnapshot(),
+    tauriBridge,
+    { databaseName: loadedWorkspaceDatabase }
+  );
 }
 
 function flushCurrentWorkspaceSave() {
   const connId = props.tab.dbConnection?.id;
   if (!workspaceSaveEnabled || !connId) return;
-  void saveDbmsWorkspaceNow(connId, buildCurrentWorkspaceSnapshot(), tauriBridge);
+  void saveDbmsWorkspaceNow(
+    connId,
+    buildCurrentWorkspaceSnapshot(),
+    tauriBridge,
+    loadedWorkspaceDatabase
+  );
+}
+
+async function switchToDatabase(
+  nextDb: string,
+  options?: { skipFlushOld?: boolean; loadSchema?: boolean }
+) {
+  const connId = props.tab.dbConnection?.id;
+  const seq = ++databaseSwitchSeq;
+  if (!options?.skipFlushOld) {
+    flushCurrentWorkspaceSave();
+  }
+  workspaceSaveEnabled = false;
+  activeDatabase.value = nextDb;
+  loadedWorkspaceDatabase = nextDb;
+
+  const saved = connId
+    ? await loadDbmsWorkspace(connId, tauriBridge, nextDb)
+    : null;
+  if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
+
+  applyPersistedWorkspace(saved);
+  await nextTick();
+  if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
+  scrollQueryTabIntoView(activeQueryTabId.value);
+
+  workspaceSaveEnabled = true;
+  if (options?.loadSchema !== false) {
+    await loadSchemaOverview();
+    if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
+    reconcileRestoredTableTabs();
+  }
 }
 
 function buildSafeTableReadQuery(tab: SubQueryTab, tableName: string): string {
@@ -7257,62 +7378,52 @@ function reconcileRestoredTableTabs() {
 
 async function restoreWorkspaceAndLoadSchema() {
   const connId = props.tab.dbConnection?.id;
-  if (connId) {
-    const saved = await loadDbmsWorkspace(connId, tauriBridge);
-    if (isComponentUnmounted) return;
-    const isStillPristine =
-      queryTabs.value.length === 1 &&
-      queryTabs.value[0]?.id === 'qtab_1' &&
-      !queryTabs.value[0]?.text.trim() &&
-      !queryTabs.value[0]?.tableName &&
-      queryTabs.value[0]?.queryResults.length === 0 &&
-      activeQueryTabId.value === 'qtab_1';
+  const initialDb = activeDatabase.value.trim();
+  const seq = databaseSwitchSeq;
 
-    if (saved && isStillPristine) {
-      if (saved.activeDatabase) {
-        activeDatabase.value = saved.activeDatabase;
-      }
-      restoredPendingLoadTabIds.clear();
-      const restoredTabs: SubQueryTab[] = saved.tabs.map(savedTab => {
-        const t = createDefaultTab(
-          savedTab.id,
-          savedTab.title,
-          savedTab.text,
-          savedTab.tableName,
-          null,
-          savedTab.showQueryEditor
-        );
-        t.currentPage = savedTab.currentPage;
-        t.pageSize = savedTab.pageSize;
-        t.activeViewTab = savedTab.activeViewTab;
-        t.filterState = {
-          active: savedTab.filterState.active,
-          rules: savedTab.filterState.rules.map(r => ({ ...r })),
-        };
-        t.sortState = { ...savedTab.sortState };
-        if (t.tableName && !t.showQueryEditor) {
-          restoredPendingLoadTabIds.add(t.id);
-        }
-        return t;
-      });
-      queryTabs.value = restoredTabs;
-      activeQueryTabId.value = saved.activeQueryTabId;
-      pageInput.value = String(activeQueryTab.value?.currentPage ?? 1);
+  if (initialDb && connId) {
+    const saved = await loadDbmsWorkspace(connId, tauriBridge, initialDb);
+    if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
+    if (saved && isQueryWorkspacePristine()) {
+      applyPersistedWorkspace(saved);
       await nextTick();
-      if (isComponentUnmounted) return;
+      if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
       scrollQueryTabIntoView(activeQueryTabId.value);
     }
+    loadedWorkspaceDatabase = initialDb;
   }
-  if (isComponentUnmounted) return;
-  workspaceSaveEnabled = true;
+
   await loadSchemaOverview();
-  if (isComponentUnmounted) return;
+  if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
+
+  const resolvedDb = activeDatabase.value.trim();
+  if (connId && resolvedDb !== loadedWorkspaceDatabase) {
+    const savedResolved = await loadDbmsWorkspace(connId, tauriBridge, resolvedDb);
+    if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
+    if (!initialDb) {
+      if (savedResolved && isQueryWorkspacePristine()) {
+        applyPersistedWorkspace(savedResolved);
+        await nextTick();
+        if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
+        scrollQueryTabIntoView(activeQueryTabId.value);
+      }
+      loadedWorkspaceDatabase = resolvedDb;
+    } else if (isQueryWorkspacePristine() || savedResolved) {
+      applyPersistedWorkspace(savedResolved);
+      await nextTick();
+      if (isComponentUnmounted || seq !== databaseSwitchSeq) return;
+      scrollQueryTabIntoView(activeQueryTabId.value);
+      loadedWorkspaceDatabase = resolvedDb;
+    }
+    // Otherwise keep loadedWorkspaceDatabase pinned to initialDb so its tabs never overwrite resolvedDb.
+  }
+
+  workspaceSaveEnabled = true;
   reconcileRestoredTableTabs();
 }
 
 watch(
   () => [
-    activeDatabase.value,
     activeQueryTabId.value,
     queryTabs.value.map(t => ({
       id: t.id,

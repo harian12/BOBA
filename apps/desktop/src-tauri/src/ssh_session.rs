@@ -254,19 +254,105 @@ pub struct ProcessItem {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ServerMetricsFull {
     pub cpu_usage: f32,
+    #[serde(default)]
+    pub cpu_iowait: f32,
     pub ram_used_mb: u64,
     pub ram_total_mb: u64,
+    #[serde(default)]
+    pub ram_available_mb: u64,
     pub ram_percent: f32,
     pub swap_used_mb: u64,
     pub swap_total_mb: u64,
     pub swap_percent: f32,
     pub disk_used: String,
     pub disk_total: String,
+    #[serde(default)]
+    pub disk_avail: String,
     pub disk_percent: f32,
     pub uptime: String,
     pub load_avg: String,
     pub cpu_cores: u32,
+    #[serde(default)]
+    pub net_rx_bps: u64,
+    #[serde(default)]
+    pub net_tx_bps: u64,
+    #[serde(default)]
+    pub net_ready: bool,
     pub top_processes: Vec<ProcessItem>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CpuCounterSample {
+    total: u64,
+    idle_all: u64,
+    iowait: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NetCounterSample {
+    rx_bytes: u64,
+    tx_bytes: u64,
+    at: Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SessionMetricsCache {
+    cpu: Option<CpuCounterSample>,
+    net: Option<NetCounterSample>,
+}
+
+fn parse_proc_stat_cpu(line: &str) -> Option<CpuCounterSample> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let user = vals.first().copied().unwrap_or(0);
+    let nice = vals.get(1).copied().unwrap_or(0);
+    let system = vals.get(2).copied().unwrap_or(0);
+    let idle = vals.get(3).copied().unwrap_or(0);
+    let iowait = vals.get(4).copied().unwrap_or(0);
+    let irq = vals.get(5).copied().unwrap_or(0);
+    let softirq = vals.get(6).copied().unwrap_or(0);
+    let steal = vals.get(7).copied().unwrap_or(0);
+    let idle_all = idle.saturating_add(iowait);
+    let total = user
+        .saturating_add(nice)
+        .saturating_add(system)
+        .saturating_add(idle_all)
+        .saturating_add(irq)
+        .saturating_add(softirq)
+        .saturating_add(steal);
+    Some(CpuCounterSample {
+        total,
+        idle_all,
+        iowait,
+    })
+}
+
+fn compute_cpu_delta(prev: CpuCounterSample, curr: CpuCounterSample) -> Option<(f32, f32)> {
+    let dt = curr.total.checked_sub(prev.total)?;
+    if dt == 0 {
+        return None;
+    }
+    let di = curr.idle_all.saturating_sub(prev.idle_all);
+    let dw = curr.iowait.saturating_sub(prev.iowait);
+    let busy = dt.saturating_sub(di);
+    let usage = (((busy as f64 / dt as f64) * 1000.0).round() as f32 / 10.0).clamp(0.0, 100.0);
+    let iowait = (((dw as f64 / dt as f64) * 1000.0).round() as f32 / 10.0).clamp(0.0, 100.0);
+    Some((usage, iowait))
+}
+
+fn truncate_command(cmd: String, max_chars: usize) -> String {
+    if cmd.chars().count() <= max_chars {
+        return cmd;
+    }
+    let mut out: String = cmd.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -348,6 +434,7 @@ pub struct SshManager {
     /// server tears it down via SIGHUP/EOF as soon as we drop the channel.
     log_streams: Arc<Mutex<HashMap<String, LogStream>>>,
     active_tunnels: Arc<Mutex<HashMap<String, (ActiveTunnelInfo, Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>>,
+    metrics_cache: Arc<Mutex<HashMap<String, SessionMetricsCache>>>,
     app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
 }
 
@@ -366,6 +453,7 @@ impl SshManager {
             folder_notifiers: Arc::new(Mutex::new(HashMap::new())),
             log_streams: Arc::new(Mutex::new(HashMap::new())),
             active_tunnels: Arc::new(Mutex::new(HashMap::new())),
+            metrics_cache: Arc::new(Mutex::new(HashMap::new())),
             app_handle: Arc::new(Mutex::new(None)),
         }
     }
@@ -616,6 +704,7 @@ impl SshManager {
         let sessions_map = Arc::clone(&self.sessions);
         let log_streams_map = Arc::clone(&self.log_streams);
         let active_tunnels_map = Arc::clone(&self.active_tunnels);
+        let metrics_cache_map = Arc::clone(&self.metrics_cache);
 
         tokio::spawn(async move {
             loop {
@@ -672,6 +761,8 @@ impl SshManager {
             if !removed_current {
                 return;
             }
+
+            metrics_cache_map.lock().remove(&session_id_clone);
 
             // Clean up any remaining log streams for this disconnected session
             let mut streams = log_streams_map.lock();
@@ -804,27 +895,93 @@ impl SshManager {
         self.exec_command(session_id, &cmd).await
     }
 
+    /// Execute a quick command in a dedicated session channel with a custom timeout.
+    /// Captures stdout separately from stderr so warnings cannot corrupt structured output.
+    pub async fn exec_command_timeout(
+        &self,
+        session_id: &str,
+        command: &str,
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        let handle_opt = {
+            let sessions = self.sessions.lock();
+            sessions.get(session_id).map(|s| s.session_handle.clone())
+        };
+
+        if let Some(handle_arc) = handle_opt {
+            let command_str = command.to_string();
+            let secs = timeout.as_secs();
+            let exec_fut = async move {
+                let mut channel = {
+                    let handle = handle_arc.lock().await;
+                    let ch = handle
+                        .channel_open_session()
+                        .await
+                        .map_err(|e| format!("Failed to open exec channel: {}", e))?;
+
+                    ch.exec(true, command_str)
+                        .await
+                        .map_err(|e| format!("Failed to exec command: {}", e))?;
+                    ch
+                };
+
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        ChannelMsg::Data { data } => {
+                            stdout.extend_from_slice(&data);
+                        }
+                        ChannelMsg::ExtendedData { data, .. } => {
+                            stderr.extend_from_slice(&data);
+                        }
+                        ChannelMsg::Eof | ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+
+                if stdout.is_empty() && !stderr.is_empty() {
+                    return Err(String::from_utf8_lossy(&stderr).trim().to_string());
+                }
+                Ok(String::from_utf8_lossy(&stdout).to_string())
+            };
+
+            return match tokio::time::timeout(timeout, exec_fut).await {
+                Ok(res) => res,
+                Err(_) => Err(format!("Perintah timeout setelah {} detik", secs)),
+            };
+        }
+
+        Err("Session not found".into())
+    }
+
     /// Fetch server CPU, RAM, Disk, and Uptime metrics
     pub async fn get_metrics(&self, session_id: &str) -> Result<ServerMetrics, String> {
-        // Run compact multi-metric script
         let script = r#"
+export LC_ALL=C
 echo "---CPU---"
-CPU_VAL=$(top -bn1 2>/dev/null | grep "Cpu(s)" | sed "s/.*, *\([0-9.]*\)%* id.*/\1/" | awk '{print 100 - $1}')
+CPU_VAL=$(top -bn1 2>/dev/null | grep -i "Cpu(s)" | sed "s/.*, *\([0-9.]*\)%* id.*/\1/" | awk '{print 100 - $1}')
 if [ -z "$CPU_VAL" ]; then
-  CPU_VAL=$(awk '/^cpu / {usage=($2+$4)*100/($2+$4+$5); printf "%.1f", usage}' /proc/stat 2>/dev/null)
+  CPU_VAL=$(awk '/^cpu / {t=$2+$3+$4+$5+$6+$7+$8+$9; i=$5+$6; if(t>0) printf "%.1f", (t-i)*100/t}' /proc/stat 2>/dev/null)
 fi
 echo "$CPU_VAL"
 echo "---RAM---"
-free -m 2>/dev/null | awk 'NR==2{printf "%s %s\n", $3,$2}'
+free -m 2>/dev/null | awk '/^Mem:/{printf "%s %s\n", $3,$2}'
 echo "---DISK---"
 (df -P -h / 2>/dev/null || df -h / 2>/dev/null) | awk 'NR==2{printf "%s %s %s\n", $3,$2,$5}'
 echo "---UPTIME---"
 uptime -p 2>/dev/null || uptime 2>/dev/null
 echo "---LOAD---"
-uptime 2>/dev/null | awk -F'load average:' '{print $2}'
+if [ -r /proc/loadavg ]; then
+  awk '{print $1", "$2", "$3}' /proc/loadavg
+else
+  uptime 2>/dev/null | awk -F'load average:' '{print $2}'
+fi
 "#;
 
-        let output = self.exec_command(session_id, script).await?;
+        let output = self
+            .exec_command_timeout(session_id, script, std::time::Duration::from_secs(12))
+            .await?;
         let mut metrics = ServerMetrics::default();
 
         let mut current_section = "";
@@ -880,31 +1037,88 @@ uptime 2>/dev/null | awk -F'load average:' '{print $2}'
         Ok(metrics)
     }
 
-    /// Fetch full server metrics including Swap & Top 5 processes
+    /// Fetch full server metrics with delta-based CPU/iowait & network throughput,
+    /// /proc/meminfo RAM/Swap accuracy, root disk availability, and Top 10 processes.
     pub async fn get_metrics_full(&self, session_id: &str) -> Result<ServerMetricsFull, String> {
-        let script = r#"
-echo "---CPU---"
-CPU_VAL=$(top -bn1 2>/dev/null | grep "Cpu(s)" | sed "s/.*, *\([0-9.]*\)%* id.*/\1/" | awk '{print 100 - $1}')
-if [ -z "$CPU_VAL" ]; then
-  CPU_VAL=$(awk '/^cpu / {usage=($2+$4)*100/($2+$4+$5); printf "%.1f", usage}' /proc/stat 2>/dev/null)
+        let prev_cache = self
+            .metrics_cache
+            .lock()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        let need_cpu_sample = prev_cache.cpu.is_none();
+
+        let sleep_block = if need_cpu_sample {
+            r#"
+if [ -r /proc/stat ]; then
+  sleep 0.15
+  echo "---PROCSTAT2---"
+  grep '^cpu ' /proc/stat | head -n 1
 fi
-echo "$CPU_VAL"
-echo "---RAM---"
-free -m 2>/dev/null | awk 'NR==2{printf "%s %s\n", $3,$2} NR==3{printf "%s %s\n", $3,$2}'
+"#
+        } else {
+            ""
+        };
+
+        let script = format!(
+            r#"
+export LC_ALL=C
+if [ -r /proc/stat ]; then
+  echo "---PROCSTAT---"
+  grep '^cpu ' /proc/stat | head -n 1
+fi
+{}
+if [ ! -r /proc/stat ]; then
+  echo "---CPU---"
+  top -bn1 2>/dev/null | grep -i "Cpu(s)" | sed "s/.*, *\([0-9.]*\)%* id.*/\1/" | awk '{{print 100 - $1}}'
+fi
+if [ -r /proc/meminfo ]; then
+  echo "---MEMINFO---"
+  awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SReclaimable|SwapTotal|SwapFree):/{{print $1, $2}}' /proc/meminfo
+else
+  echo "---RAM---"
+  free -m 2>/dev/null | awk '/^Mem:/{{printf "M %s %s\n", $3,$2}} /^Swap:/{{printf "S %s %s\n", $3,$2}}'
+fi
 echo "---DISK---"
-(df -P -h / 2>/dev/null || df -h / 2>/dev/null) | awk 'NR==2{printf "%s %s %s\n", $3,$2,$5}'
+(df -P -h / 2>/dev/null || df -h / 2>/dev/null) | awk 'NR==2{{printf "%s %s %s %s\n", $3,$2,$4,$5}}'
+if [ -r /proc/net/dev ]; then
+  echo "---NET---"
+  awk 'NR>2{{gsub(/:/, " "); if($1 != "lo"){{rx+=$2; tx+=$10}}}} END{{printf "%.0f %.0f\n", rx+0, tx+0}}' /proc/net/dev
+fi
 echo "---UPTIME---"
 uptime -p 2>/dev/null || uptime 2>/dev/null
 echo "---LOAD---"
-uptime 2>/dev/null | awk -F'load average:' '{print $2}'
+if [ -r /proc/loadavg ]; then
+  awk '{{print $1", "$2", "$3}}' /proc/loadavg
+else
+  uptime 2>/dev/null | awk -F'load average:' '{{print $2}}'
+fi
 echo "---CORES---"
 nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1
 echo "---TOPPROC---"
-ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null | head -n 11 | tail -n 10
-"#;
+(ps -eo pid,user,%cpu,%mem,args --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm 2>/dev/null) | awk 'NR>1 && NR<=11{{print}}'
+"#,
+            sleep_block
+        );
 
-        let output = self.exec_command(session_id, script).await?;
+        let output = self
+            .exec_command_timeout(session_id, &script, std::time::Duration::from_secs(12))
+            .await?;
+        let now = Instant::now();
         let mut metrics = ServerMetricsFull::default();
+
+        let mut procstat1: Option<CpuCounterSample> = None;
+        let mut procstat2: Option<CpuCounterSample> = None;
+        let mut mem_total_kb: u64 = 0;
+        let mut mem_avail_kb: Option<u64> = None;
+        let mut mem_free_kb: u64 = 0;
+        let mut buffers_kb: u64 = 0;
+        let mut cached_kb: u64 = 0;
+        let mut sreclaimable_kb: u64 = 0;
+        let mut swap_total_kb: u64 = 0;
+        let mut swap_free_kb: u64 = 0;
+        let mut saw_meminfo = false;
+        let mut current_net: Option<(u64, u64)> = None;
 
         let mut current_section = "";
         for line in output.lines() {
@@ -918,19 +1132,44 @@ ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null | head -n 11 | tail -n 1
             }
 
             match current_section {
+                "---PROCSTAT---" => {
+                    procstat1 = parse_proc_stat_cpu(trimmed);
+                }
+                "---PROCSTAT2---" => {
+                    procstat2 = parse_proc_stat_cpu(trimmed);
+                }
                 "---CPU---" => {
                     if let Ok(v) = trimmed.parse::<f32>() {
-                        metrics.cpu_usage = (v * 10.0).round() / 10.0;
+                        metrics.cpu_usage = ((v * 10.0).round() / 10.0).clamp(0.0, 100.0);
+                    }
+                }
+                "---MEMINFO---" => {
+                    saw_meminfo = true;
+                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        let val = parts[1].parse::<u64>().unwrap_or(0);
+                        match parts[0] {
+                            "MemTotal:" => mem_total_kb = val,
+                            "MemAvailable:" => mem_avail_kb = Some(val),
+                            "MemFree:" => mem_free_kb = val,
+                            "Buffers:" => buffers_kb = val,
+                            "Cached:" => cached_kb = val,
+                            "SReclaimable:" => sreclaimable_kb = val,
+                            "SwapTotal:" => swap_total_kb = val,
+                            "SwapFree:" => swap_free_kb = val,
+                            _ => {}
+                        }
                     }
                 }
                 "---RAM---" => {
                     let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        let used = parts[0].parse::<u64>().unwrap_or(0);
-                        let total = parts[1].parse::<u64>().unwrap_or(1);
-                        if metrics.ram_total_mb == 0 {
+                    if parts.len() >= 3 && (parts[0] == "M" || parts[0] == "S") {
+                        let used = parts[1].parse::<u64>().unwrap_or(0);
+                        let total = parts[2].parse::<u64>().unwrap_or(0);
+                        if parts[0] == "M" {
                             metrics.ram_used_mb = used;
                             metrics.ram_total_mb = total;
+                            metrics.ram_available_mb = total.saturating_sub(used);
                             if total > 0 {
                                 metrics.ram_percent = ((used as f32 / total as f32) * 1000.0).round() / 10.0;
                             }
@@ -945,12 +1184,28 @@ ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null | head -n 11 | tail -n 1
                 }
                 "---DISK---" => {
                     let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                    if parts.len() >= 3 {
+                    if parts.len() >= 4 {
+                        metrics.disk_used = parts[0].to_string();
+                        metrics.disk_total = parts[1].to_string();
+                        metrics.disk_avail = parts[2].to_string();
+                        let pct_str = parts[3].trim_end_matches('%');
+                        if let Ok(pct) = pct_str.parse::<f32>() {
+                            metrics.disk_percent = pct.clamp(0.0, 100.0);
+                        }
+                    } else if parts.len() >= 3 {
                         metrics.disk_used = parts[0].to_string();
                         metrics.disk_total = parts[1].to_string();
                         let pct_str = parts[2].trim_end_matches('%');
                         if let Ok(pct) = pct_str.parse::<f32>() {
-                            metrics.disk_percent = pct;
+                            metrics.disk_percent = pct.clamp(0.0, 100.0);
+                        }
+                    }
+                }
+                "---NET---" => {
+                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        if let (Ok(rx), Ok(tx)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+                            current_net = Some((rx, tx));
                         }
                     }
                 }
@@ -967,10 +1222,13 @@ ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null | head -n 11 | tail -n 1
                     let parts: Vec<&str> = trimmed.split_whitespace().collect();
                     if parts.len() >= 5 {
                         let pid = parts[0].to_string();
+                        if !pid.chars().all(|c| c.is_ascii_digit()) {
+                            continue;
+                        }
                         let user = parts[1].to_string();
                         let cpu = parts[2].parse::<f32>().unwrap_or(0.0);
                         let mem = parts[3].parse::<f32>().unwrap_or(0.0);
-                        let command = parts[4..].join(" ");
+                        let command = truncate_command(parts[4..].join(" "), 160);
                         metrics.top_processes.push(ProcessItem {
                             pid,
                             user,
@@ -982,6 +1240,68 @@ ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null | head -n 11 | tail -n 1
                 }
                 _ => {}
             }
+        }
+
+        if saw_meminfo && mem_total_kb > 0 {
+            let avail_kb = mem_avail_kb
+                .unwrap_or_else(|| {
+                    mem_free_kb
+                        .saturating_add(buffers_kb)
+                        .saturating_add(cached_kb)
+                        .saturating_add(sreclaimable_kb)
+                })
+                .min(mem_total_kb);
+            let used_kb = mem_total_kb.saturating_sub(avail_kb);
+            metrics.ram_total_mb = mem_total_kb / 1024;
+            metrics.ram_available_mb = avail_kb / 1024;
+            metrics.ram_used_mb = used_kb / 1024;
+            metrics.ram_percent =
+                (((used_kb as f64 / mem_total_kb as f64) * 1000.0).round() as f32 / 10.0)
+                    .clamp(0.0, 100.0);
+
+            if swap_total_kb > 0 {
+                let swap_used_kb = swap_total_kb.saturating_sub(swap_free_kb.min(swap_total_kb));
+                metrics.swap_total_mb = swap_total_kb / 1024;
+                metrics.swap_used_mb = swap_used_kb / 1024;
+                metrics.swap_percent =
+                    (((swap_used_kb as f64 / swap_total_kb as f64) * 1000.0).round() as f32 / 10.0)
+                        .clamp(0.0, 100.0);
+            }
+        }
+
+        // Update cached delta counters for accurate instantaneous CPU & network rates.
+        let mut cache = self.metrics_cache.lock();
+        let entry = cache.entry(session_id.to_string()).or_default();
+
+        if let Some(curr) = procstat2.or(procstat1) {
+            if let (Some(p1), Some(p2)) = (procstat1, procstat2) {
+                if let Some((usage, iowait)) = compute_cpu_delta(p1, p2) {
+                    metrics.cpu_usage = usage;
+                    metrics.cpu_iowait = iowait;
+                }
+            } else if let Some(prev) = entry.cpu {
+                if let Some((usage, iowait)) = compute_cpu_delta(prev, curr) {
+                    metrics.cpu_usage = usage;
+                    metrics.cpu_iowait = iowait;
+                }
+            }
+            entry.cpu = Some(curr);
+        }
+
+        if let Some((rx, tx)) = current_net {
+            if let Some(prev_net) = entry.net {
+                let elapsed = now.duration_since(prev_net.at).as_secs_f64();
+                if elapsed >= 0.05 && rx >= prev_net.rx_bytes && tx >= prev_net.tx_bytes {
+                    metrics.net_rx_bps = ((rx - prev_net.rx_bytes) as f64 / elapsed).round() as u64;
+                    metrics.net_tx_bps = ((tx - prev_net.tx_bytes) as f64 / elapsed).round() as u64;
+                    metrics.net_ready = true;
+                }
+            }
+            entry.net = Some(NetCounterSample {
+                rx_bytes: rx,
+                tx_bytes: tx,
+                at: now,
+            });
         }
 
         Ok(metrics)
@@ -6038,6 +6358,7 @@ echo "---END---"
 
     pub fn close(&self, session_id: &str) {
         self.sessions.lock().remove(session_id);
+        self.metrics_cache.lock().remove(session_id);
         // Cancel any in-flight raw-binary upload streams for this session
         let upload_streams = self.active_upload_streams.lock();
         for stream in upload_streams.values() {

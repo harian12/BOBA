@@ -8,18 +8,24 @@ export interface ProcessItem {
 
 export interface ServerMetricsFull {
   cpu_usage: number;
+  cpu_iowait?: number;
   ram_used_mb: number;
   ram_total_mb: number;
+  ram_available_mb?: number;
   ram_percent: number;
   swap_used_mb: number;
   swap_total_mb: number;
   swap_percent: number;
   disk_used: string;
   disk_total: string;
+  disk_avail?: string;
   disk_percent: number;
   uptime: string;
   load_avg: string;
   cpu_cores: number;
+  net_rx_bps?: number;
+  net_tx_bps?: number;
+  net_ready?: boolean;
   top_processes: ProcessItem[];
 }
 

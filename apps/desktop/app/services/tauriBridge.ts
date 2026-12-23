@@ -569,7 +569,7 @@ export const tauriBridge = {
     return await invoke('ssh_get_server_metrics', { sessionId });
   },
 
-  async sshGetServerMetricsFull(sessionId: string): Promise<any> {
+  async sshGetServerMetricsFull(sessionId: string): Promise<import('../utils/monitoringParser').ServerMetricsFull> {
     return await invoke('ssh_get_server_metrics_full', { sessionId });
   },
 

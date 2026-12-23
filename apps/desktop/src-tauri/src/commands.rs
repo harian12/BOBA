@@ -810,21 +810,39 @@ pub fn local_state_load(app: AppHandle, relative: String) -> Result<String, Stri
 /// mid-write, destroying the user's data.
 #[tauri::command]
 pub fn local_state_save(app: AppHandle, relative: String, content: String) -> Result<(), String> {
-    let path = local_state_path(&app, &relative)?;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    let tmp = path.with_extension("tmp");
-    {
-        use std::io::Write;
+    let path = local_state_path(&app, &relative)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state"),
+        std::process::id(),
+        seq
+    );
+    let tmp = path.with_file_name(tmp_name);
+    let write_res = (|| -> Result<(), String> {
         let mut file = std::fs::File::create(&tmp)
             .map_err(|e| format!("Failed to create {}: {}", tmp.display(), e))?;
         file.write_all(content.as_bytes())
             .map_err(|e| format!("Failed to write local state: {}", e))?;
         file.sync_all()
             .map_err(|e| format!("Failed to flush local state: {}", e))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
 
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("Failed to replace local state: {}", e))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed to replace local state: {}", e));
+    }
     Ok(())
 }
 
@@ -1295,8 +1313,19 @@ pub async fn open_monitoring_window(
         return Ok(());
     }
 
-    let encoded_sid: String = session_id.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c.to_string() } else { format!("%{:02X}", c as u32) }).collect();
-    let encoded_title: String = title.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c.to_string() } else { format!("%{:02X}", c as u32) }).collect();
+    let encode_uri_component = |s: &str| -> String {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                    (b as char).to_string()
+                } else {
+                    format!("%{:02X}", b)
+                }
+            })
+            .collect()
+    };
+    let encoded_sid = encode_uri_component(&session_id);
+    let encoded_title = encode_uri_component(&title);
     let url_str = format!("index.html?window=monitoring&sessionId={}&title={}", encoded_sid, encoded_title);
     let win_title = format!("Monitoring - {}", title);
 
@@ -1332,8 +1361,19 @@ pub async fn open_installer_window(
         return Ok(());
     }
 
-    let encoded_sid: String = session_id.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c.to_string() } else { format!("%{:02X}", c as u32) }).collect();
-    let encoded_title: String = title.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c.to_string() } else { format!("%{:02X}", c as u32) }).collect();
+    let encode_uri_component = |s: &str| -> String {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                    (b as char).to_string()
+                } else {
+                    format!("%{:02X}", b)
+                }
+            })
+            .collect()
+    };
+    let encoded_sid = encode_uri_component(&session_id);
+    let encoded_title = encode_uri_component(&title);
     let url_str = format!("index.html?window=installer&sessionId={}&title={}", encoded_sid, encoded_title);
     let win_title = format!("App Installer - {}", title);
 

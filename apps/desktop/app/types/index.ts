@@ -434,6 +434,7 @@ export interface ActiveTab {
   };
   // DBMS tab specific fields
   dbConnection?: DbConnectionConfig;
+  dbActiveDatabase?: string;
 }
 
 export interface VaultSnapshot {

@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildPersistedDbmsWorkspace,
+  cancelPendingDbmsWorkspaceSave,
   flushDbmsWorkspaceSave,
   getDbmsWorkspaceRelativePath,
   loadDbmsWorkspace,
   parseDbmsWorkspace,
   sanitizeConnectionKey,
+  sanitizeDatabaseKey,
   saveDbmsWorkspaceNow,
   scheduleDbmsWorkspaceSave,
 } from '../app/utils/dbmsWorkspace.ts';
@@ -27,11 +29,26 @@ function createMemoryBridge() {
   return { files, saves, bridge };
 }
 
-test('sanitizeConnectionKey and relative path reject traversal chars', () => {
-  assert.equal(sanitizeConnectionKey('../evil:id?'), '___evil_id_');
+test('sanitizeConnectionKey and relative path reject traversal chars without collisions', () => {
   assert.equal(sanitizeConnectionKey(''), 'default');
+  assert.equal(sanitizeConnectionKey('conn-123'), 'conn-123');
+  assert.equal(sanitizeDatabaseKey('ai_news_db'), 'ai_news_db');
+  assert.match(sanitizeConnectionKey('../evil:id?'), /^___evil_id__[0-9a-f]{8}$/);
   assert.equal(getDbmsWorkspaceRelativePath('conn-123'), 'dbms/workspace-conn-123.json');
-  assert.equal(getDbmsWorkspaceRelativePath('../a/b'), 'dbms/workspace-___a_b.json');
+  assert.equal(
+    getDbmsWorkspaceRelativePath('conn-123', 'ai_news_db'),
+    'dbms/workspace-conn-123/ai_news_db.json'
+  );
+  // Colliding raw database names must map to distinct files
+  assert.notEqual(
+    getDbmsWorkspaceRelativePath('conn-123', 'app.db'),
+    getDbmsWorkspaceRelativePath('conn-123', 'app_db')
+  );
+  assert.notEqual(
+    getDbmsWorkspaceRelativePath('../a/b'),
+    getDbmsWorkspaceRelativePath('___a_b')
+  );
+  assert.ok(!getDbmsWorkspaceRelativePath('conn-123', '../bad:db').includes('..'));
 });
 
 test('buildPersistedDbmsWorkspace strips runtime fields and keeps tab metadata', () => {
@@ -172,8 +189,8 @@ test('save/load/schedule/flush isolate multiple connections independently', asyn
     }],
   });
 
-  scheduleDbmsWorkspaceSave('conn_a', wsA, bridge, 5000);
-  scheduleDbmsWorkspaceSave('conn_b', wsB, bridge, 5000);
+  scheduleDbmsWorkspaceSave('conn_a', wsA, bridge, { debounceMs: 5000 });
+  scheduleDbmsWorkspaceSave('conn_b', wsB, bridge, { debounceMs: 5000 });
   assert.equal(saves.length, 0);
 
   const flushedA = await flushDbmsWorkspaceSave('conn_a', bridge);
@@ -197,4 +214,44 @@ test('save/load/schedule/flush isolate multiple connections independently', asyn
   // Flushing again when nothing is pending is a no-op
   assert.equal(await flushDbmsWorkspaceSave('conn_a', bridge), false);
   assert.equal(await flushDbmsWorkspaceSave('conn_b', bridge), false);
+});
+
+test('database-scoped workspaces isolate saves, support cancel, and migrate matching legacy files', async () => {
+  const { files, bridge } = createMemoryBridge();
+  const makeWs = (db: string, tabId: string, text: string) =>
+    buildPersistedDbmsWorkspace({
+      activeDatabase: db,
+      activeQueryTabId: tabId,
+      tabs: [{
+        id: tabId,
+        title: 'SQL 1',
+        text,
+        showQueryEditor: true,
+        currentPage: 1,
+        pageSize: 100,
+        activeViewTab: 'data',
+        filterState: { active: false, rules: [] },
+        sortState: { colIdx: null, colName: null, direction: 'asc' },
+      }],
+    });
+
+  const wsDb1 = makeWs('db_one', 't1', 'SELECT 1;');
+  const wsDb2 = makeWs('db_two', 't2', 'SELECT 2;');
+  scheduleDbmsWorkspaceSave('conn_x', wsDb1, bridge, { debounceMs: 5000, databaseName: 'db_one' });
+  scheduleDbmsWorkspaceSave('conn_x', wsDb2, bridge, { debounceMs: 5000, databaseName: 'db_two' });
+
+  // Cancel only db_one; db_two remains queued and flushes independently
+  assert.equal(cancelPendingDbmsWorkspaceSave('conn_x', 'db_one'), true);
+  assert.equal(await flushDbmsWorkspaceSave('conn_x', bridge, 'db_one'), false);
+  assert.equal(await flushDbmsWorkspaceSave('conn_x', bridge, 'db_two'), true);
+  assert.equal(files.has(getDbmsWorkspaceRelativePath('conn_x', 'db_one')), false);
+  assert.equal(files.has(getDbmsWorkspaceRelativePath('conn_x', 'db_two')), true);
+
+  // Legacy fallback only restores when activeDatabase matches
+  await saveDbmsWorkspaceNow('conn_legacy', makeWs('alpha_db', 'tl', 'SELECT * FROM alpha;'), bridge);
+  const matching = await loadDbmsWorkspace('conn_legacy', bridge, 'alpha_db');
+  const nonMatching = await loadDbmsWorkspace('conn_legacy', bridge, 'beta_db');
+  assert.ok(matching);
+  assert.equal(matching.tabs[0]!.text, 'SELECT * FROM alpha;');
+  assert.equal(nonMatching, null);
 });

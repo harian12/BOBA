@@ -192,7 +192,7 @@
                 @click="toggleFolder(folder.id)"
               >
                 <span class="text-slate-500 text-[10px] transform transition-transform duration-150 inline-block w-3 text-center">
-                  {{ collapsedFolders[folder.id] ? '▶' : '▼' }}
+                  {{ isFolderExpanded(folder.id, !!searchQuery.trim()) ? '▼' : '▶' }}
                 </span>
                 <span class="text-slate-400 group-hover:text-amber-400 transition-colors">
                   <Icon icon="lucide:folder" class="w-3.5 h-3.5 inline" />
@@ -222,7 +222,7 @@
 
             <!-- Folder Sessions List -->
             <div
-              v-show="!collapsedFolders[folder.id]"
+              v-show="isFolderExpanded(folder.id, !!searchQuery.trim())"
               class="pl-4 space-y-0.5 border-l border-boba-800/80 ml-3.5 my-0.5"
             >
               <div
@@ -434,7 +434,7 @@
                 @click="toggleFolder(folder.id)"
               >
                 <span class="text-slate-500 text-[10px] transform transition-transform duration-150 inline-block w-3 text-center">
-                  {{ collapsedFolders[folder.id] ? '▶' : '▼' }}
+                  {{ isFolderExpanded(folder.id, !!dbSearchQuery.trim()) ? '▼' : '▶' }}
                 </span>
                 <span class="text-slate-400 group-hover:text-amber-400 transition-colors">
                   <Icon icon="lucide:folder" class="w-3.5 h-3.5 inline" />
@@ -470,7 +470,7 @@
 
             <!-- Databases in Folder -->
             <div
-              v-show="!collapsedFolders[folder.id]"
+              v-show="isFolderExpanded(folder.id, !!dbSearchQuery.trim())"
               class="pl-3.5 space-y-1 border-l border-boba-800/80 ml-3.5 my-1"
             >
               <div
@@ -848,13 +848,17 @@ const dbSearchQuery = ref('');
 
 /* Collapse state is session-only. Persisting it put a write on every folder
    click, and it was the straw that broke once the origin hit its storage quota.
-   Folders simply start open again on the next launch. */
-const collapsedFolders = ref<Record<string, boolean>>({});
+   Folders start closed by default on launch for both SSH and DBMS sidebars. */
+const expandedFolders = ref<Record<string, boolean>>({});
+
+function isFolderExpanded(folderId: string, forceOpen = false): boolean {
+  return forceOpen || Boolean(expandedFolders.value[folderId]);
+}
 
 function toggleFolder(folderId: string) {
   // Replace the object rather than mutating it: assigning a property on a ref's
   // `.value` does not trigger reactivity.
-  collapsedFolders.value = { ...collapsedFolders.value, [folderId]: !collapsedFolders.value[folderId] };
+  expandedFolders.value = { ...expandedFolders.value, [folderId]: !expandedFolders.value[folderId] };
 }
 
 function getDbIcon(engine?: string): string {

@@ -73,13 +73,43 @@ async function resolveBridge(bridge?: LocalStateBridge): Promise<LocalStateBridg
   return mod.tauriBridge;
 }
 
-export function sanitizeConnectionKey(connectionId: string): string {
-  const safe = String(connectionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-  return safe || 'default';
+function shortHash(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-export function getDbmsWorkspaceRelativePath(connectionId: string): string {
-  return `dbms/workspace-${sanitizeConnectionKey(connectionId)}.json`;
+function sanitizeKey(raw: string, fallback = 'default'): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return fallback;
+  const safe = trimmed.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (safe === trimmed) return safe;
+  return `${safe}_${shortHash(trimmed)}`;
+}
+
+export function sanitizeConnectionKey(connectionId: string): string {
+  return sanitizeKey(connectionId, 'default');
+}
+
+export function sanitizeDatabaseKey(databaseName: string): string {
+  return sanitizeKey(databaseName, 'default');
+}
+
+export function getDbmsWorkspaceRelativePath(connectionId: string, databaseName?: string): string {
+  const connKey = sanitizeConnectionKey(connectionId);
+  const dbTrimmed = typeof databaseName === 'string' ? databaseName.trim() : '';
+  if (dbTrimmed) {
+    return `dbms/workspace-${connKey}/${sanitizeDatabaseKey(dbTrimmed)}.json`;
+  }
+  return `dbms/workspace-${connKey}.json`;
+}
+
+function getPendingWriteKey(connectionId: string, databaseName?: string): string {
+  // Key directly by the resolved file path so colliding raw names share one debounce slot.
+  return getDbmsWorkspaceRelativePath(connectionId, databaseName);
 }
 
 function createFallbackFilterRule(tabId: string): PersistedDbmsFilterRule {
@@ -239,15 +269,51 @@ export function parseDbmsWorkspace(raw: string): PersistedDbmsWorkspace | null {
   };
 }
 
+export interface ScheduleDbmsWorkspaceSaveOptions {
+  debounceMs?: number;
+  databaseName?: string;
+}
+
+export function cancelPendingDbmsWorkspaceSave(
+  connectionId: string,
+  databaseName?: string
+): boolean {
+  if (!connectionId) return false;
+  const key = getPendingWriteKey(connectionId, databaseName);
+  const existing = pendingWrites.get(key);
+  if (!existing) return false;
+  if (existing.timer) {
+    clearTimeout(existing.timer);
+  }
+  pendingWrites.delete(key);
+  return true;
+}
+
 export async function loadDbmsWorkspace(
   connectionId: string,
-  bridge?: LocalStateBridge
+  bridge?: LocalStateBridge,
+  databaseName?: string
 ): Promise<PersistedDbmsWorkspace | null> {
   if (!connectionId) return null;
   try {
     const resolved = await resolveBridge(bridge);
-    const raw = await resolved.localStateLoad(getDbmsWorkspaceRelativePath(connectionId));
-    return parseDbmsWorkspace(raw);
+    const dbTrimmed = typeof databaseName === 'string' ? databaseName.trim() : '';
+    const primaryPath = getDbmsWorkspaceRelativePath(connectionId, dbTrimmed);
+    const raw = await resolved.localStateLoad(primaryPath);
+    const parsed = parseDbmsWorkspace(raw);
+    if (parsed) return parsed;
+
+    // Fallback to legacy v0.2.53 single-file workspace when it matches this database.
+    if (dbTrimmed) {
+      const legacyRaw = await resolved.localStateLoad(
+        getDbmsWorkspaceRelativePath(connectionId)
+      );
+      const legacy = parseDbmsWorkspace(legacyRaw);
+      if (legacy && (!legacy.activeDatabase.trim() || legacy.activeDatabase.trim() === dbTrimmed)) {
+        return legacy;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -256,18 +322,20 @@ export async function loadDbmsWorkspace(
 export async function saveDbmsWorkspaceNow(
   connectionId: string,
   workspace: PersistedDbmsWorkspace,
-  bridge?: LocalStateBridge
+  bridge?: LocalStateBridge,
+  databaseName?: string
 ): Promise<boolean> {
   if (!connectionId) return false;
-  const existing = pendingWrites.get(connectionId);
+  const key = getPendingWriteKey(connectionId, databaseName);
+  const existing = pendingWrites.get(key);
   if (existing?.timer) {
     clearTimeout(existing.timer);
   }
-  pendingWrites.delete(connectionId);
+  pendingWrites.delete(key);
   try {
     const resolved = await resolveBridge(bridge);
     await resolved.localStateSave(
-      getDbmsWorkspaceRelativePath(connectionId),
+      key,
       JSON.stringify(workspace)
     );
     return true;
@@ -280,33 +348,38 @@ export function scheduleDbmsWorkspaceSave(
   connectionId: string,
   workspace: PersistedDbmsWorkspace,
   bridge?: LocalStateBridge,
-  debounceMs = DEFAULT_SAVE_DEBOUNCE_MS
+  options?: ScheduleDbmsWorkspaceSaveOptions
 ): void {
   if (!connectionId) return;
-  const existing = pendingWrites.get(connectionId);
+  const debounceMs = options?.debounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS;
+  const databaseName = options?.databaseName;
+  const key = getPendingWriteKey(connectionId, databaseName);
+  const existing = pendingWrites.get(key);
   if (existing?.timer) {
     clearTimeout(existing.timer);
   }
   const timer = setTimeout(() => {
-    void flushDbmsWorkspaceSave(connectionId, bridge);
+    void flushDbmsWorkspaceSave(connectionId, bridge, databaseName);
   }, debounceMs);
-  pendingWrites.set(connectionId, { timer, workspace, bridge });
+  pendingWrites.set(key, { timer, workspace, bridge });
 }
 
 export async function flushDbmsWorkspaceSave(
   connectionId: string,
-  bridge?: LocalStateBridge
+  bridge?: LocalStateBridge,
+  databaseName?: string
 ): Promise<boolean> {
-  const entry = pendingWrites.get(connectionId);
+  const key = getPendingWriteKey(connectionId, databaseName);
+  const entry = pendingWrites.get(key);
   if (!entry) return false;
   if (entry.timer) {
     clearTimeout(entry.timer);
   }
-  pendingWrites.delete(connectionId);
+  pendingWrites.delete(key);
   try {
     const resolved = await resolveBridge(bridge ?? entry.bridge);
     await resolved.localStateSave(
-      getDbmsWorkspaceRelativePath(connectionId),
+      key,
       JSON.stringify(entry.workspace)
     );
     return true;

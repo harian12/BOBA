@@ -148,16 +148,15 @@ export const useSessionStore = defineStore('session', () => {
     const sourceTab = tabs.value.find(t => t.id === tabId);
     if (!sourceTab) return;
 
+    if (sourceTab.type === 'dbms' && sourceTab.dbConnection) {
+      openDbmsTab(sourceTab.dbConnection);
+      return;
+    }
+
     openSession(sourceTab.sessionConfig, true);
   }
 
   function openDbmsTab(dbConfig: DbConnectionConfig) {
-    const existing = tabs.value.find(t => t.type === 'dbms' && t.dbConnection?.id === dbConfig.id);
-    if (existing) {
-      activeTabId.value = existing.id;
-      return;
-    }
-
     const uniqueId = `dbms_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const newTab: ActiveTab = {
       id: uniqueId,
@@ -177,9 +176,23 @@ export const useSessionStore = defineStore('session', () => {
       sftpOpen: false,
       currentRemotePath: '',
       dbConnection: dbConfig,
+      dbActiveDatabase: dbConfig.database || '',
     };
 
-    tabs.value.push(newTab);
+    // Insert next to existing tabs of the same DB connection so tab order matches visual grouping.
+    let lastSameConnIdx = -1;
+    for (let i = tabs.value.length - 1; i >= 0; i--) {
+      const t = tabs.value[i];
+      if (t?.type === 'dbms' && t.dbConnection?.id === dbConfig.id) {
+        lastSameConnIdx = i;
+        break;
+      }
+    }
+    if (lastSameConnIdx >= 0) {
+      tabs.value.splice(lastSameConnIdx + 1, 0, newTab);
+    } else {
+      tabs.value.push(newTab);
+    }
     activeTabId.value = uniqueId;
   }
 

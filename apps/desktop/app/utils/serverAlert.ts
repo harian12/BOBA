@@ -96,7 +96,7 @@ export class AlertTracker {
         to: reading.level,
         title: worse ? `${host} ${LEVEL_WORD[reading.level]}` : `${host} kembali ${LEVEL_WORD[reading.level]}`,
         body: worse
-          ? `${reading.message} —previously ${LEVEL_WORD[previous]}.`
+          ? `${reading.message} — sebelumnya ${LEVEL_WORD[previous]}.`
           : `${reading.message} — sudah turun dari ${LEVEL_WORD[previous]}.`,
       });
     }
