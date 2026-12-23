@@ -1281,6 +1281,7 @@ impl DbmsManager {
                     crate::dbms_import::stop_import(import_id, true);
                 }
                 let job = guard.remove(pos);
+                crate::dbms_import::clear_import_resume_hints(&job.info.id);
                 let log_p = job.info.error_log_path;
                 let still_used = !log_p.is_empty()
                     && guard.iter().any(|other| other.info.error_log_path == log_p);
@@ -1310,8 +1311,11 @@ impl DbmsManager {
                     j.info.status.as_str(),
                     "queued" | "running" | "reconnecting" | "paused"
                 );
-                if !keep && !j.info.error_log_path.is_empty() {
-                    removed_logs.push(j.info.error_log_path.clone());
+                if !keep {
+                    crate::dbms_import::clear_import_resume_hints(&j.info.id);
+                    if !j.info.error_log_path.is_empty() {
+                        removed_logs.push(j.info.error_log_path.clone());
+                    }
                 }
                 keep
             });

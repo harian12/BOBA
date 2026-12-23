@@ -143,6 +143,77 @@ pub struct DbImportProgressEvent {
 
 pub type ImportCallback = Arc<dyn Fn(DbImportProgressEvent) + Send + Sync>;
 
+#[derive(Clone, Debug, Default)]
+struct ImportResumeHints {
+    confirmed_ranges: Vec<(u64, u64)>,
+    maybe_committed_ranges: Vec<(u64, u64)>,
+}
+
+static IMPORT_RESUME_HINTS: OnceLock<Mutex<HashMap<String, ImportResumeHints>>> = OnceLock::new();
+
+fn import_resume_hints() -> &'static Mutex<HashMap<String, ImportResumeHints>> {
+    IMPORT_RESUME_HINTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_import_resume_hints(import_id: &str) -> ImportResumeHints {
+    import_resume_hints()
+        .lock()
+        .remove(import_id)
+        .unwrap_or_default()
+}
+
+fn store_import_resume_hints(import_id: &str, hints: ImportResumeHints) {
+    if hints.confirmed_ranges.is_empty() && hints.maybe_committed_ranges.is_empty() {
+        import_resume_hints().lock().remove(import_id);
+        return;
+    }
+    import_resume_hints()
+        .lock()
+        .insert(import_id.to_string(), hints);
+}
+
+pub fn clear_import_resume_hints(import_id: &str) {
+    import_resume_hints().lock().remove(import_id);
+}
+
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>, min_end: u64) {
+    ranges.retain(|&(s, e)| e > s && e > min_end);
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    *ranges = merged;
+}
+
+fn offset_in_ranges(end_offset: u64, ranges: &[(u64, u64)]) -> bool {
+    ranges.iter().any(|&(s, e)| end_offset > s && end_offset <= e)
+}
+
+fn ranges_overlap(start: u64, end: u64, ranges: &[(u64, u64)]) -> bool {
+    ranges.iter().any(|&(s, e)| start < e && end > s)
+}
+
+fn is_mysql_duplicate_entry_msg(dialect: Dialect, err_msg: &str) -> bool {
+    if dialect != Dialect::MySql {
+        return false;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("duplicate entry") && (lower.contains("1062") || lower.contains("23000"))
+}
+
+fn is_mysql_duplicate_entry_err(dialect: Dialect, err: &sqlx::Error) -> bool {
+    is_mysql_duplicate_entry_msg(dialect, &err.to_string())
+}
+
 static ACTIVE_IMPORTS: OnceLock<Mutex<HashMap<String, (u64, Arc<AtomicU8>)>>> = OnceLock::new();
 static NEXT_IMPORT_EPOCH: AtomicU64 = AtomicU64::new(1);
 const STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1257,6 +1328,23 @@ struct Exec<'a> {
     error_log_path: String,
 }
 
+fn is_mysql_restore_old_var_null_msg(dialect: Dialect, sql: &str, err_msg: &str) -> bool {
+    if dialect != Dialect::MySql {
+        return false;
+    }
+    let upper = sql.to_ascii_uppercase();
+    if !upper.contains("@OLD_") || !upper.contains("SET ") {
+        return false;
+    }
+    let err_lower = err_msg.to_ascii_lowercase();
+    err_lower.contains("can't be set to the value of 'null'")
+        && (err_lower.contains("1231") || err_lower.contains("variable '"))
+}
+
+fn is_mysql_restore_old_var_null_err(dialect: Dialect, sql: &str, err: &sqlx::Error) -> bool {
+    is_mysql_restore_old_var_null_msg(dialect, sql, &err.to_string())
+}
+
 impl<'a> Exec<'a> {
     /// Runs one SQL string with stop / timeout guards. Err(Outcome) aborts the attempt.
     async fn run(&mut self, sql: &str) -> Result<Result<u64, sqlx::Error>, Outcome> {
@@ -1444,36 +1532,43 @@ impl<'a> Exec<'a> {
                 self.prog.stmts.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
-                let idx = self.prog.stmts.load(Ordering::Relaxed)
-                    + self.prog.failed.load(Ordering::Relaxed)
-                    + 1;
-                if self.skip_errors {
-                    if is_mysql_tx_rollback_err(self.dialect, &e) {
-                        self.rollback_quiet().await;
-                        return Err(Outcome::ConnError {
-                            msg: format!(
-                                "MySQL rollback otomatis (deadlock/lock timeout) pada statement #{}: {} | {}",
-                                idx,
-                                e,
-                                preview(&st.sql)
-                            ),
-                            offset: self.committed_off,
-                        });
-                    }
+                if is_mysql_restore_old_var_null_err(self.dialect, &st.sql, &e) {
                     if sp_ok {
-                        self.rollback_to_savepoint("boba_sp").await?;
+                        self.release_savepoint("boba_sp").await?;
                     }
-                    self.prog.failed.fetch_add(1, Ordering::Relaxed);
-                    self.log_skipped(idx, &st.sql, &e.to_string());
+                    self.prog.stmts.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    let msg = format!(
-                        "Statement #{} gagal: {} | {}",
-                        idx,
-                        e,
-                        preview(&st.sql)
-                    );
-                    self.rollback_quiet().await;
-                    return Err(Outcome::SqlError { msg, offset: self.committed_off });
+                    let idx = self.prog.stmts.load(Ordering::Relaxed)
+                        + self.prog.failed.load(Ordering::Relaxed)
+                        + 1;
+                    if self.skip_errors {
+                        if is_mysql_tx_rollback_err(self.dialect, &e) {
+                            self.rollback_quiet().await;
+                            return Err(Outcome::ConnError {
+                                msg: format!(
+                                    "MySQL rollback otomatis (deadlock/lock timeout) pada statement #{}: {} | {}",
+                                    idx,
+                                    e,
+                                    preview(&st.sql)
+                                ),
+                                offset: self.committed_off,
+                            });
+                        }
+                        if sp_ok {
+                            self.rollback_to_savepoint("boba_sp").await?;
+                        }
+                        self.prog.failed.fetch_add(1, Ordering::Relaxed);
+                        self.log_skipped(idx, &st.sql, &e.to_string());
+                    } else {
+                        let msg = format!(
+                            "Statement #{} gagal: {} | {}",
+                            idx,
+                            e,
+                            preview(&st.sql)
+                        );
+                        self.rollback_quiet().await;
+                        return Err(Outcome::SqlError { msg, offset: self.committed_off });
+                    }
                 }
             }
         }
@@ -1953,6 +2048,8 @@ struct Watermark {
     committed_off: u64,
     committed_snap: Snapshot,
     done: std::collections::BTreeMap<u64, (u64, Snapshot)>,
+    in_flight_ranges: HashMap<u64, (u64, u64)>,
+    confirmed_ranges: Vec<(u64, u64)>,
 }
 
 impl Watermark {
@@ -1963,6 +2060,8 @@ impl Watermark {
             committed_off: start_offset,
             committed_snap,
             done: std::collections::BTreeMap::new(),
+            in_flight_ranges: HashMap::new(),
+            confirmed_ranges: Vec::new(),
         }
     }
 
@@ -1970,6 +2069,33 @@ impl Watermark {
         let s = self.next_seq;
         self.next_seq += 1;
         s
+    }
+
+    fn track_in_flight(&mut self, seq: u64, start_offset: u64, end_offset: u64) {
+        if end_offset > start_offset {
+            self.in_flight_ranges.insert(seq, (start_offset, end_offset));
+        }
+    }
+
+    fn snapshot_resume_hints(
+        &self,
+        prior_confirmed: &[(u64, u64)],
+        prior_maybe: &[(u64, u64)],
+    ) -> ImportResumeHints {
+        let mut confirmed = Vec::with_capacity(self.confirmed_ranges.len() + prior_confirmed.len());
+        confirmed.extend_from_slice(prior_confirmed);
+        confirmed.extend_from_slice(&self.confirmed_ranges);
+        merge_ranges(&mut confirmed, self.committed_off);
+
+        let mut maybe = Vec::with_capacity(self.in_flight_ranges.len() + prior_maybe.len());
+        maybe.extend_from_slice(prior_maybe);
+        maybe.extend(self.in_flight_ranges.values().copied());
+        merge_ranges(&mut maybe, self.committed_off);
+
+        ImportResumeHints {
+            confirmed_ranges: confirmed,
+            maybe_committed_ranges: maybe,
+        }
     }
 
     /// Marks `seq` as durably committed at `end_offset`. Returns `Some(new_offset)`
@@ -1988,6 +2114,9 @@ impl Watermark {
         end_offset: u64,
         delta: Snapshot,
     ) -> Option<(u64, Snapshot)> {
+        if let Some(range) = self.in_flight_ranges.remove(&seq) {
+            self.confirmed_ranges.push(range);
+        }
         self.done.insert(seq, (end_offset, delta));
         let mut advanced = false;
         while let Some((off, d)) = self.done.remove(&self.next_commit_seq) {
@@ -2001,6 +2130,7 @@ impl Watermark {
             self.next_commit_seq += 1;
         }
         if advanced {
+            self.confirmed_ranges.retain(|&(_, e)| e > self.committed_off);
             Some((self.committed_off, self.committed_snap))
         } else {
             None
@@ -2009,6 +2139,8 @@ impl Watermark {
 
     fn advance_barrier(&mut self, end_offset: u64) {
         self.done.clear();
+        self.in_flight_ranges.clear();
+        self.confirmed_ranges.clear();
         self.next_commit_seq = self.next_seq;
         if end_offset > self.committed_off {
             self.committed_off = end_offset;
@@ -2111,6 +2243,7 @@ enum ParallelWorkerCmd {
         seq: u64,
         batch: Vec<Stmt>,
         end_offset: u64,
+        allow_dup_skip: bool,
     },
     CsvBatch {
         seq: u64,
@@ -2316,7 +2449,10 @@ async fn drive_sql_parallel(
                                 let _ = done_tx.send(ParallelWorkerDone::BarrierOk { worker_id });
                             }
                             Ok(Err(e)) => {
-                                if skip_errors {
+                                if is_mysql_restore_old_var_null_err(dialect, &sql, &e) {
+                                    prog.stmts.fetch_add(1, Ordering::Relaxed);
+                                    let _ = done_tx.send(ParallelWorkerDone::BarrierOk { worker_id });
+                                } else if skip_errors {
                                     let idx = prog.stmts.load(Ordering::Relaxed)
                                         + prog.failed.load(Ordering::Relaxed)
                                         + 1;
@@ -2343,6 +2479,7 @@ async fn drive_sql_parallel(
                         seq,
                         batch,
                         end_offset,
+                        allow_dup_skip,
                     } => {
                         let joined = fill_parallel_sql_batch(&batch, &mut batch_buf);
                         match exec_on_worker(&mut conn, joined, stop, cur_off).await {
@@ -2367,7 +2504,9 @@ async fn drive_sql_parallel(
                                     conn.exec("ROLLBACK"),
                                 )
                                 .await;
-                                if !skip_errors {
+                                let replay_dup_fallback =
+                                    allow_dup_skip && is_mysql_duplicate_entry_err(dialect, &e);
+                                if !skip_errors && !replay_dup_fallback {
                                     let first_idx = prog.stmts.load(Ordering::Relaxed)
                                         + prog.failed.load(Ordering::Relaxed)
                                         + 1;
@@ -2398,6 +2537,26 @@ async fn drive_sql_parallel(
                                             delta.stmts += 1;
                                         }
                                         Ok(Err(se)) => {
+                                            if allow_dup_skip
+                                                && is_mysql_duplicate_entry_err(dialect, &se)
+                                            {
+                                                // Batch was already dispatched before a prior pause/disconnect
+                                                // and committed server-side without ACK. Skip duplicate row safely.
+                                                prog.stmts.fetch_add(1, Ordering::Relaxed);
+                                                delta.stmts += 1;
+                                                continue;
+                                            }
+                                            if !skip_errors {
+                                                fatal = Some(Outcome::SqlError {
+                                                    msg: format!(
+                                                        "Statement dalam batch paralel gagal: {} | {}",
+                                                        se,
+                                                        preview(&s.sql)
+                                                    ),
+                                                    offset: cur_off,
+                                                });
+                                                break;
+                                            }
                                             if is_mysql_tx_rollback_err(dialect, &se) {
                                                 fatal = Some(Outcome::ConnError {
                                                     msg: format!(
@@ -2446,19 +2605,29 @@ async fn drive_sql_parallel(
     drop(done_tx);
 
     let committed_off_for_select = committed_off_shared.clone();
+    let prior_hints = take_import_resume_hints(&prog.import_id);
+    let saved_hints_slot = Arc::new(Mutex::new(ImportResumeHints::default()));
+    let saved_hints_for_coord = saved_hints_slot.clone();
     let coord = async move {
         let mut carry: Option<ReaderMsg> = None;
         let mut table_locked = false;
+        let mut last_end = resume;
+        let prior_confirmed = prior_hints.confirmed_ranges;
+        let prior_maybe = prior_hints.maybe_committed_ranges;
         loop {
             while let Ok(done) = done_rx.try_recv() {
-                handle_parallel_done(
+                if let Err(err) = handle_parallel_done(
                     done,
                     &mut watermark,
                     &committed_off_shared,
                     &mut free_workers,
                     &mut in_flight,
                     prog,
-                )?;
+                ) {
+                    *saved_hints_for_coord.lock() =
+                        watermark.snapshot_resume_hints(&prior_confirmed, &prior_maybe);
+                    return Err(err);
+                }
             }
 
             let sig = stop.load(Ordering::SeqCst);
@@ -2472,6 +2641,8 @@ async fn drive_sql_parallel(
                     prog,
                 )
                 .await;
+                *saved_hints_for_coord.lock() =
+                    watermark.snapshot_resume_hints(&prior_confirmed, &prior_maybe);
                 return Err(Outcome::Stopped {
                     cancel: sig == STOP_CANCEL,
                     offset: watermark.committed_off,
@@ -2483,6 +2654,8 @@ async fn drive_sql_parallel(
                 None => match tokio::time::timeout(STOP_POLL, rx.recv()).await {
                     Ok(Some(m)) => m,
                     Ok(None) => {
+                        *saved_hints_for_coord.lock() =
+                            watermark.snapshot_resume_hints(&prior_confirmed, &prior_maybe);
                         return Err(Outcome::Fatal {
                             msg: "Pembaca file berhenti tiba-tiba".to_string(),
                             offset: watermark.committed_off,
@@ -2497,7 +2670,7 @@ async fn drive_sql_parallel(
 
             match msg {
                 ReaderMsg::Eof => {
-                    drain_in_flight_checked(
+                    if let Err(err) = drain_in_flight_checked(
                         &mut done_rx,
                         &mut watermark,
                         &committed_off_shared,
@@ -2506,7 +2679,12 @@ async fn drive_sql_parallel(
                         stop,
                         prog,
                     )
-                    .await?;
+                    .await
+                    {
+                        *saved_hints_for_coord.lock() =
+                            watermark.snapshot_resume_hints(&prior_confirmed, &prior_maybe);
+                        return Err(err);
+                    }
                     return Ok(());
                 }
                 ReaderMsg::Err(e) => {
@@ -2519,13 +2697,21 @@ async fn drive_sql_parallel(
                         prog,
                     )
                     .await;
+                    *saved_hints_for_coord.lock() =
+                        watermark.snapshot_resume_hints(&prior_confirmed, &prior_maybe);
                     return Err(Outcome::Fatal {
                         msg: e,
                         offset: watermark.committed_off,
                     });
                 }
                 ReaderMsg::Stmt(first) => {
+                    let stmt_start = last_end;
+                    last_end = first.end_offset;
+                    if offset_in_ranges(first.end_offset, &prior_confirmed) {
+                        continue;
+                    }
                     if !table_locked && is_insert_like(&first.sql) {
+                        let batch_start = stmt_start;
                         let mut batch: Vec<Stmt> = Vec::new();
                         let mut bytes = first.sql.len();
                         let mut end_offset = first.end_offset;
@@ -2533,6 +2719,10 @@ async fn drive_sql_parallel(
                         while batch.len() < BATCH_MAX_STATEMENTS && bytes < batch_max_bytes {
                             match rx.try_recv() {
                                 Ok(ReaderMsg::Stmt(s)) if is_insert_like(&s.sql) => {
+                                    if offset_in_ranges(s.end_offset, &prior_confirmed) {
+                                        carry = Some(ReaderMsg::Stmt(s));
+                                        break;
+                                    }
                                     let next_len = s.sql.len() + 2;
                                     if bytes + next_len > batch_max_bytes {
                                         carry = Some(ReaderMsg::Stmt(s));
@@ -2540,6 +2730,7 @@ async fn drive_sql_parallel(
                                     }
                                     bytes += next_len;
                                     end_offset = s.end_offset;
+                                    last_end = s.end_offset;
                                     batch.push(s);
                                 }
                                 Ok(other) => {
@@ -2556,16 +2747,22 @@ async fn drive_sql_parallel(
                             }
                             match tokio::time::timeout(STOP_POLL, done_rx.recv()).await {
                                 Ok(Some(done)) => {
-                                    handle_parallel_done(
+                                    if let Err(err) = handle_parallel_done(
                                         done,
                                         &mut watermark,
                                         &committed_off_shared,
                                         &mut free_workers,
                                         &mut in_flight,
                                         prog,
-                                    )?;
+                                    ) {
+                                        *saved_hints_for_coord.lock() = watermark
+                                            .snapshot_resume_hints(&prior_confirmed, &prior_maybe);
+                                        return Err(err);
+                                    }
                                 }
                                 Ok(None) => {
+                                    *saved_hints_for_coord.lock() = watermark
+                                        .snapshot_resume_hints(&prior_confirmed, &prior_maybe);
                                     return Err(Outcome::Fatal {
                                         msg: "Worker paralel berhenti tiba-tiba".to_string(),
                                         offset: watermark.committed_off,
@@ -2577,16 +2774,22 @@ async fn drive_sql_parallel(
 
                         if let Some(wid) = free_workers.pop_front() {
                             let seq = watermark.alloc_seq();
+                            watermark.track_in_flight(seq, batch_start, end_offset);
+                            let allow_dup_skip =
+                                ranges_overlap(batch_start, end_offset, &prior_maybe);
                             in_flight += 1;
                             if worker_txs[wid]
                                 .send(ParallelWorkerCmd::SqlBatch {
                                     seq,
                                     batch,
                                     end_offset,
+                                    allow_dup_skip,
                                 })
                                 .await
                                 .is_err()
                             {
+                                *saved_hints_for_coord.lock() = watermark
+                                    .snapshot_resume_hints(&prior_confirmed, &prior_maybe);
                                 return Err(Outcome::ConnError {
                                     msg: "Koneksi worker paralel terputus".to_string(),
                                     offset: watermark.committed_off,
@@ -2673,6 +2876,12 @@ async fn drive_sql_parallel(
             })
         }
     };
+    if coord_res.is_err() {
+        let hints = std::mem::take(&mut *saved_hints_slot.lock());
+        store_import_resume_hints(&prog.import_id, hints);
+    } else {
+        clear_import_resume_hints(&prog.import_id);
+    }
     coord_res
 }
 
@@ -3069,6 +3278,7 @@ async fn run_import_inner(
         let unit_label = if is_csv { "baris" } else { "statement" };
         match outcome {
             Outcome::Completed => {
+                clear_import_resume_hints(&req.import_id);
                 finish_registration(&req.import_id);
                 let msg = if prog.failed.load(Ordering::Relaxed) > 0 {
                     format!(
@@ -4944,5 +5154,61 @@ mod tests {
 
         unregister_import_if_matches(&id, ep2);
         assert!(!stop_import(&id, true));
+    }
+
+    #[test]
+    fn mysql_restore_old_var_null_detection_matches_only_safe_footer_statements() {
+        let err = "error returned from database: 1231 (42000): Variable 'time_zone' can't be set to the value of 'NULL'";
+        assert!(is_mysql_restore_old_var_null_msg(
+            Dialect::MySql,
+            "/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */",
+            err
+        ));
+        assert!(is_mysql_restore_old_var_null_msg(
+            Dialect::MySql,
+            "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */",
+            "error returned from database: 1231 (42000): Variable 'sql_mode' can't be set to the value of 'NULL'"
+        ));
+        assert!(!is_mysql_restore_old_var_null_msg(
+            Dialect::Postgres,
+            "SET TIME_ZONE=@OLD_TIME_ZONE",
+            err
+        ));
+        assert!(!is_mysql_restore_old_var_null_msg(
+            Dialect::MySql,
+            "SET TIME_ZONE='INVALID'",
+            "error returned from database: 1298 (HY000): Unknown or incorrect time zone: 'INVALID'"
+        ));
+        assert!(!is_mysql_restore_old_var_null_msg(
+            Dialect::MySql,
+            "SET TIME_ZONE=NULL",
+            err
+        ));
+    }
+
+    #[test]
+    fn resume_range_merging_and_duplicate_entry_detection_work_safely() {
+        let mut ranges = vec![(200, 300), (50, 100), (100, 150), (120, 210)];
+        merge_ranges(&mut ranges, 80);
+        assert_eq!(ranges, vec![(50, 300)]);
+        assert!(offset_in_ranges(150, &ranges));
+        assert!(offset_in_ranges(300, &ranges));
+        assert!(!offset_in_ranges(50, &ranges));
+        assert!(!offset_in_ranges(301, &ranges));
+        assert!(ranges_overlap(250, 350, &ranges));
+        assert!(!ranges_overlap(300, 400, &ranges));
+
+        assert!(is_mysql_duplicate_entry_msg(
+            Dialect::MySql,
+            "error returned from database: 1062 (23000): Duplicate entry '27060129' for key 'PRIMARY'"
+        ));
+        assert!(!is_mysql_duplicate_entry_msg(
+            Dialect::Postgres,
+            "duplicate entry 1062"
+        ));
+        assert!(!is_mysql_duplicate_entry_msg(
+            Dialect::MySql,
+            "error returned from database: 1146 (42S02): Table doesn't exist"
+        ));
     }
 }

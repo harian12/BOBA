@@ -1654,14 +1654,14 @@ fn build_postamble(dialect: SqlDialect, disable_fk: bool) -> String {
 
     match dialect {
         SqlDialect::MySql => {
-            let _ = writeln!(out, "/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;");
-            let _ = writeln!(out, "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;");
+            let _ = writeln!(out, "/*!40103 SET TIME_ZONE=IFNULL(@OLD_TIME_ZONE, @@TIME_ZONE) */;");
+            let _ = writeln!(out, "/*!40101 SET SQL_MODE=IFNULL(@OLD_SQL_MODE, @@SQL_MODE) */;");
             if disable_fk {
-                let _ = writeln!(out, "/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;");
-                let _ = writeln!(out, "/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;");
+                let _ = writeln!(out, "/*!40014 SET FOREIGN_KEY_CHECKS=IFNULL(@OLD_FOREIGN_KEY_CHECKS, @@FOREIGN_KEY_CHECKS) */;");
+                let _ = writeln!(out, "/*!40014 SET UNIQUE_CHECKS=IFNULL(@OLD_UNIQUE_CHECKS, @@UNIQUE_CHECKS) */;");
             }
-            let _ = writeln!(out, "/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;");
-            let _ = writeln!(out, "/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;");
+            let _ = writeln!(out, "/*!40101 SET CHARACTER_SET_CLIENT=IFNULL(@OLD_CHARACTER_SET_CLIENT, @@CHARACTER_SET_CLIENT) */;");
+            let _ = writeln!(out, "/*!40111 SET SQL_NOTES=IFNULL(@OLD_SQL_NOTES, @@SQL_NOTES) */;");
         }
         SqlDialect::Postgres => {
             if disable_fk {
