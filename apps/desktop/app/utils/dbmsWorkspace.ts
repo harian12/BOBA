@@ -38,6 +38,7 @@ export interface PersistedDbmsTab {
   id: string;
   title: string;
   tableName?: string;
+  savedSnippetId?: string;
   text: string;
   showQueryEditor: boolean;
   currentPage: number;
@@ -174,6 +175,7 @@ function normalizeTab(raw: unknown, usedIds: Set<string>, index: number): Persis
   usedIds.add(id);
 
   const tableName = typeof obj.tableName === 'string' && obj.tableName.trim() ? obj.tableName : undefined;
+  const savedSnippetId = typeof obj.savedSnippetId === 'string' && obj.savedSnippetId.trim() ? obj.savedSnippetId.trim() : undefined;
   const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title : tableName || `SQL ${index + 1}`;
   const text = typeof obj.text === 'string' ? obj.text : '';
   const showQueryEditor = typeof obj.showQueryEditor === 'boolean' ? obj.showQueryEditor : !tableName;
@@ -191,6 +193,7 @@ function normalizeTab(raw: unknown, usedIds: Set<string>, index: number): Persis
     id,
     title,
     tableName,
+    ...(savedSnippetId ? { savedSnippetId } : {}),
     text,
     showQueryEditor,
     currentPage,
@@ -208,6 +211,7 @@ export function buildPersistedDbmsWorkspace(input: {
     id: string;
     title: string;
     tableName?: string;
+    savedSnippetId?: string;
     text: string;
     showQueryEditor: boolean;
     currentPage: number;

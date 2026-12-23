@@ -344,6 +344,164 @@ export function splitSqlStatements(sql: string): string[] {
   return statements;
 }
 
+export interface WriteDmlDetection {
+  operations: Array<'DELETE' | 'UPDATE'>;
+  missingWhere: boolean;
+  statementCount: number;
+}
+
+function stripSqlNoisePreservingSemicolons(sql: string): string {
+  let out = '';
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+
+    // Line comment: -- or #
+    if ((ch === '-' && next === '-') || ch === '#') {
+      out += ' ';
+      i += ch === '-' ? 1 : 0;
+      while (i + 1 < sql.length && sql[i + 1] !== '\n') i++;
+      continue;
+    }
+
+    // Block comment: /* ... */ (supports PostgreSQL nested block comments)
+    if (ch === '/' && next === '*') {
+      out += ' ';
+      let depth = 1;
+      i += 2;
+      while (i < sql.length && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else if (sql[i] === '*' && sql[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      i--;
+      continue;
+    }
+
+    // Single-quoted string literal ('...' with '' and \' escapes)
+    if (ch === "'") {
+      out += ' ';
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === '\\' && i + 1 < sql.length) {
+          i += 2;
+        } else if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+        } else if (sql[i] === "'") {
+          break;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+
+    // Double-quoted identifier ("..." with "" escape)
+    if (ch === '"') {
+      out += ' ';
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === '"' && sql[i + 1] === '"') {
+          i += 2;
+        } else if (sql[i] === '"') {
+          break;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+
+    // Backtick-quoted identifier (`...` with `` escape)
+    if (ch === '`') {
+      out += ' ';
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === '`' && sql[i + 1] === '`') {
+          i += 2;
+        } else if (sql[i] === '`') {
+          break;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+
+    // PostgreSQL dollar-quoted string ($tag$...$tag$)
+    if (ch === '$') {
+      const m = sql.slice(i).match(/^\$[A-Za-z0-9_]*\$/);
+      if (m) {
+        const tag = m[0];
+        out += ' ';
+        const end = sql.indexOf(tag, i + tag.length);
+        i = end === -1 ? sql.length : end + tag.length - 1;
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Detects DELETE or UPDATE DML statements outside SQL comments, string literals,
+ * and quoted identifiers. Ignores DDL clauses (e.g. ON DELETE CASCADE) and
+ * SELECT locking clauses (e.g. FOR UPDATE).
+ */
+export function detectWriteDmlStatements(sql: string): WriteDmlDetection | null {
+  if (!sql || !sql.trim()) return null;
+  const cleaned = stripSqlNoisePreservingSemicolons(sql);
+  const rawStatements = cleaned.split(';');
+  const ops = new Set<'DELETE' | 'UPDATE'>();
+  let missingWhere = false;
+  let statementCount = 0;
+
+  for (const raw of rawStatements) {
+    const stmt = raw.replace(/\s+/g, ' ').trim();
+    if (!stmt) continue;
+
+    const firstWord = stmt.match(/^([A-Z_]+)/i)?.[1]?.toUpperCase();
+    if (!firstWord) continue;
+
+    let stmtHasDelete = false;
+    let stmtHasUpdate = false;
+
+    if (firstWord === 'DELETE') {
+      stmtHasDelete = true;
+    } else if (firstWord === 'UPDATE') {
+      stmtHasUpdate = true;
+    } else if (firstWord === 'WITH') {
+      stmtHasDelete = /(?<!\bON\s)\bDELETE\b/i.test(stmt);
+      stmtHasUpdate = /(?<!\b(?:ON|FOR)\s)\bUPDATE\b/i.test(stmt);
+    } else if (firstWord === 'INSERT') {
+      stmtHasUpdate = /\bON\s+(?:DUPLICATE\s+KEY\s+UPDATE|CONFLICT\b[\s\S]*?\bDO\s+UPDATE)\b/i.test(stmt);
+    }
+
+    if (stmtHasDelete || stmtHasUpdate) {
+      statementCount++;
+      if (stmtHasDelete) ops.add('DELETE');
+      if (stmtHasUpdate) ops.add('UPDATE');
+      if (firstWord !== 'INSERT' && !/\bWHERE\b/i.test(stmt)) {
+        missingWhere = true;
+      }
+    }
+  }
+
+  if (ops.size === 0) return null;
+  const operations: Array<'DELETE' | 'UPDATE'> = [];
+  if (ops.has('DELETE')) operations.push('DELETE');
+  if (ops.has('UPDATE')) operations.push('UPDATE');
+  return { operations, missingWhere, statementCount };
+}
+
 export function formatSql(sql: string): string {
   if (!sql || !sql.trim()) return '';
 

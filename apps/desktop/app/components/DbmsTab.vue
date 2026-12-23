@@ -376,6 +376,17 @@
               <span>EXPLAIN</span>
             </button>
 
+            <!-- Save Query Button (Ctrl+S) -->
+            <button
+              @click="saveCurrentQuery"
+              :disabled="!currentQueryText.trim() || isSavingQuery"
+              class="px-2.5 py-1 bg-emerald-950/60 hover:bg-emerald-800 disabled:opacity-50 text-emerald-300 hover:text-white rounded border border-emerald-700/50 text-xs font-medium transition flex items-center space-x-1.5"
+              title="Simpan query ke Snippets (Ctrl+S)"
+            >
+              <Icon icon="lucide:save" class="w-3 h-3 text-emerald-400" />
+              <span>{{ isSavingQuery ? 'Menyimpan...' : 'Simpan' }}</span>
+            </button>
+
             <!-- Fitur 3: Saved Queries / Snippets Button -->
             <button
               @click="isSnippetsDrawerOpen = true"
@@ -2493,7 +2504,7 @@
             </div>
             <div class="flex items-center space-x-1 shrink-0">
               <button
-                @click="useSnippet(snip.query)"
+                @click="useSnippet(snip)"
                 title="Salin query ke editor"
                 class="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 text-white rounded-md text-[11px] font-medium flex items-center space-x-1 transition"
               >
@@ -2813,7 +2824,7 @@ import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
 import { useDbImportQueueStore } from '../stores/dbImportQueueStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
-import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, splitSqlStatements, buildSelectTableQuery, getSqlSuggestions, type SqlSuggestionItem } from '../utils/dbmsSql.js';
+import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, splitSqlStatements, detectWriteDmlStatements, buildSelectTableQuery, getSqlSuggestions, type SqlSuggestionItem } from '../utils/dbmsSql.js';
 import {
   buildPersistedDbmsWorkspace,
   cancelPendingDbmsWorkspaceSave,
@@ -3402,6 +3413,7 @@ interface SubQueryTab {
   id: string;
   title: string;
   tableName?: string;
+  savedSnippetId?: string;
   text: string;
   showQueryEditor: boolean;
   queryResults: DbQueryResult[];
@@ -3625,7 +3637,7 @@ async function confirmBulkDeleteRows() {
   } else {
     currentQueryText.value = sql;
   }
-  const ok = await executeQuery(sql, targetTab);
+  const ok = await executeQuery(sql, targetTab, { skipWriteConfirm: true });
   if (activeQueryTab.value?.id === targetTab?.id) {
     selectedRowIndices.value = [];
     if (ok) {
@@ -4200,7 +4212,39 @@ function selectQueryTab(qTab: SubQueryTab) {
   scrollQueryTabIntoView(qTab.id);
 }
 
-function closeQueryTab(id: string) {
+let isConfirmingCloseTab = false;
+
+async function closeQueryTab(id: string) {
+  const targetTab = queryTabs.value.find(t => t.id === id);
+  if (!targetTab) return;
+
+  if (!targetTab.tableName) {
+    if (isConfirmingCloseTab || dialogStore.isOpen) return;
+    isConfirmingCloseTab = true;
+    try {
+      const running = isTabExecuting(id);
+      const hasContent = targetTab.text.trim().length > 0 || targetTab.queryResults.length > 0;
+      const description = running
+        ? `Query pada tab "${targetTab.title}" sedang berjalan (tetap berjalan di server). Jika ditutup, isi editor dan hasil pada tab ini akan hilang.`
+        : hasContent
+          ? `Isi query dan hasil pada tab "${targetTab.title}" akan dihapus setelah tab ditutup.`
+          : `Apakah Anda yakin ingin menutup tab query "${targetTab.title}"?`;
+
+      const confirmed = await dialogStore.confirm({
+        title: `Tutup tab query "${targetTab.title}"?`,
+        description,
+        confirmText: 'Tutup Tab',
+        cancelText: 'Batal',
+        isDestructive: true,
+      });
+      if (!confirmed) return;
+    } finally {
+      isConfirmingCloseTab = false;
+    }
+
+    if (!queryTabs.value.some(t => t.id === id)) return;
+  }
+
   // Closing a tab intentionally does NOT cancel the running query on the server.
   restoredPendingLoadTabIds.delete(id);
   delete queryReqSeqByTab[id];
@@ -5701,7 +5745,13 @@ function executeStatementAtCursor() {
   }
 }
 
-async function executeQuery(customQuery?: string, overrideTab?: SubQueryTab | null): Promise<boolean> {
+let isConfirmingWriteQuery = false;
+
+async function executeQuery(
+  customQuery?: string,
+  overrideTab?: SubQueryTab | null,
+  options?: { skipWriteConfirm?: boolean }
+): Promise<boolean> {
   if (!props.tab.dbConnection) return false;
 
   let q = customQuery;
@@ -5723,6 +5773,34 @@ async function executeQuery(customQuery?: string, overrideTab?: SubQueryTab | nu
 
   const targetTab = overrideTab !== undefined ? overrideTab : activeQueryTab.value;
   const targetTabId = targetTab?.id;
+
+  if (!options?.skipWriteConfirm && isSqlEngine(engine.value)) {
+    const writeCheck = detectWriteDmlStatements(q);
+    if (writeCheck) {
+      if (isConfirmingWriteQuery || dialogStore.isOpen) return false;
+      isConfirmingWriteQuery = true;
+      try {
+        const opLabel = writeCheck.operations.join(' / ');
+        const preview = q.trim().replace(/\s+/g, ' ');
+        const shortPreview = preview.length > 220 ? `${preview.slice(0, 220)}...` : preview;
+        const whereWarning = writeCheck.missingWhere
+          ? '\n\nPERINGATAN: Tidak ditemukan klausa WHERE — semua baris pada tabel dapat terpengaruh!'
+          : '';
+        const confirmed = await dialogStore.confirm({
+          title: `Konfirmasi Eksekusi ${opLabel}`,
+          description: `Query ini mengandung operasi ${opLabel} yang akan mengubah/menghapus data di database.${whereWarning}\n\n${shortPreview}`,
+          confirmText: 'Jalankan Query',
+          cancelText: 'Batal',
+          isDestructive: true,
+        });
+        if (!confirmed) return false;
+      } finally {
+        isConfirmingWriteQuery = false;
+      }
+      if (targetTabId && !queryTabs.value.some(t => t.id === targetTabId)) return false;
+    }
+  }
+
   const reqKey = targetTabId || '__global__';
   const reqId = (queryReqSeqByTab[reqKey] = (queryReqSeqByTab[reqKey] ?? 0) + 1);
   const queryId = `dbq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -5856,22 +5934,106 @@ async function openHealthMonitor() {
   }
 }
 
-function handleSaveSnippet() {
-  if (!newSnippetTitle.value.trim() || !currentQueryText.value.trim()) return;
-  dbmsStore.saveSavedQuery({
-    id: `snip_${Date.now()}`,
-    title: newSnippetTitle.value.trim(),
-    query: currentQueryText.value.trim(),
-    engine: props.tab.dbConnection?.engine,
-    db_connection_id: props.tab.dbConnection?.id,
-    db_name: activeDatabase.value || props.tab.dbConnection?.database,
-    createdAt: Date.now(),
+const isSavingQuery = ref(false);
+
+async function saveCurrentQuery() {
+  const targetTab = activeQueryTab.value;
+  if (!targetTab) return;
+  const sql = targetTab.text.trim();
+  if (!sql) {
+    dialogStore.showToast('Query masih kosong, tidak ada yang bisa disimpan.', 'warning', 2500);
+    return;
+  }
+  if (isSavingQuery.value || dialogStore.isOpen) return;
+
+  const existing = targetTab.savedSnippetId
+    ? dbmsStore.savedQueries.find(s => s.id === targetTab.savedSnippetId)
+    : undefined;
+
+  if (existing) {
+    isSavingQuery.value = true;
+    try {
+      await dbmsStore.saveSavedQuery({
+        ...existing,
+        query: sql,
+        engine: props.tab.dbConnection?.engine ?? existing.engine,
+        db_name: existing.db_name ?? (activeDatabase.value || props.tab.dbConnection?.database),
+      });
+      dialogStore.showToast(`Snippet "${existing.title}" diperbarui.`, 'success', 2500);
+    } catch (err: any) {
+      dialogStore.showToast(`Gagal menyimpan query: ${err?.message || err}`, 'error', 3500);
+    } finally {
+      isSavingQuery.value = false;
+    }
+    return;
+  }
+
+  const inputTitle = await dialogStore.prompt({
+    title: 'Simpan Query ke Snippets',
+    description: 'Masukkan judul untuk menyimpan query ini ke Snippets.',
+    placeholder: 'Misal: Laporan Penjualan',
+    defaultValue: targetTab.title || '',
+    confirmText: 'Simpan',
+    cancelText: 'Batal',
   });
-  newSnippetTitle.value = '';
+  const title = inputTitle?.trim();
+  if (!title) return;
+
+  isSavingQuery.value = true;
+  try {
+    const newId = `snip_${Date.now()}`;
+    await dbmsStore.saveSavedQuery({
+      id: newId,
+      title,
+      query: sql,
+      engine: props.tab.dbConnection?.engine,
+      db_connection_id: props.tab.dbConnection?.id,
+      db_name: activeDatabase.value || props.tab.dbConnection?.database,
+      createdAt: Date.now(),
+    });
+    targetTab.savedSnippetId = newId;
+    if (/^SQL \d+$/.test(targetTab.title)) {
+      targetTab.title = title;
+    }
+    dialogStore.showToast(`Query disimpan ke Snippets sebagai "${title}".`, 'success', 2500);
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal menyimpan query: ${err?.message || err}`, 'error', 3500);
+  } finally {
+    isSavingQuery.value = false;
+  }
 }
 
-function useSnippet(sql: string) {
-  currentQueryText.value = sql;
+async function handleSaveSnippet() {
+  const title = newSnippetTitle.value.trim();
+  const sql = currentQueryText.value.trim();
+  if (!title || !sql) return;
+  const targetTab = activeQueryTab.value;
+  const newId = `snip_${Date.now()}`;
+  try {
+    await dbmsStore.saveSavedQuery({
+      id: newId,
+      title,
+      query: sql,
+      engine: props.tab.dbConnection?.engine,
+      db_connection_id: props.tab.dbConnection?.id,
+      db_name: activeDatabase.value || props.tab.dbConnection?.database,
+      createdAt: Date.now(),
+    });
+    if (targetTab) {
+      targetTab.savedSnippetId = newId;
+    }
+    newSnippetTitle.value = '';
+    dialogStore.showToast(`Query disimpan ke Snippets sebagai "${title}".`, 'success', 2500);
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal menyimpan snippet: ${err?.message || err}`, 'error', 3500);
+  }
+}
+
+function useSnippet(snippet: { id: string; query: string }) {
+  if (activeQueryTab.value) {
+    activeQueryTab.value.savedSnippetId = snippet.id;
+  }
+  currentQueryText.value = snippet.query;
   isSnippetsDrawerOpen.value = false;
 }
 
@@ -6146,6 +6308,13 @@ function toggleLineComment() {
 }
 
 function handleEditorKeyDown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 's' || e.key === 'S')) {
+    e.preventDefault();
+    e.stopPropagation();
+    void saveCurrentQuery();
+    return;
+  }
+
   if ((e.ctrlKey || e.metaKey) && (e.key === '/' || e.code === 'Slash')) {
     e.preventDefault();
     e.stopPropagation();
@@ -6522,7 +6691,7 @@ async function confirmTruncateTable(tbl: DbTableMeta) {
       ? `TRUNCATE TABLE ${qi(tbl.name)};`
       : `DELETE FROM ${qi(tbl.name)};`;
     currentQueryText.value = sql;
-    await executeQuery(sql);
+    await executeQuery(sql, undefined, { skipWriteConfirm: true });
     handleSelectTable(tbl);
   }
 }
@@ -6999,7 +7168,7 @@ async function handleDeleteRow(row: any[]) {
     } else {
       currentQueryText.value = sql;
     }
-    const ok = await executeQuery(sql, targetTab);
+    const ok = await executeQuery(sql, targetTab, { skipWriteConfirm: true });
     if (ok && activeQueryTab.value?.id === targetTab?.id) {
       handlePageChange(page);
     }
@@ -7170,6 +7339,27 @@ function handleSwitchSubTabEvent(e: CustomEvent<{ tabId?: string; direction?: 'n
 
 function handleWindowKeyDown(e: KeyboardEvent) {
   if (sessionStore.activeTabId !== props.tab.id) return;
+  if (
+    (e.ctrlKey || e.metaKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    (e.key === 's' || e.key === 'S') &&
+    showQueryEditor.value &&
+    !editingCell.value &&
+    !isEditableElementFocused() &&
+    !dialogStore.isOpen &&
+    !isTableDesignerOpen.value &&
+    !isProcesslistOpen.value &&
+    !isUserManagerOpen.value &&
+    !isEditModalOpen.value &&
+    !isInsertModalOpen.value &&
+    !isHealthModalOpen.value &&
+    !isSnippetsDrawerOpen.value
+  ) {
+    e.preventDefault();
+    void saveCurrentQuery();
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R')) {
     e.preventDefault();
     refreshData();
@@ -7249,6 +7439,7 @@ function applyPersistedWorkspace(saved: PersistedDbmsWorkspace | null) {
     t.currentPage = savedTab.currentPage;
     t.pageSize = savedTab.pageSize;
     t.activeViewTab = savedTab.activeViewTab;
+    t.savedSnippetId = savedTab.savedSnippetId;
     t.filterState = {
       active: savedTab.filterState.active,
       rules: savedTab.filterState.rules.map(r => ({ ...r })),
@@ -7272,6 +7463,7 @@ function buildCurrentWorkspaceSnapshot() {
       id: t.id,
       title: t.title,
       tableName: t.tableName,
+      savedSnippetId: t.savedSnippetId,
       text: t.text,
       showQueryEditor: t.showQueryEditor,
       currentPage: t.currentPage,
@@ -7462,6 +7654,7 @@ watch(
       id: t.id,
       title: t.title,
       tableName: t.tableName,
+      savedSnippetId: t.savedSnippetId,
       text: t.text,
       showQueryEditor: t.showQueryEditor,
       currentPage: t.currentPage,

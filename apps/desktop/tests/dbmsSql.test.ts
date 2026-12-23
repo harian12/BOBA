@@ -13,6 +13,7 @@ import {
   highlightSql,
   buildSelectTableQuery,
   getSqlSuggestions,
+  detectWriteDmlStatements,
 } from '../app/utils/dbmsSql.ts';
 
 test('normalizeEngine lowercases and tolerates empty input', () => {
@@ -293,4 +294,54 @@ test('getSqlSuggestions matches 4- and 5-word SQL phrases cleanly', () => {
     'INSERT INTO t VALUES (1) ON DUPLICATE KEY up'.slice(0, dupItem.replaceStart) + dupItem.value,
     'INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE'
   );
+});
+
+test('detectWriteDmlStatements detects DELETE and UPDATE safely without false positives', () => {
+  // Non-destructive queries must return null
+  assert.equal(detectWriteDmlStatements('SELECT id, deleted_at, updated_at FROM users'), null);
+  assert.equal(detectWriteDmlStatements("SELECT * FROM users WHERE note = 'DELETE FROM users'"), null);
+  assert.equal(detectWriteDmlStatements('SELECT * FROM users FOR UPDATE'), null);
+  assert.equal(detectWriteDmlStatements('-- DELETE FROM users\nSELECT * FROM users'), null);
+  assert.equal(detectWriteDmlStatements('/* /* UPDATE users SET a=1 */ */ SELECT 1'), null);
+  assert.equal(detectWriteDmlStatements('ALTER TABLE posts ADD FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE ON UPDATE NO ACTION'), null);
+  assert.equal(detectWriteDmlStatements("SELECT $$foo; DELETE FROM users;$$ AS msg"), null);
+
+  // Direct DELETE / UPDATE with and without WHERE
+  assert.deepEqual(detectWriteDmlStatements('DELETE FROM users WHERE id = 1'), {
+    operations: ['DELETE'],
+    missingWhere: false,
+    statementCount: 1,
+  });
+  assert.deepEqual(detectWriteDmlStatements('DELETE FROM users'), {
+    operations: ['DELETE'],
+    missingWhere: true,
+    statementCount: 1,
+  });
+  assert.deepEqual(detectWriteDmlStatements("UPDATE users SET name = 'a' WHERE id = 1"), {
+    operations: ['UPDATE'],
+    missingWhere: false,
+    statementCount: 1,
+  });
+  assert.deepEqual(detectWriteDmlStatements('UPDATE users SET active = 0'), {
+    operations: ['UPDATE'],
+    missingWhere: true,
+    statementCount: 1,
+  });
+
+  // Multi-statement & CTE & upsert
+  assert.deepEqual(detectWriteDmlStatements('SELECT 1; DELETE FROM a WHERE id = 1; UPDATE b SET x = 2'), {
+    operations: ['DELETE', 'UPDATE'],
+    missingWhere: true,
+    statementCount: 2,
+  });
+  assert.deepEqual(detectWriteDmlStatements('WITH old AS (SELECT id FROM users WHERE x = 1) DELETE FROM users WHERE id IN (SELECT id FROM old)'), {
+    operations: ['DELETE'],
+    missingWhere: false,
+    statementCount: 1,
+  });
+  assert.deepEqual(detectWriteDmlStatements('INSERT INTO t (id, v) VALUES (1, 2) ON DUPLICATE KEY UPDATE v = 3'), {
+    operations: ['UPDATE'],
+    missingWhere: false,
+    statementCount: 1,
+  });
 });
