@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod dbms;
 pub mod dbms_dump;
 pub mod dbms_import;
+pub mod dbms_migrate;
 pub mod ppk;
 pub mod sftp_transfer;
 pub mod ssh_session;
@@ -167,6 +168,16 @@ pub fn run() {
             commands::dbms_remove_dump_job,
             commands::dbms_clear_finished_dump_jobs,
             commands::dbms_inspect_dump_checkpoint,
+            commands::open_db_migrate_window,
+            commands::dbms_get_migrate_window_context,
+            commands::dbms_inspect_migrate_objects,
+            commands::dbms_start_migrate,
+            commands::dbms_pause_migrate,
+            commands::dbms_resume_migrate,
+            commands::dbms_cancel_migrate,
+            commands::dbms_list_migrate_jobs,
+            commands::dbms_remove_migrate_job,
+            commands::dbms_clear_finished_migrate_jobs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BOBA desktop application");

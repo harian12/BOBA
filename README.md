@@ -141,6 +141,17 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
   - Live streaming kernel event handshake/packet per-user via `dmesg -w` dengan dukungan aktivasi dynamic debug (`module wireguard +p`).
   - Opsi membuka live tail langsung di terminal utama.
 
+### 10. Direct Database Migration (Server A → Server B) (v0.2.63)
+- **Streaming Memori Langsung Tanpa File Dump Sementara**: Memigrasikan database antar koneksi same-engine (**MySQL/MariaDB**, **PostgreSQL**, dan **SQLite**) secara langsung dari server sumber ke server target melalui bounded channel di memori.
+- **Jendela Migrasi Terpisah**: Dibuka sebagai window Tauri tersendiri (`DatabaseMigrateWindow`) dari tombol **Migrasi** pada tab DBMS aktif, lengkap dengan pilihan database sumber, koneksi target, pemeriksaan koneksi target level server, serta opsi pembuatan database target otomatis (`createTargetDb`).
+- **Objek yang Didukung**: Tabel, data, view (dan materialized view PostgreSQL), trigger, routine/function/procedure, serta event MySQL/MariaDB.
+- **Kontrol Mode Data & Konflik**: Mendukung mode data dan strategi konflik (`drop_recreate`, `truncate`, `append`, `append_ignore`, serta `skip_existing` untuk objek yang sudah ada). Pada mode `data_only`, tab non-tabel dan opsi `drop_recreate` dinonaktifkan otomatis.
+- **Penanganan Aman Lintas Engine**:
+  - **MySQL/MariaDB**: Penghapusan klausa `DEFINER` yang sadar komentar/quote/versioned comment, penulisan ulang referensi skema pada view ke database target, mempertahankan `@@SESSION.sql_mode` eksisting sambil menambahkan `NO_AUTO_VALUE_ON_ZERO`, validasi identifier charset/collation saat `CREATE DATABASE`, serta retry otomatis untuk error transien pada mode `drop_recreate`/`truncate`.
+  - **PostgreSQL**: Pembuatan ulang deferred index dan foreign key setelah pemuatan data, reset sequence via `setval` berbasis `MAX()`, dukungan `GENERATED ... VIRTUAL/STORED`, constraint `EXCLUDE`, serta pengecualian tabel partisi (`relkind = 'p'` / `relispartition`) dengan peringatan eksplisit.
+  - **SQLite**: Pemuatan data satu transaksi atomik per tabel, penanganan teks berisi byte NUL (`\0`), sinkronisasi `sqlite_sequence`, pengecualian tabel virtual (FTS/R-Tree) dan shadow table dengan peringatan, serta `PRAGMA foreign_key_check` opsional pasca-migrasi.
+- **Jeda, Lanjutkan, Batalkan & Riwayat Job**: Mendukung Pause, Resume berbasis state persisten (menyimpan tabel/DDL/deferred index/FK yang selesai), Cancel dengan penjaga epoch/urutan event agar status lama tidak menimpa status baru, serta progress tertimbang real-time dan log ter-throttle.
+
 ---
 
 ## Arsitektur & Teknologi

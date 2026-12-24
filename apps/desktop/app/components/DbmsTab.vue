@@ -35,7 +35,7 @@
         </div>
 
         <!-- Quick Action Buttons Grid (Arranged under Database Name) -->
-        <div class="grid grid-cols-6 gap-1 pt-1.5 border-t border-boba-800/80">
+        <div class="grid grid-cols-4 gap-1 pt-1.5 border-t border-boba-800/80">
           <button
             @click="openTableDesigner()"
             title="Visual Table Designer (Buat Tabel Baru)"
@@ -76,6 +76,23 @@
             <span
               v-if="dumpQueueStore.hasRunningJobs"
               class="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-sky-400 animate-ping"
+            ></span>
+          </button>
+          <button
+            @click="openDatabaseMigrateWindow"
+            title="Migrasi Database Langsung (Server A → Server B) tanpa Export/Import"
+            class="relative min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-indigo-500/60 rounded text-slate-300 hover:text-indigo-300 transition"
+          >
+            <Icon
+              :icon="migrateQueueStore.hasRunningJobs ? 'lucide:loader-2' : 'lucide:arrow-left-right'"
+              :class="['w-3.5 h-3.5 text-indigo-400 shrink-0', migrateQueueStore.hasRunningJobs ? 'animate-spin' : '']"
+            />
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">
+              {{ migrateQueueStore.hasRunningJobs ? `${migrateQueueStore.overallPercent}%` : 'Migrasi' }}
+            </span>
+            <span
+              v-if="migrateQueueStore.hasRunningJobs"
+              class="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-indigo-400 animate-ping"
             ></span>
           </button>
           <button
@@ -2822,6 +2839,8 @@ import { useDialogStore } from '../stores/dialogStore.js';
 import { useDbmsStore } from '../stores/dbmsStore.js';
 import { useDbDumpQueueStore } from '../stores/dbDumpQueueStore.js';
 import { useDbImportQueueStore } from '../stores/dbImportQueueStore.js';
+import { useDbMigrateQueueStore } from '../stores/dbMigrateQueueStore.js';
+import { useVaultStore } from '../stores/vaultStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
 import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, splitSqlStatements, detectWriteDmlStatements, buildSelectTableQuery, getSqlSuggestions, type SqlSuggestionItem } from '../utils/dbmsSql.js';
@@ -3302,6 +3321,8 @@ const isDumpModalOpen = ref(false);
 const dumpInitialTable = ref<string | undefined>(undefined);
 const dumpQueueStore = useDbDumpQueueStore();
 const importQueueStore = useDbImportQueueStore();
+const migrateQueueStore = useDbMigrateQueueStore();
+const vaultStore = useVaultStore();
 const logViewerStore = useLogViewerStore();
 
 let importRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3352,6 +3373,25 @@ async function openDatabaseDumpModal(tblName?: string) {
   }
   dumpInitialTable.value = tblName;
   isDumpModalOpen.value = true;
+}
+
+async function openDatabaseMigrateWindow() {
+  if (!props.tab.dbConnection) return;
+  const saved = vaultStore.vault?.databases || [];
+  const allConns = saved.some(c => c.id === props.tab.dbConnection!.id)
+    ? saved
+    : [props.tab.dbConnection, ...saved];
+  try {
+    await migrateQueueStore.ensureListener();
+    await tauriBridge.openDbMigrateWindow(
+      props.tab.dbConnection,
+      activeDatabase.value || undefined,
+      schemaOverview.value?.tables || [],
+      allConns
+    );
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal membuka window Migrasi: ${err?.message || err}`, 'error', 4500);
+  }
 }
 
 const isProcesslistOpen = ref(false);
@@ -7700,6 +7740,7 @@ onMounted(() => {
     // Ignore storage errors
   }
   void restoreWorkspaceAndLoadSchema();
+  void migrateQueueStore.ensureListener();
   window.addEventListener('click', handleExportDropdownOutside);
   window.addEventListener('keydown', handleWindowKeyDown);
   window.addEventListener('beforeunload', handleBeforeUnload);

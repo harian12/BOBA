@@ -593,3 +593,139 @@ export interface HostCopilotMemory {
   incidents: SecurityIncidentRecord[];
   updatedAt: number;
 }
+
+// Direct Database Migration (Server A -> Server B)
+export type DbMigrateDataMode = 'structure_and_data' | 'structure_only' | 'data_only';
+export type DbMigrateConflictMode =
+  | 'drop_recreate'
+  | 'truncate'
+  | 'append'
+  | 'append_ignore'
+  | 'skip_existing';
+export type DbMigrateStatus =
+  | 'running'
+  | 'reconnecting'
+  | 'paused'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export interface DbMigrateObjectItem {
+  name: string;
+  objectType: string;
+  extra?: string | null;
+  estimatedRows?: number | null;
+}
+
+export interface DbMigrateObjectsSummary {
+  engine: string;
+  database: string;
+  tables: DbMigrateObjectItem[];
+  views: DbMigrateObjectItem[];
+  triggers: DbMigrateObjectItem[];
+  routines: DbMigrateObjectItem[];
+  events: DbMigrateObjectItem[];
+  supportsRoutines: boolean;
+  supportsEvents: boolean;
+  warnings?: string[];
+}
+
+export interface DbMigrateRoutineRef {
+  name: string;
+  kind: 'FUNCTION' | 'PROCEDURE';
+}
+
+export interface DbMigrateRequest {
+  migrateId: string;
+  windowKey: string;
+  sourceDb?: string | null;
+  targetDb?: string | null;
+  tables: string[];
+  tableRowHints: Record<string, number>;
+  views: string[];
+  triggers: string[];
+  routines: DbMigrateRoutineRef[];
+  events: string[];
+  dataMode: DbMigrateDataMode;
+  conflictMode: DbMigrateConflictMode;
+  disableFkChecks: boolean;
+  stripDefiner: boolean;
+  resetPgSequences: boolean;
+  createTargetDb: boolean;
+  continueOnError: boolean;
+  concurrency?: number;
+  batchRows?: number;
+  maxStatementBytes?: number;
+  resume?: boolean;
+}
+
+export interface DbMigrateObjectLog {
+  phase: string;
+  objectType: string;
+  name: string;
+  status: 'ok' | 'skipped' | 'warning' | 'error';
+  rows: number;
+  message: string;
+  /** Client-only monotonic key for stable Vue v-for rendering */
+  logKey?: number;
+}
+
+export interface DbMigrateProgressEvent {
+  migrateId: string;
+  windowKey: string;
+  runEpoch?: number;
+  eventSeq?: number;
+  phase: string;
+  currentObject: string;
+  completedObjects: number;
+  totalObjects: number;
+  migratedRows: number;
+  estimatedTotalRows: number;
+  bytesStreamed: number;
+  elapsedMs: number;
+  rowsPerSec: number;
+  percent: number;
+  status: DbMigrateStatus;
+  retryAttempt: number;
+  maxRetries: number;
+  canResume: boolean;
+  message: string;
+  objectLog?: DbMigrateObjectLog | null;
+}
+
+export interface DbMigrateWindowContext {
+  windowKey: string;
+  sourceConfig: DbConnectionConfig;
+  sourceActiveDb?: string | null;
+  sourceTables: DbTableMeta[];
+  availableConnections: DbConnectionConfig[];
+}
+
+export interface DbMigrateJobInfo {
+  id: string;
+  windowKey: string;
+  runEpoch?: number;
+  eventSeq?: number;
+  sourceName: string;
+  targetName: string;
+  engine: string;
+  sourceDb: string;
+  targetDb: string;
+  phase: string;
+  currentObject: string;
+  completedObjects: number;
+  totalObjects: number;
+  migratedRows: number;
+  estimatedTotalRows: number;
+  bytesStreamed: number;
+  elapsedMs: number;
+  rowsPerSec: number;
+  percent: number;
+  status: DbMigrateStatus;
+  retryAttempt: number;
+  maxRetries: number;
+  canResume: boolean;
+  message: string;
+  startedAtMs: number;
+  objectLogs: DbMigrateObjectLog[];
+}

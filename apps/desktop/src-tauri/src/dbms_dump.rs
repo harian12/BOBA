@@ -288,14 +288,14 @@ pub fn inspect_checkpoint_on_disk(output_path: &str) -> DbCheckpointInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SqlDialect {
+pub(crate) enum SqlDialect {
     MySql,
     Postgres,
     Sqlite,
 }
 
 impl SqlDialect {
-    fn from_engine(engine: &str) -> Result<Self, String> {
+    pub(crate) fn from_engine(engine: &str) -> Result<Self, String> {
         match engine.trim().to_ascii_lowercase().as_str() {
             "mysql" | "mariadb" => Ok(Self::MySql),
             "postgres" | "postgresql" => Ok(Self::Postgres),
@@ -307,7 +307,7 @@ impl SqlDialect {
         }
     }
 
-    fn quote_ident(self, name: &str) -> String {
+    pub(crate) fn quote_ident(self, name: &str) -> String {
         match self {
             Self::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
             Self::MySql | Self::Sqlite => format!("`{}`", name.replace('`', "``")),
@@ -315,8 +315,8 @@ impl SqlDialect {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum ColKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColKind {
     Bool,
     Int64,
     Int32,
@@ -341,7 +341,7 @@ enum ColKind {
     Unknown,
 }
 
-fn classify_mysql_col(type_name: &str) -> ColKind {
+pub(crate) fn classify_mysql_col(type_name: &str) -> ColKind {
     let upper = type_name.to_ascii_uppercase();
     if upper.contains("BLOB") || upper.contains("BINARY") || upper == "BIT" || upper == "GEOMETRY" {
         ColKind::Binary
@@ -390,7 +390,7 @@ fn classify_mysql_col(type_name: &str) -> ColKind {
     }
 }
 
-fn classify_pg_col(type_name: &str) -> ColKind {
+pub(crate) fn classify_pg_col(type_name: &str) -> ColKind {
     match type_name.to_ascii_uppercase().as_str() {
         "BOOL" | "BOOLEAN" => ColKind::Bool,
         "INT8" | "BIGINT" | "BIGSERIAL" => ColKind::Int64,
@@ -411,7 +411,7 @@ fn classify_pg_col(type_name: &str) -> ColKind {
     }
 }
 
-fn classify_sqlite_col(type_name: &str) -> ColKind {
+pub(crate) fn classify_sqlite_col(type_name: &str) -> ColKind {
     let upper = type_name.to_ascii_uppercase();
     if upper.contains("INT") {
         ColKind::Int64
@@ -706,7 +706,7 @@ fn write_ansi_escaped_str(s: &str, strip_nul: bool, out: &mut String) {
     out.push('\'');
 }
 
-fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out: &mut String) {
+pub(crate) fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out: &mut String) {
     let raw = match row.try_get_raw(idx) {
         Ok(r) => r,
         Err(_) => {
@@ -812,7 +812,7 @@ fn write_pg_json_raw_or_fallback(
         .is_ok()
 }
 
-fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &mut String) {
+pub(crate) fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &mut String) {
     let raw = match row.try_get_raw(idx) {
         Ok(r) => r,
         Err(_) => {
@@ -890,7 +890,7 @@ fn write_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: ColKind, out: &m
     }
 }
 
-fn write_sqlite_cell(row: &sqlx::sqlite::SqliteRow, idx: usize, _kind: ColKind, out: &mut String) {
+pub(crate) fn write_sqlite_cell(row: &sqlx::sqlite::SqliteRow, idx: usize, _kind: ColKind, out: &mut String) {
     let raw = match row.try_get_raw(idx) {
         Ok(r) => r,
         Err(_) => {
@@ -924,7 +924,7 @@ fn write_sqlite_cell(row: &sqlx::sqlite::SqliteRow, idx: usize, _kind: ColKind, 
         }
         "TEXT" => {
             if let Ok(s) = row.try_get::<&str, _>(idx) {
-                write_ansi_escaped_str(s, false, out);
+                write_sqlite_text(s, out);
                 return;
             }
         }
@@ -936,11 +936,21 @@ fn write_sqlite_cell(row: &sqlx::sqlite::SqliteRow, idx: usize, _kind: ColKind, 
     } else if let Ok(v) = row.try_get::<f64, _>(idx) {
         write_f64(v, out);
     } else if let Ok(s) = row.try_get::<&str, _>(idx) {
-        write_ansi_escaped_str(s, false, out);
+        write_sqlite_text(s, out);
     } else if let Ok(bytes) = row.try_get::<&[u8], _>(idx) {
         write_hex_mysql_sqlite(bytes, out);
     } else {
         out.push_str("NULL");
+    }
+}
+
+fn write_sqlite_text(s: &str, out: &mut String) {
+    if s.as_bytes().contains(&0) {
+        out.push_str("CAST(");
+        write_hex_mysql_sqlite(s.as_bytes(), out);
+        out.push_str(" AS TEXT)");
+    } else {
+        write_ansi_escaped_str(s, false, out);
     }
 }
 
@@ -1485,7 +1495,7 @@ fn build_range_query_suffix(
     }
 }
 
-async fn await_with_stop<F, T>(
+pub(crate) async fn await_with_stop<F, T>(
     stop_signal: &Arc<AtomicU8>,
     timeout_dur: Duration,
     timeout_label: &str,
@@ -1830,7 +1840,7 @@ fn single_default_range() -> Vec<RangeCheckpoint> {
     }]
 }
 
-fn qualify_mysql_table(db_name: Option<&str>, table_name: &str) -> String {
+pub(crate) fn qualify_mysql_table(db_name: Option<&str>, table_name: &str) -> String {
     let q_tbl = SqlDialect::MySql.quote_ident(table_name);
     match db_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(db) => format!("{}.{}", SqlDialect::MySql.quote_ident(db), q_tbl),
@@ -1838,7 +1848,7 @@ fn qualify_mysql_table(db_name: Option<&str>, table_name: &str) -> String {
     }
 }
 
-async fn plan_mysql_pk_and_ranges(
+pub(crate) async fn plan_mysql_pk_and_ranges(
     pool: &sqlx::MySqlPool,
     db_name: Option<&str>,
     table_name: &str,

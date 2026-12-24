@@ -175,6 +175,58 @@ pub struct DbImportWindowContext {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct DbMigrateWindowContext {
+    pub window_key: String,
+    pub source_config: DbConnectionConfig,
+    pub source_active_db: Option<String>,
+    pub source_tables: Vec<DbTableMeta>,
+    pub available_connections: Vec<DbConnectionConfig>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DbMigrateJobInfo {
+    pub id: String,
+    pub window_key: String,
+    #[serde(default)]
+    pub run_epoch: u64,
+    #[serde(default)]
+    pub event_seq: u64,
+    pub source_name: String,
+    pub target_name: String,
+    pub engine: String,
+    pub source_db: String,
+    pub target_db: String,
+    pub phase: String,
+    pub current_object: String,
+    pub completed_objects: usize,
+    pub total_objects: usize,
+    pub migrated_rows: u64,
+    pub estimated_total_rows: u64,
+    pub bytes_streamed: u64,
+    pub elapsed_ms: u64,
+    pub rows_per_sec: u64,
+    pub percent: u8,
+    /// running | reconnecting | paused | completed | cancelled | error
+    pub status: String,
+    pub retry_attempt: u32,
+    pub max_retries: u32,
+    pub can_resume: bool,
+    pub message: String,
+    pub started_at_ms: u64,
+    pub object_logs: Vec<crate::dbms_migrate::DbMigrateObjectLog>,
+}
+
+#[derive(Clone)]
+struct StoredMigrateJob {
+    pub info: DbMigrateJobInfo,
+    pub source_config: DbConnectionConfig,
+    pub target_config: DbConnectionConfig,
+    pub request: crate::dbms_migrate::DbMigrateRequest,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct DbImportJobInfo {
     pub id: String,
     pub window_key: String,
@@ -276,6 +328,8 @@ pub struct DbmsManager {
     import_window_contexts: Arc<Mutex<HashMap<String, DbImportWindowContext>>>,
     import_jobs: Arc<Mutex<Vec<StoredImportJob>>>,
     import_window_limits: Arc<Mutex<HashMap<String, usize>>>,
+    migrate_window_contexts: Arc<Mutex<HashMap<String, DbMigrateWindowContext>>>,
+    migrate_jobs: Arc<Mutex<Vec<StoredMigrateJob>>>,
 }
 
 fn decimal_to_json_number_or_string(s: String) -> Value {
@@ -957,7 +1011,160 @@ impl DbmsManager {
             import_window_contexts: Arc::new(Mutex::new(HashMap::new())),
             import_jobs: Arc::new(Mutex::new(Vec::new())),
             import_window_limits: Arc::new(Mutex::new(HashMap::new())),
+            migrate_window_contexts: Arc::new(Mutex::new(HashMap::new())),
+            migrate_jobs: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn set_migrate_window_context(&self, key: String, ctx: DbMigrateWindowContext) {
+        self.migrate_window_contexts.lock().insert(key, ctx);
+    }
+
+    pub fn get_migrate_window_context(&self, key: &str) -> Option<DbMigrateWindowContext> {
+        self.migrate_window_contexts.lock().get(key).cloned()
+    }
+
+    pub fn upsert_migrate_job(
+        &self,
+        info: DbMigrateJobInfo,
+        source_config: DbConnectionConfig,
+        target_config: DbConnectionConfig,
+        request: crate::dbms_migrate::DbMigrateRequest,
+    ) {
+        let mut guard = self.migrate_jobs.lock();
+        if let Some(existing) = guard.iter_mut().find(|j| j.info.id == info.id) {
+            existing.info = info;
+            existing.source_config = source_config;
+            existing.target_config = target_config;
+            existing.request = request;
+        } else {
+            guard.push(StoredMigrateJob {
+                info,
+                source_config,
+                target_config,
+                request,
+            });
+        }
+    }
+
+    pub fn get_stored_migrate_job(
+        &self,
+        migrate_id: &str,
+    ) -> Option<(
+        DbMigrateJobInfo,
+        DbConnectionConfig,
+        DbConnectionConfig,
+        crate::dbms_migrate::DbMigrateRequest,
+    )> {
+        self.migrate_jobs
+            .lock()
+            .iter()
+            .find(|j| j.info.id == migrate_id)
+            .map(|j| {
+                (
+                    j.info.clone(),
+                    j.source_config.clone(),
+                    j.target_config.clone(),
+                    j.request.clone(),
+                )
+            })
+    }
+
+    pub fn update_migrate_job_from_event(
+        &self,
+        evt: &crate::dbms_migrate::DbMigrateProgressEvent,
+    ) {
+        let mut guard = self.migrate_jobs.lock();
+        if let Some(job) = guard.iter_mut().find(|j| j.info.id == evt.migrate_id) {
+            // Reject events from older run epochs or out-of-order sequences within the same epoch
+            if evt.run_epoch > 0 && job.info.run_epoch > 0 {
+                if evt.run_epoch < job.info.run_epoch {
+                    return;
+                }
+                if evt.run_epoch == job.info.run_epoch && evt.event_seq < job.info.event_seq {
+                    return;
+                }
+            }
+            let same_epoch = evt.run_epoch == 0 || job.info.run_epoch == 0 || evt.run_epoch == job.info.run_epoch;
+            if same_epoch {
+                let cur_terminal = matches!(
+                    job.info.status.as_str(),
+                    "completed" | "cancelled" | "error"
+                );
+                let next_terminal = matches!(
+                    evt.status.as_str(),
+                    "completed" | "cancelled" | "error"
+                );
+                if (cur_terminal && !next_terminal)
+                    || (job.info.status == "paused" && evt.status == "running")
+                {
+                    return;
+                }
+            }
+            if evt.run_epoch > 0 {
+                job.info.run_epoch = evt.run_epoch;
+            }
+            job.info.event_seq = evt.event_seq;
+            job.info.phase = evt.phase.clone();
+            job.info.current_object = evt.current_object.clone();
+            job.info.completed_objects = evt.completed_objects;
+            job.info.total_objects = evt.total_objects;
+            job.info.migrated_rows = evt.migrated_rows;
+            job.info.estimated_total_rows = evt.estimated_total_rows;
+            job.info.bytes_streamed = evt.bytes_streamed;
+            job.info.elapsed_ms = evt.elapsed_ms;
+            job.info.rows_per_sec = evt.rows_per_sec;
+            job.info.percent = evt.percent;
+            job.info.status = evt.status.clone();
+            job.info.retry_attempt = evt.retry_attempt;
+            job.info.max_retries = evt.max_retries;
+            job.info.can_resume = evt.can_resume;
+            job.info.message = evt.message.clone();
+            if let Some(ref log_item) = evt.object_log {
+                job.info.object_logs.push(log_item.clone());
+                if job.info.object_logs.len() > 500 {
+                    let excess = job.info.object_logs.len() - 500;
+                    job.info.object_logs.drain(0..excess);
+                }
+            }
+        }
+    }
+
+    pub fn list_migrate_jobs(&self) -> Vec<DbMigrateJobInfo> {
+        let mut list: Vec<DbMigrateJobInfo> = self
+            .migrate_jobs
+            .lock()
+            .iter()
+            .rev()
+            .map(|j| j.info.clone())
+            .collect();
+        list.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        list
+    }
+
+    pub fn remove_migrate_job(&self, migrate_id: &str) -> bool {
+        let mut guard = self.migrate_jobs.lock();
+        let before = guard.len();
+        guard.retain(|j| {
+            let keep = j.info.id != migrate_id
+                || matches!(j.info.status.as_str(), "running" | "reconnecting");
+            if !keep {
+                crate::dbms_migrate::clear_migration_resume_state(migrate_id);
+            }
+            keep
+        });
+        guard.len() < before
+    }
+
+    pub fn clear_finished_migrate_jobs(&self) {
+        let mut guard = self.migrate_jobs.lock();
+        guard.retain(|j| {
+            let keep = matches!(j.info.status.as_str(), "running" | "reconnecting" | "paused");
+            if !keep {
+                crate::dbms_migrate::clear_migration_resume_state(&j.info.id);
+            }
+            keep
+        });
     }
 
     pub fn set_import_window_context(&self, key: String, ctx: DbImportWindowContext) {

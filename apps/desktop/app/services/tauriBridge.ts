@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbImportRequest, DbImportProgressEvent, DbImportWindowContext, DbImportJobInfo, ScannedImportFile, CsvImportPreview, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
+import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbImportRequest, DbImportProgressEvent, DbImportWindowContext, DbImportJobInfo, ScannedImportFile, CsvImportPreview, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, DbMigrateObjectsSummary, DbMigrateRequest, DbMigrateWindowContext, DbMigrateProgressEvent, DbMigrateJobInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
 
 export const tauriBridge = {
   async getAppDataDir(): Promise<string> {
@@ -269,6 +269,84 @@ export const tauriBridge = {
   onDbmsDumpProgress(callback: (payload: DbDumpProgressEvent) => void): Promise<UnlistenFn> {
     return listen('dbms-dump-progress', (event) => {
       callback(event.payload as DbDumpProgressEvent);
+    });
+  },
+
+  async openDbMigrateWindow(
+    sourceConfig: DbConnectionConfig,
+    sourceActiveDb: string | undefined,
+    sourceTables: DbTableMeta[],
+    availableConnections: DbConnectionConfig[]
+  ): Promise<string> {
+    return await invoke('open_db_migrate_window', {
+      sourceConfig,
+      sourceActiveDb: sourceActiveDb || null,
+      sourceTables,
+      availableConnections,
+    });
+  },
+
+  async dbmsGetMigrateWindowContext(windowKey: string): Promise<DbMigrateWindowContext | null> {
+    return await invoke('dbms_get_migrate_window_context', { windowKey });
+  },
+
+  onDbmsMigrateWindowContext(
+    callback: (payload: DbMigrateWindowContext) => void
+  ): Promise<UnlistenFn> {
+    return listen('dbms-migrate-window-context', (event) => {
+      callback(event.payload as DbMigrateWindowContext);
+    });
+  },
+
+  async dbmsInspectMigrateObjects(
+    config: DbConnectionConfig,
+    dbName?: string | null
+  ): Promise<DbMigrateObjectsSummary> {
+    return await invoke('dbms_inspect_migrate_objects', {
+      config,
+      dbName: dbName || null,
+    });
+  },
+
+  async dbmsStartMigrate(
+    sourceConfig: DbConnectionConfig,
+    targetConfig: DbConnectionConfig,
+    request: DbMigrateRequest
+  ): Promise<DbMigrateJobInfo> {
+    return await invoke('dbms_start_migrate', {
+      sourceConfig,
+      targetConfig,
+      request,
+    });
+  },
+
+  async dbmsPauseMigrate(migrateId: string): Promise<boolean> {
+    return await invoke('dbms_pause_migrate', { migrateId });
+  },
+
+  async dbmsResumeMigrate(migrateId: string): Promise<DbMigrateJobInfo> {
+    return await invoke('dbms_resume_migrate', { migrateId });
+  },
+
+  async dbmsCancelMigrate(migrateId: string): Promise<boolean> {
+    return await invoke('dbms_cancel_migrate', { migrateId });
+  },
+
+  async dbmsListMigrateJobs(): Promise<DbMigrateJobInfo[]> {
+    return await invoke('dbms_list_migrate_jobs');
+  },
+
+  async dbmsRemoveMigrateJob(migrateId: string): Promise<boolean> {
+    return await invoke('dbms_remove_migrate_job', { migrateId });
+  },
+
+  async dbmsClearFinishedMigrateJobs(): Promise<void> {
+    return await invoke('dbms_clear_finished_migrate_jobs');
+  },
+
+  onDbmsMigrateProgress(callback: (payload: DbMigrateProgressEvent) => void): Promise<UnlistenFn> {
+    return listen('dbms-migrate-progress', (event) => {
+      callback(event.payload as DbMigrateProgressEvent);
     });
   },
 

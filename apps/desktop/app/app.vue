@@ -31,6 +31,12 @@
     <AppDialog />
   </div>
 
+  <!-- Dedicated Database Migration Window View (Rendered when url query has window=dbmigrate) -->
+  <div v-else-if="isDbMigrateWindow" class="h-screen w-screen overflow-hidden">
+    <DatabaseMigrateWindow :window-key="dbMigrateWindowKey" />
+    <AppDialog />
+  </div>
+
   <div v-else class="h-screen w-screen flex flex-col bg-boba-950 text-slate-100 overflow-hidden select-none">
     <!-- Top Global App Bar -->
     <header
@@ -573,6 +579,7 @@ import Sidebar from './components/Sidebar.vue';
 import ServerInstallerModal from './components/ServerInstallerModal.vue';
 import DatabaseDumpWindow from './components/DatabaseDumpWindow.vue';
 import DatabaseImportWindow from './components/DatabaseImportWindow.vue';
+import DatabaseMigrateWindow from './components/DatabaseMigrateWindow.vue';
 
 // Check if this window was opened as dedicated window
 const isMonitoringWindow = ref(false);
@@ -588,6 +595,9 @@ const dbDumpWindowKey = ref('');
 
 const isDbImportWindow = ref(false);
 const dbImportWindowKey = ref('');
+
+const isDbMigrateWindow = ref(false);
+const dbMigrateWindowKey = ref('');
 
 if (typeof window !== 'undefined') {
   const urlParams = new URLSearchParams(window.location.search);
@@ -605,6 +615,9 @@ if (typeof window !== 'undefined') {
   } else if (urlParams.get('window') === 'dbimport' || window.location.hash.includes('dbimport')) {
     isDbImportWindow.value = true;
     dbImportWindowKey.value = urlParams.get('key') || '';
+  } else if (urlParams.get('window') === 'dbmigrate' || window.location.hash.includes('dbmigrate')) {
+    isDbMigrateWindow.value = true;
+    dbMigrateWindowKey.value = urlParams.get('key') || '';
   }
 }
 import TerminalTab from './components/TerminalTab.vue';

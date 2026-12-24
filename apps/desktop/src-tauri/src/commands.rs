@@ -3378,6 +3378,414 @@ pub fn dbms_inspect_dump_checkpoint(
     Ok(crate::dbms_dump::inspect_checkpoint_on_disk(&output_path))
 }
 
+// --- Direct Database Migration (Server A -> Server B) ---
+
+fn spawn_migrate_job(
+    app: AppHandle,
+    dbms_manager: Arc<DbmsManager>,
+    ssh_manager: Arc<SshManager>,
+    current_vault: Arc<Mutex<VaultData>>,
+    source_config: crate::dbms::DbConnectionConfig,
+    target_config: crate::dbms::DbConnectionConfig,
+    request: crate::dbms_migrate::DbMigrateRequest,
+    epoch: u64,
+    stop_signal: Arc<std::sync::atomic::AtomicU8>,
+) {
+    use tauri::Emitter;
+    let src_app = app.clone();
+    let src_ssh = ssh_manager.clone();
+    let src_vault = current_vault.clone();
+    let src_raw = source_config.clone();
+    let source_resolver: crate::dbms_dump::ConfigResolver = Arc::new(move |force_reconnect| {
+        let a = src_app.clone();
+        let s = src_ssh.clone();
+        let v = src_vault.clone();
+        let c = src_raw.clone();
+        Box::pin(async move {
+            resolve_db_config_with_tunnel_shared(&a, &s, &v, c, force_reconnect).await
+        })
+    });
+
+    let tgt_app = app.clone();
+    let tgt_ssh = ssh_manager;
+    let tgt_vault = current_vault;
+    let tgt_raw = target_config.clone();
+    let target_resolver: crate::dbms_dump::ConfigResolver = Arc::new(move |force_reconnect| {
+        let a = tgt_app.clone();
+        let s = tgt_ssh.clone();
+        let v = tgt_vault.clone();
+        let c = tgt_raw.clone();
+        Box::pin(async move {
+            resolve_db_config_with_tunnel_shared(&a, &s, &v, c, force_reconnect).await
+        })
+    });
+
+    let app_evt = app.clone();
+    let mgr_evt = dbms_manager.clone();
+    let cb: crate::dbms_migrate::MigrateProgressCallback = Arc::new(move |evt| {
+        mgr_evt.update_migrate_job_from_event(&evt);
+        let _ = app_evt.emit("dbms-migrate-progress", evt);
+    });
+
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::dbms_migrate::run_migration_registered(
+            epoch,
+            stop_signal,
+            source_resolver,
+            target_resolver,
+            request,
+            Some(cb),
+        )
+        .await;
+    });
+}
+
+#[tauri::command]
+pub async fn open_db_migrate_window(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    source_config: crate::dbms::DbConnectionConfig,
+    source_active_db: Option<String>,
+    source_tables: Vec<crate::dbms::DbTableMeta>,
+    available_connections: Vec<crate::dbms::DbConnectionConfig>,
+) -> Result<String, String> {
+    use tauri::Emitter;
+
+    let db_part = source_active_db
+        .as_deref()
+        .or(source_config.database.as_deref())
+        .or(source_config.sqlite_path.as_deref())
+        .unwrap_or("default")
+        .to_string();
+    let raw_key = format!("{}_{}", source_config.id, db_part);
+    let sanitized: String = raw_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    use sha2::Digest;
+    let hash_hex = hex::encode(sha2::Sha256::digest(raw_key.as_bytes()));
+    let safe_key = format!("{}_{}", sanitized, &hash_hex[..10]);
+    let win_label = format!("dbmigrate-{}", safe_key);
+
+    let ctx = crate::dbms::DbMigrateWindowContext {
+        window_key: safe_key.clone(),
+        source_config: source_config.clone(),
+        source_active_db,
+        source_tables,
+        available_connections,
+    };
+    state
+        .dbms_manager
+        .set_migrate_window_context(safe_key.clone(), ctx.clone());
+
+    if let Some(existing_win) = app_handle.get_webview_window(&win_label) {
+        let _ = app_handle.emit_to(&win_label, "dbms-migrate-window-context", &ctx);
+        let _ = existing_win.unminimize();
+        let _ = existing_win.set_focus();
+        return Ok(safe_key);
+    }
+
+    let url_str = format!("index.html?window=dbmigrate&key={}", safe_key);
+    let win_title = format!("BOBA Database Migration - {} ({})", source_config.name, db_part);
+
+    tauri::WebviewWindowBuilder::new(
+        &app_handle,
+        &win_label,
+        tauri::WebviewUrl::App(url_str.into()),
+    )
+    .title(win_title)
+    .inner_size(1140.0, 760.0)
+    .min_inner_size(860.0, 600.0)
+    .maximized(true)
+    .resizable(true)
+    .decorations(false)
+    .shadow(true)
+    .build()
+    .map_err(|e| format!("Gagal membuka window Database Migration: {}", e))?;
+
+    Ok(safe_key)
+}
+
+#[tauri::command]
+pub fn dbms_get_migrate_window_context(
+    state: State<'_, AppState>,
+    window_key: String,
+) -> Result<Option<crate::dbms::DbMigrateWindowContext>, String> {
+    Ok(state.dbms_manager.get_migrate_window_context(&window_key))
+}
+
+#[tauri::command]
+pub async fn dbms_inspect_migrate_objects(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: crate::dbms::DbConnectionConfig,
+    db_name: Option<String>,
+) -> Result<crate::dbms_migrate::DbMigrateObjectsSummary, String> {
+    let resolved = resolve_db_config_with_tunnel_shared(
+        &app,
+        &state.ssh_manager,
+        &state.current_vault,
+        config,
+        false,
+    )
+    .await?;
+    crate::dbms_migrate::inspect_migrate_objects(&resolved, db_name.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn dbms_start_migrate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_config: crate::dbms::DbConnectionConfig,
+    target_config: crate::dbms::DbConnectionConfig,
+    mut request: crate::dbms_migrate::DbMigrateRequest,
+) -> Result<crate::dbms::DbMigrateJobInfo, String> {
+    use tauri::Emitter;
+    crate::dbms_migrate::validate_same_engine_and_target(
+        &source_config,
+        request.source_db.as_deref(),
+        &target_config,
+        request.target_db.as_deref(),
+    )?;
+    if request.migrate_id.trim().is_empty() {
+        request.migrate_id = format!(
+            "mig_{}_{}",
+            chrono::Utc::now().timestamp_millis(),
+            &uuid::Uuid::new_v4().to_string()[..8]
+        );
+    }
+    request.resume = Some(false);
+    let (epoch, stop_signal) = crate::dbms_migrate::register_migration(&request.migrate_id)?;
+
+    let want_structure = request.data_mode != "data_only";
+    let total_objects = request.tables.len()
+        + if want_structure {
+            request.routines.len()
+                + request.views.len()
+                + request.triggers.len()
+                + request.events.len()
+        } else {
+            0
+        };
+    let estimated_total_rows: u64 = if request.data_mode != "structure_only" {
+        request
+            .tables
+            .iter()
+            .filter_map(|t| request.table_row_hints.get(t).copied())
+            .filter(|v| *v > 0)
+            .map(|v| v as u64)
+            .sum()
+    } else {
+        0
+    };
+
+    let source_db_label = request
+        .source_db
+        .clone()
+        .or_else(|| source_config.database.clone())
+        .or_else(|| source_config.sqlite_path.clone())
+        .unwrap_or_default();
+    let target_db_label = request
+        .target_db
+        .clone()
+        .or_else(|| target_config.database.clone())
+        .or_else(|| target_config.sqlite_path.clone())
+        .unwrap_or_default();
+
+    let info = crate::dbms::DbMigrateJobInfo {
+        id: request.migrate_id.clone(),
+        window_key: request.window_key.clone(),
+        run_epoch: epoch,
+        event_seq: 0,
+        source_name: source_config.name.clone(),
+        target_name: target_config.name.clone(),
+        engine: source_config.engine.clone(),
+        source_db: source_db_label,
+        target_db: target_db_label,
+        phase: "prepare".to_string(),
+        current_object: String::new(),
+        completed_objects: 0,
+        total_objects,
+        migrated_rows: 0,
+        estimated_total_rows,
+        bytes_streamed: 0,
+        elapsed_ms: 0,
+        rows_per_sec: 0,
+        percent: 0,
+        status: "running".to_string(),
+        retry_attempt: 0,
+        max_retries: 3,
+        can_resume: false,
+        message: "Memulai migrasi database...".to_string(),
+        started_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+        object_logs: Vec::new(),
+    };
+    state.dbms_manager.upsert_migrate_job(
+        info.clone(),
+        source_config.clone(),
+        target_config.clone(),
+        request.clone(),
+    );
+    let _ = app.emit(
+        "dbms-migrate-progress",
+        crate::dbms_migrate::DbMigrateProgressEvent {
+            migrate_id: info.id.clone(),
+            window_key: info.window_key.clone(),
+            run_epoch: epoch,
+            event_seq: 0,
+            phase: info.phase.clone(),
+            current_object: String::new(),
+            completed_objects: 0,
+            total_objects,
+            migrated_rows: 0,
+            estimated_total_rows,
+            bytes_streamed: 0,
+            elapsed_ms: 0,
+            rows_per_sec: 0,
+            percent: 0,
+            status: "running".to_string(),
+            retry_attempt: 0,
+            max_retries: 3,
+            can_resume: false,
+            message: info.message.clone(),
+            object_log: None,
+        },
+    );
+
+    spawn_migrate_job(
+        app,
+        state.dbms_manager.clone(),
+        state.ssh_manager.clone(),
+        state.current_vault.clone(),
+        source_config,
+        target_config,
+        request,
+        epoch,
+        stop_signal,
+    );
+
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn dbms_pause_migrate(
+    state: State<'_, AppState>,
+    migrate_id: String,
+) -> Result<bool, String> {
+    let _ = state;
+    Ok(crate::dbms_migrate::stop_migration(&migrate_id, false))
+}
+
+#[tauri::command]
+pub fn dbms_cancel_migrate(
+    state: State<'_, AppState>,
+    migrate_id: String,
+) -> Result<bool, String> {
+    let _ = state;
+    Ok(crate::dbms_migrate::stop_migration(&migrate_id, true))
+}
+
+#[tauri::command]
+pub async fn dbms_resume_migrate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    migrate_id: String,
+) -> Result<crate::dbms::DbMigrateJobInfo, String> {
+    use tauri::Emitter;
+    let Some((mut info, src_cfg, tgt_cfg, mut req)) =
+        state.dbms_manager.get_stored_migrate_job(&migrate_id)
+    else {
+        return Err("Job migrasi tidak ditemukan.".to_string());
+    };
+    if !matches!(info.status.as_str(), "paused" | "error") || !info.can_resume {
+        return Err("Job migrasi ini tidak dalam status yang dapat dilanjutkan.".to_string());
+    }
+    if !crate::dbms_migrate::has_migration_resume_state(&migrate_id) {
+        return Err("State resume untuk job migrasi ini sudah tidak tersedia.".to_string());
+    }
+    crate::dbms_migrate::validate_same_engine_and_target(
+        &src_cfg,
+        req.source_db.as_deref(),
+        &tgt_cfg,
+        req.target_db.as_deref(),
+    )?;
+    let (epoch, stop_signal) = crate::dbms_migrate::register_migration(&migrate_id)?;
+    req.resume = Some(true);
+    info.run_epoch = epoch;
+    info.event_seq = 0;
+    info.status = "running".to_string();
+    info.can_resume = false;
+    info.message = "Melanjutkan migrasi...".to_string();
+    state
+        .dbms_manager
+        .upsert_migrate_job(info.clone(), src_cfg.clone(), tgt_cfg.clone(), req.clone());
+    let _ = app.emit(
+        "dbms-migrate-progress",
+        crate::dbms_migrate::DbMigrateProgressEvent {
+            migrate_id: info.id.clone(),
+            window_key: info.window_key.clone(),
+            run_epoch: epoch,
+            event_seq: 0,
+            phase: "prepare".to_string(),
+            current_object: String::new(),
+            completed_objects: info.completed_objects,
+            total_objects: info.total_objects,
+            migrated_rows: info.migrated_rows,
+            estimated_total_rows: info.estimated_total_rows,
+            bytes_streamed: info.bytes_streamed,
+            elapsed_ms: info.elapsed_ms,
+            rows_per_sec: info.rows_per_sec,
+            percent: info.percent,
+            status: "running".to_string(),
+            retry_attempt: 0,
+            max_retries: info.max_retries,
+            can_resume: false,
+            message: info.message.clone(),
+            object_log: None,
+        },
+    );
+    spawn_migrate_job(
+        app,
+        state.dbms_manager.clone(),
+        state.ssh_manager.clone(),
+        state.current_vault.clone(),
+        src_cfg,
+        tgt_cfg,
+        req,
+        epoch,
+        stop_signal,
+    );
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn dbms_list_migrate_jobs(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::dbms::DbMigrateJobInfo>, String> {
+    Ok(state.dbms_manager.list_migrate_jobs())
+}
+
+#[tauri::command]
+pub fn dbms_remove_migrate_job(
+    state: State<'_, AppState>,
+    migrate_id: String,
+) -> Result<bool, String> {
+    Ok(state.dbms_manager.remove_migrate_job(&migrate_id))
+}
+
+#[tauri::command]
+pub fn dbms_clear_finished_migrate_jobs(state: State<'_, AppState>) -> Result<(), String> {
+    state.dbms_manager.clear_finished_migrate_jobs();
+    Ok(())
+}
+
 // --- Local AI Provider Auto-Discovery ---
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
