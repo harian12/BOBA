@@ -119,6 +119,15 @@
             <Icon icon="lucide:heart-pulse" class="w-3.5 h-3.5 text-sky-400 shrink-0" />
             <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">Health</span>
           </button>
+          <button
+            @click="openErdTab"
+            :disabled="!schemaOverview?.tables || schemaOverview.tables.length === 0"
+            title="Interactive ERD Diagram (Relasi Antar Tabel Database)"
+            class="min-w-0 py-1 px-0.5 flex flex-col items-center justify-center bg-boba-950 hover:bg-boba-800 border border-boba-800 hover:border-cyan-500/60 disabled:opacity-40 disabled:cursor-not-allowed rounded text-slate-300 hover:text-cyan-300 transition"
+          >
+            <Icon icon="lucide:network" class="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span class="text-[9px] text-slate-400 font-sans mt-0.5 truncate max-w-full">ERD</span>
+          </button>
         </div>
 
         <!-- Database/Schema Selector Dropdown & Create Database -->
@@ -288,11 +297,16 @@
                 ? 'bg-[#121724] text-sky-300 border-t-sky-500 font-bold'
                 : 'text-slate-400 hover:bg-boba-850 hover:text-slate-200 border-t-transparent'
             ]"
-            :title="`${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
-            :data-tip="`${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
+            :title="qTab.isErd ? `Interactive ERD Diagram • ${activeDatabase || 'Database'}` : `${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
+            :data-tip="qTab.isErd ? `Interactive ERD Diagram • ${activeDatabase || 'Database'}` : `${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
           >
             <Icon
-              v-if="isTabExecuting(qTab.id)"
+              v-if="qTab.isErd"
+              icon="lucide:network"
+              class="w-3 h-3 text-cyan-400 shrink-0"
+            />
+            <Icon
+              v-else-if="isTabExecuting(qTab.id)"
               icon="lucide:loader-2"
               :class="[
                 'w-3 h-3 animate-spin shrink-0',
@@ -321,7 +335,7 @@
 
             <button
               @click.stop="closeQueryTab(qTab.id)"
-              title="Tutup tab query ini (Ctrl+W)"
+              :title="qTab.isErd ? 'Tutup tab ERD ini (Ctrl+W)' : 'Tutup tab ini (Ctrl+W)'"
               class="text-[10px] text-slate-500 hover:text-rose-400 rounded transition ml-1 shrink-0 opacity-0 group-hover:opacity-100 hover:bg-boba-800 p-0.5"
             >
               ✕
@@ -338,7 +352,7 @@
         </div>
 
         <!-- Toggle SQL Query Editor Button -->
-        <div class="flex items-center space-x-1 ml-2 shrink-0 pr-1">
+        <div v-if="!isActiveErdTab" class="flex items-center space-x-1 ml-2 shrink-0 pr-1">
           <button
             @click="showQueryEditor = !showQueryEditor"
             :class="[
@@ -354,6 +368,16 @@
         </div>
       </div>
 
+      <!-- Dedicated Full-Pane Database ERD Diagram Tab -->
+      <div v-if="isActiveErdTab" class="flex-1 min-h-0 flex overflow-hidden">
+        <ErdDiagramView
+          :db-config="tab.dbConnection"
+          :active-db="activeDatabase"
+          :tables="schemaOverview?.tables || []"
+        />
+      </div>
+
+      <template v-else>
       <!-- Top Section: SQL Query Editor & AI Copilot Bar (Toggled per Tab) -->
       <div v-if="showQueryEditor" class="border-b border-boba-800 flex flex-col shrink-0 bg-[#0e121d] animate-in fade-in duration-100">
         <!-- Query Control Toolbar -->
@@ -605,12 +629,13 @@
               <span>DDL Script</span>
             </button>
             <button
-              v-if="schemaOverview?.tables && schemaOverview.tables.length > 0"
+              v-if="activeQueryTab?.tableName"
               @click="activeViewTab = 'erd'"
               :class="['px-2.5 py-1 rounded text-xs font-medium transition flex items-center space-x-1.5', activeViewTab === 'erd' ? 'bg-sky-950 border border-sky-600/60 text-sky-200' : 'text-slate-400 hover:bg-boba-800 hover:text-slate-200']"
+              title="Tampilkan diagram relasi foreign key untuk tabel ini saja"
             >
               <Icon icon="lucide:network" class="w-3.5 h-3.5" />
-              <span>ERD Diagram</span>
+              <span>ERD Relasi</span>
             </button>
 
             <!-- Instant Live Data Filter Search Box -->
@@ -1606,15 +1631,17 @@
           </div>
         </div>
 
-        <!-- VIEW 4: Entity Relationship Diagram (ERD) -->
-        <div v-else-if="activeViewTab === 'erd'" class="flex-1 flex overflow-hidden">
+        <!-- VIEW 4: Scoped Entity Relationship Diagram (Only for table tabs) -->
+        <div v-else-if="activeViewTab === 'erd' && activeQueryTab?.tableName" class="flex-1 min-h-0 flex overflow-hidden">
           <ErdDiagramView
             :db-config="tab.dbConnection"
             :active-db="activeDatabase"
             :tables="schemaOverview?.tables || []"
+            :focus-table-name="activeQueryTab.tableName"
           />
         </div>
       </div>
+      </template>
     </div>
 
     <!-- Fitur 4: EXPLAIN & Optimizer Modal -->
@@ -3306,7 +3333,7 @@ const vFocus = {
 };
 
 function startRenameTab(qTab: SubQueryTab) {
-  if (qTab.tableName) return;
+  if (qTab.tableName || qTab.isErd) return;
   editingTabId.value = qTab.id;
   editingTabTitle.value = qTab.title;
 }
@@ -3455,6 +3482,7 @@ interface SubQueryTab {
   id: string;
   title: string;
   tableName?: string;
+  isErd?: boolean;
   savedSnippetId?: string;
   text: string;
   showQueryEditor: boolean;
@@ -3528,6 +3556,8 @@ const activeQueryTabId = ref<string>('qtab_1');
 const activeQueryTab = computed(() => {
   return queryTabs.value.find(t => t.id === activeQueryTabId.value) ?? queryTabs.value[0]!;
 });
+
+const isActiveErdTab = computed(() => Boolean(activeQueryTab.value?.isErd));
 
 const showQueryEditor = computed({
   get: () => activeQueryTab.value?.showQueryEditor ?? true,
@@ -4108,7 +4138,7 @@ const totalTableRows = computed({
 
 const activeViewTab = computed({
   get: () => activeQueryTab.value?.activeViewTab || 'data',
-  set: (val: 'data' | 'structure' | 'ddl') => {
+  set: (val: 'data' | 'structure' | 'ddl' | 'erd') => {
     if (activeQueryTab.value) activeQueryTab.value.activeViewTab = val;
   },
 });
@@ -4256,11 +4286,25 @@ function selectQueryTab(qTab: SubQueryTab) {
 
 let isConfirmingCloseTab = false;
 
+function openErdTab() {
+  if (!schemaOverview.value?.tables || schemaOverview.value.tables.length === 0) return;
+  const existing = queryTabs.value.find(t => t.isErd);
+  if (existing) {
+    selectQueryTab(existing);
+    return;
+  }
+  const newId = `qtab_erd_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`;
+  const erdTab = createDefaultTab(newId, 'ERD Diagram', '', undefined, null, false);
+  erdTab.isErd = true;
+  queryTabs.value.push(erdTab);
+  selectQueryTab(erdTab);
+}
+
 async function closeQueryTab(id: string) {
   const targetTab = queryTabs.value.find(t => t.id === id);
   if (!targetTab) return;
 
-  if (!targetTab.tableName) {
+  if (!targetTab.tableName && !targetTab.isErd) {
     if (isConfirmingCloseTab || dialogStore.isOpen) return;
     isConfirmingCloseTab = true;
     try {
@@ -5471,7 +5515,7 @@ function handleSelectTable(tbl: DbTableMeta) {
       });
 
   // Cek apakah tab untuk tabel ini sudah terbuka
-  const existingTab = queryTabs.value.find(t => t.tableName === tbl.name || t.title === tbl.name);
+  const existingTab = queryTabs.value.find(t => !t.isErd && (t.tableName === tbl.name || t.title === tbl.name));
   let targetTab: SubQueryTab;
   if (existingTab) {
     restoredPendingLoadTabIds.delete(existingTab.id);
@@ -5491,7 +5535,7 @@ function handleSelectTable(tbl: DbTableMeta) {
   } else {
     // Jika tab tunggal saat ini masih berupa tab default kosong "SQL 1", gunakan & beri nama tabel (dan hide query editor)
     const firstTab = queryTabs.value[0];
-    if (queryTabs.value.length === 1 && firstTab?.title === 'SQL 1' && !firstTab.text.trim() && firstTab.queryResults.length === 0) {
+    if (queryTabs.value.length === 1 && !firstTab?.isErd && firstTab?.title === 'SQL 1' && !firstTab.text.trim() && firstTab.queryResults.length === 0) {
       firstTab.title = tbl.name;
       firstTab.tableName = tbl.name;
       firstTab.text = generatedSql;
@@ -5524,9 +5568,9 @@ async function refreshData() {
     return;
   }
 
-  if (activeViewTab.value === 'erd') {
+  if (isActiveErdTab.value || activeViewTab.value === 'erd') {
     await loadSchemaOverview();
-    dialogStore.showToast('Diagram ERD dimuat ulang', 'info', 1500);
+    dialogStore.showToast(isActiveErdTab.value ? 'Diagram ERD dimuat ulang' : 'Relasi ERD tabel dimuat ulang', 'info', 1500);
     return;
   }
 
@@ -7386,6 +7430,7 @@ function handleWindowKeyDown(e: KeyboardEvent) {
     !e.shiftKey &&
     !e.altKey &&
     (e.key === 's' || e.key === 'S') &&
+    !isActiveErdTab.value &&
     showQueryEditor.value &&
     !editingCell.value &&
     !isEditableElementFocused() &&
@@ -7412,6 +7457,7 @@ function handleWindowKeyDown(e: KeyboardEvent) {
     !e.shiftKey &&
     !e.altKey &&
     (e.key === 'c' || e.key === 'C') &&
+    !isActiveErdTab.value &&
     activeViewTab.value === 'data' &&
     selectedGridCell.value &&
     !editingCell.value &&
@@ -7453,6 +7499,7 @@ function isQueryWorkspacePristine(): boolean {
     queryTabs.value[0]?.id === 'qtab_1' &&
     !queryTabs.value[0]?.text.trim() &&
     !queryTabs.value[0]?.tableName &&
+    !queryTabs.value[0]?.isErd &&
     queryTabs.value[0]?.queryResults.length === 0 &&
     activeQueryTabId.value === 'qtab_1'
   );
@@ -7481,6 +7528,7 @@ function applyPersistedWorkspace(saved: PersistedDbmsWorkspace | null) {
     t.currentPage = savedTab.currentPage;
     t.pageSize = savedTab.pageSize;
     t.activeViewTab = savedTab.activeViewTab;
+    t.isErd = savedTab.isErd;
     t.savedSnippetId = savedTab.savedSnippetId;
     t.filterState = {
       active: savedTab.filterState.active,
@@ -7505,6 +7553,7 @@ function buildCurrentWorkspaceSnapshot() {
       id: t.id,
       title: t.title,
       tableName: t.tableName,
+      isErd: t.isErd,
       savedSnippetId: t.savedSnippetId,
       text: t.text,
       showQueryEditor: t.showQueryEditor,
@@ -7696,6 +7745,7 @@ watch(
       id: t.id,
       title: t.title,
       tableName: t.tableName,
+      isErd: t.isErd,
       savedSnippetId: t.savedSnippetId,
       text: t.text,
       showQueryEditor: t.showQueryEditor,

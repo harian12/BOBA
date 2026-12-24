@@ -38,6 +38,7 @@ export interface PersistedDbmsTab {
   id: string;
   title: string;
   tableName?: string;
+  isErd?: boolean;
   savedSnippetId?: string;
   text: string;
   showQueryEditor: boolean;
@@ -175,10 +176,11 @@ function normalizeTab(raw: unknown, usedIds: Set<string>, index: number): Persis
   usedIds.add(id);
 
   const tableName = typeof obj.tableName === 'string' && obj.tableName.trim() ? obj.tableName : undefined;
+  const isErd = obj.isErd === true && !tableName;
   const savedSnippetId = typeof obj.savedSnippetId === 'string' && obj.savedSnippetId.trim() ? obj.savedSnippetId.trim() : undefined;
-  const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title : tableName || `SQL ${index + 1}`;
+  const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title : isErd ? 'ERD Diagram' : tableName || `SQL ${index + 1}`;
   const text = typeof obj.text === 'string' ? obj.text : '';
-  const showQueryEditor = typeof obj.showQueryEditor === 'boolean' ? obj.showQueryEditor : !tableName;
+  const showQueryEditor = isErd ? false : typeof obj.showQueryEditor === 'boolean' ? obj.showQueryEditor : !tableName;
   const rawPage = Number(obj.currentPage);
   const currentPage = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
   const rawPageSize = Number(obj.pageSize);
@@ -186,13 +188,16 @@ function normalizeTab(raw: unknown, usedIds: Set<string>, index: number): Persis
     Number.isInteger(rawPageSize) && rawPageSize >= 1 && rawPageSize <= MAX_PAGE_SIZE
       ? rawPageSize
       : 100;
+  // Only table tabs may persist activeViewTab: 'erd' (scoped per-table relations).
   const rawView = obj.activeViewTab as PersistedDbmsViewTab;
-  const activeViewTab: PersistedDbmsViewTab = VALID_VIEW_TABS.has(rawView) ? rawView : 'data';
+  const activeViewTab: PersistedDbmsViewTab =
+    VALID_VIEW_TABS.has(rawView) && (rawView !== 'erd' || Boolean(tableName)) ? rawView : 'data';
 
   return {
     id,
     title,
     tableName,
+    ...(isErd ? { isErd: true } : {}),
     ...(savedSnippetId ? { savedSnippetId } : {}),
     text,
     showQueryEditor,
@@ -211,6 +216,7 @@ export function buildPersistedDbmsWorkspace(input: {
     id: string;
     title: string;
     tableName?: string;
+    isErd?: boolean;
     savedSnippetId?: string;
     text: string;
     showQueryEditor: boolean;

@@ -4,8 +4,10 @@
     <div class="h-9 px-3 bg-[#0f1420] border-b border-boba-800 flex items-center justify-between text-xs shrink-0 font-mono">
       <div class="flex items-center space-x-2">
         <Icon icon="lucide:network" class="w-4 h-4 text-sky-400" />
-        <span class="font-bold text-slate-200">Interactive ERD Diagram</span>
-        <span class="text-[11px] text-slate-500">({{ filteredTables.length }} Tabel, {{ computedLines.length }}<template v-if="lineResult.unresolved.length > 0">/{{ foreignKeys.length }}</template> Relasi FK)</span>
+        <span class="font-bold text-slate-200">
+          {{ isFocusedMode ? `Relasi Tabel: ${focusTableName}` : 'Interactive ERD Diagram' }}
+        </span>
+        <span class="text-[11px] text-slate-500">({{ filteredTables.length }} Tabel, {{ computedLines.length }}<template v-if="lineResult.unresolved.length > 0">/{{ scopedForeignKeys.length }}</template> Relasi FK)</span>
       </div>
 
       <div class="flex items-center space-x-2">
@@ -80,17 +82,17 @@
         </button>
 
         <!-- Search with Quick Jump / Auto-Focus -->
-        <div class="relative flex items-center">
+        <div v-if="!isFocusedMode || scopedTables.length > 3" class="relative flex items-center">
           <input
             v-model="searchQuery"
             @keydown.enter="handleSearchEnter"
-            list="erd-tables-datalist"
+            :list="`${uid}-tables-datalist`"
             type="text"
             placeholder="Cari & Lompat ke tabel..."
             class="bg-boba-950 border border-boba-700 focus:border-sky-500 rounded px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none w-48 font-mono"
           />
-          <datalist id="erd-tables-datalist">
-            <option v-for="t in tables" :key="t.name" :value="t.name" />
+          <datalist :id="`${uid}-tables-datalist`">
+            <option v-for="t in scopedTables" :key="t.name" :value="t.name" />
           </datalist>
         </div>
 
@@ -191,11 +193,16 @@
         </div>
 
         <div
-          v-else-if="foreignKeys.length === 0"
+          v-else-if="scopedForeignKeys.length === 0"
           class="absolute top-12 left-0 right-0 px-8 text-center text-slate-500 text-xs font-mono"
         >
-          Tidak ada relasi foreign key pada database {{ activeDb || '(default)' }} — relasi akan
-          muncul otomatis begitu skema selesai dimuat.
+          <template v-if="isFocusedMode">
+            Tabel <strong class="text-slate-300">{{ focusTableName }}</strong> tidak memiliki relasi foreign key (masuk maupun keluar).
+          </template>
+          <template v-else>
+            Tidak ada relasi foreign key pada database {{ activeDb || '(default)' }} — relasi akan
+            muncul otomatis begitu skema selesai dimuat.
+          </template>
         </div>
 
         <!-- Draggable Floating Entity Table Cards -->
@@ -216,7 +223,9 @@
               draggingTableKey === tableKey(tbl) ? 'ring-2 ring-sky-400 shadow-sky-500/30' : '',
               isTableHighlighted(tbl.name)
                 ? 'border-emerald-400 ring-2 ring-emerald-500/60 shadow-emerald-500/20'
-                : 'border-boba-700 hover:border-sky-500/80 hover:shadow-sky-500/10'
+                : isFocusedTableCard(tbl.name)
+                  ? 'border-cyan-500/80 ring-1 ring-cyan-500/40 shadow-cyan-500/15'
+                  : 'border-boba-700 hover:border-sky-500/80 hover:shadow-sky-500/10'
             ]"
           >
             <!-- Draggable Table Header -->
@@ -226,9 +235,12 @@
               title="Tahan dan geser (Drag) untuk memindahkan posisi tabel ini"
             >
               <div class="flex items-center space-x-2 truncate mr-2 pointer-events-none">
-                <Icon icon="lucide:table" class="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <Icon icon="lucide:table" :class="['w-3.5 h-3.5 shrink-0', isFocusedTableCard(tbl.name) ? 'text-cyan-400' : 'text-sky-400']" />
                 <span class="font-bold text-xs text-sky-200 font-mono truncate">{{ tbl.name }}</span>
-                <span v-if="tbl.schema" class="text-[9px] text-slate-600 font-mono shrink-0">{{ tbl.schema }}</span>
+                <span v-if="isFocusedTableCard(tbl.name)" class="text-[9px] px-1 py-0.2 bg-cyan-950/90 border border-cyan-600/60 text-cyan-300 rounded font-sans font-semibold shrink-0">
+                  Aktif
+                </span>
+                <span v-else-if="tbl.schema" class="text-[9px] text-slate-600 font-mono shrink-0">{{ tbl.schema }}</span>
               </div>
               <span class="text-[9px] px-1.5 py-0.5 bg-boba-950 text-slate-400 rounded font-mono shrink-0 pointer-events-none border border-boba-800">
                 {{ tbl.columns.length }} cols
@@ -325,7 +337,15 @@ const props = defineProps<{
   dbConfig?: DbConnectionConfig | null;
   activeDb?: string;
   tables: DbTableMeta[];
+  focusTableName?: string;
 }>();
+
+const isFocusedMode = computed(() => Boolean(props.focusTableName?.trim()));
+const focusTableLower = computed(() => (props.focusTableName || '').trim().toLowerCase());
+
+function isFocusedTableCard(tableName: string): boolean {
+  return isFocusedMode.value && tableName.toLowerCase() === focusTableLower.value;
+}
 
 const dbmsStore = useDbmsStore();
 const dialogStore = useDialogStore();
@@ -354,46 +374,67 @@ let dragOffset = { x: 0, y: 0 };
 const activeRelationId = ref<string | null>(null);
 const highlightedTables = ref<string[]>([]);
 
-const positions = computed(() => buildPositions(props.tables, tablePositions.value));
+const scopedForeignKeys = computed<DbForeignKeyRelation[]>(() => {
+  if (!isFocusedMode.value) return foreignKeys.value;
+  const target = focusTableLower.value;
+  return foreignKeys.value.filter(
+    rel => rel.from_table.toLowerCase() === target || rel.to_table.toLowerCase() === target
+  );
+});
+
+const scopedTables = computed<DbTableMeta[]>(() => {
+  if (!isFocusedMode.value) return props.tables;
+  const target = focusTableLower.value;
+  const names = new Set<string>([target]);
+  for (const rel of scopedForeignKeys.value) {
+    names.add(rel.from_table.toLowerCase());
+    names.add(rel.to_table.toLowerCase());
+  }
+  return props.tables.filter(t => names.has(t.name.toLowerCase()));
+});
+
+const positions = computed(() => buildPositions(scopedTables.value, tablePositions.value));
 
 const lineResult = computed(() =>
-  buildRelationLines(foreignKeys.value, props.tables, positions.value)
+  buildRelationLines(scopedForeignKeys.value, scopedTables.value, positions.value)
 );
 
 const computedLines = computed(() => (showLines.value ? lineResult.value.lines : []));
 
-const extent = computed(() => computeExtent(props.tables, foreignKeys.value, positions.value));
+const extent = computed(() => computeExtent(scopedTables.value, scopedForeignKeys.value, positions.value));
 
 const canvasSize = computed(() => ({
-  minWidth: `${Math.max(1200, Math.round(extent.value.maxX + 200))}px`,
-  minHeight: `${Math.max(900, Math.round(extent.value.maxY + 200))}px`,
+  minWidth: `${Math.max(isFocusedMode.value ? 800 : 1200, Math.round(extent.value.maxX + 200))}px`,
+  minHeight: `${Math.max(isFocusedMode.value ? 500 : 900, Math.round(extent.value.maxY + 200))}px`,
 }));
 
 const filteredTables = computed(() => {
-  if (!searchQuery.value.trim()) return props.tables;
+  if (!searchQuery.value.trim()) return scopedTables.value;
   const q = searchQuery.value.toLowerCase();
-  return props.tables.filter(t => t.name.toLowerCase().includes(q));
+  return scopedTables.value.filter(t => t.name.toLowerCase().includes(q));
 });
 
 function handleSearchEnter() {
   const q = searchQuery.value.trim().toLowerCase();
   if (!q) return;
-  const match = props.tables.find(t => t.name.toLowerCase() === q) || props.tables.find(t => t.name.toLowerCase().includes(q));
+  const match =
+    scopedTables.value.find(t => t.name.toLowerCase() === q) ||
+    scopedTables.value.find(t => t.name.toLowerCase().includes(q));
   if (match) {
     focusTable(match.name);
   }
 }
 
 function exportDiagramAsSvg() {
-  if (props.tables.length === 0) return;
-  if (foreignKeys.value.length === 0) {
-    console.warn('[ERD] Export tanpa relasi: belum ada foreign key yang dimuat untuk database ini.');
+  if (scopedTables.value.length === 0) return;
+  if (scopedForeignKeys.value.length === 0) {
+    console.warn('[ERD] Export tanpa relasi: belum ada foreign key yang dimuat untuk diagram ini.');
   }
 
   try {
     const svgContent = buildErSvg({
-      tables: props.tables,
-      relations: foreignKeys.value,
+      tables: scopedTables.value,
+      relations: scopedForeignKeys.value,
       positions: positions.value,
       idPrefix: uid,
     });
@@ -402,7 +443,8 @@ function exportDiagramAsSvg() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    const filename = `erd_${(props.activeDb || 'diagram').replace(/[^\w.-]+/g, '_')}_${Date.now()}.svg`;
+    const suffix = isFocusedMode.value ? `_${props.focusTableName}` : '';
+    const filename = `erd_${(props.activeDb || 'diagram').replace(/[^\w.-]+/g, '_')}${suffix.replace(/[^\w.-]+/g, '_')}_${Date.now()}.svg`;
     a.download = filename;
     document.body.appendChild(a);
     a.click();
@@ -480,6 +522,8 @@ const storageKey = computed(() => {
 });
 
 async function savePositionsToStorage() {
+  // Never overwrite the full-database ERD layout when showing a single-table scoped view.
+  if (isFocusedMode.value) return;
   const dbId = props.dbConfig?.id;
   if (!dbId) return;
   const dbName = props.activeDb || 'default';
@@ -491,6 +535,10 @@ async function savePositionsToStorage() {
 }
 
 async function loadPositionsFromStorage() {
+  if (isFocusedMode.value) {
+    tablePositions.value = buildFocusedPositions();
+    return;
+  }
   const dbId = props.dbConfig?.id;
   if (!dbId) {
     tablePositions.value = {};
@@ -528,8 +576,53 @@ async function loadPositionsFromStorage() {
   tablePositions.value = {};
 }
 
+function buildFocusedPositions(): Record<string, ErdPoint> {
+  const target = focusTableLower.value;
+  const centerTbl = scopedTables.value.find(t => t.name.toLowerCase() === target);
+  const parents = new Set<string>();
+  const children = new Set<string>();
+  for (const rel of scopedForeignKeys.value) {
+    const f = rel.from_table.toLowerCase();
+    const to = rel.to_table.toLowerCase();
+    if (f === target && to !== target) parents.add(to);
+    if (to === target && f !== target) children.add(f);
+  }
+
+  const childTables = scopedTables.value.filter(t => children.has(t.name.toLowerCase()));
+  const parentTables = scopedTables.value.filter(
+    t => parents.has(t.name.toLowerCase()) && !children.has(t.name.toLowerCase())
+  );
+
+  const newPositions: Record<string, ErdPoint> = {};
+  const colGap = 440;
+  const rowStep = 400;
+  const hasChildren = childTables.length > 0;
+
+  // Arrange left-to-right following FK direction: child -> focus -> parent
+  const focusColX = hasChildren ? 60 + colGap : 60;
+  const parentColX = focusColX + colGap;
+
+  if (childTables.length > 0) {
+    childTables.forEach((tbl, idx) => {
+      newPositions[tableKey(tbl)] = { x: 60, y: 60 + idx * rowStep };
+    });
+  }
+  if (centerTbl) {
+    const maxSide = Math.max(childTables.length, parentTables.length, 1);
+    const centerY = 60 + ((maxSide - 1) * rowStep) / 2;
+    newPositions[tableKey(centerTbl)] = { x: focusColX, y: Math.max(60, centerY) };
+  }
+  if (parentTables.length > 0) {
+    parentTables.forEach((tbl, idx) => {
+      newPositions[tableKey(tbl)] = { x: parentColX, y: 60 + idx * rowStep };
+    });
+  }
+
+  return newPositions;
+}
+
 function fitToScreen() {
-  if (!canvasRef.value || props.tables.length === 0) return;
+  if (!canvasRef.value || scopedTables.value.length === 0) return;
   const { minX, minY, width, height } = extent.value;
 
   const diagramWidth = width + 160;
@@ -555,8 +648,12 @@ function getTablePos(table: DbTableMeta): ErdPoint {
 }
 
 function resetGridLayout() {
+  if (isFocusedMode.value) {
+    tablePositions.value = buildFocusedPositions();
+    return;
+  }
   const newPositions: Record<string, ErdPoint> = {};
-  props.tables.forEach((tbl, idx) => {
+  scopedTables.value.forEach((tbl, idx) => {
     newPositions[tableKey(tbl)] = defaultPosition(idx);
   });
   tablePositions.value = newPositions;
@@ -612,6 +709,9 @@ async function loadForeignKeys() {
     const list = await tauriBridge.dbmsGetForeignKeys(config, props.activeDb);
     if (requestId !== fkRequestId) return;
     foreignKeys.value = list;
+    if (isFocusedMode.value) {
+      tablePositions.value = buildFocusedPositions();
+    }
   } catch (err: any) {
     if (requestId !== fkRequestId) return;
     foreignKeys.value = [];
@@ -640,7 +740,7 @@ function isTableHighlighted(tableName: string): boolean {
 }
 
 function focusTable(tableName: string) {
-  const target = props.tables.find(t => t.name.toLowerCase() === tableName.toLowerCase());
+  const target = scopedTables.value.find(t => t.name.toLowerCase() === tableName.toLowerCase());
   if (!target) return;
   const pos = getTablePos(target);
   if (canvasRef.value) {
@@ -657,11 +757,11 @@ function focusTable(tableName: string) {
 }
 
 function isFkColumnOf(table: DbTableMeta, columnName: string): boolean {
-  return isFkColumn(foreignKeys.value, table, columnName);
+  return isFkColumn(scopedForeignKeys.value, table, columnName);
 }
 
 function getTableRelations(table: DbTableMeta): DbForeignKeyRelation[] {
-  return relationsOf(foreignKeys.value, table);
+  return relationsOf(scopedForeignKeys.value, table);
 }
 
 const tablesSignature = computed(() =>
@@ -676,10 +776,10 @@ watch(
 );
 
 watch(
-  [() => props.dbConfig?.id, () => props.activeDb],
+  [() => props.dbConfig?.id, () => props.activeDb, () => props.focusTableName],
   async () => {
     await loadPositionsFromStorage();
-    if (Object.keys(tablePositions.value).length === 0 && props.tables.length > 0) {
+    if (!isFocusedMode.value && Object.keys(tablePositions.value).length === 0 && props.tables.length > 0) {
       resetGridLayout();
     }
   },
@@ -687,7 +787,7 @@ watch(
 
 onMounted(async () => {
   await loadPositionsFromStorage();
-  if (Object.keys(tablePositions.value).length === 0 && props.tables.length > 0) {
+  if (!isFocusedMode.value && Object.keys(tablePositions.value).length === 0 && props.tables.length > 0) {
     resetGridLayout();
   }
   loadForeignKeys();
