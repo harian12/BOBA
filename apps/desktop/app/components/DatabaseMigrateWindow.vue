@@ -43,6 +43,9 @@
     <div v-else-if="!sourceConfig" class="flex-1 flex flex-col items-center justify-center text-slate-400 text-xs space-y-2 p-6 text-center">
       <Icon icon="lucide:database-zap" class="w-8 h-8 text-amber-400" />
       <p class="text-slate-200 font-semibold">Konfigurasi koneksi sumber tidak ditemukan</p>
+      <p v-if="contextError" class="text-rose-300 bg-rose-950/60 border border-rose-800/50 rounded px-3 py-1.5 font-mono text-[11px] max-w-xl break-all">
+        {{ contextError }}
+      </p>
       <p class="text-slate-400 max-w-md">
         Tutup window ini lalu klik tombol <strong>Migrasi</strong> dari tab database yang aktif di window utama BOBA.
       </p>
@@ -723,6 +726,7 @@ const migrateQueueStore = useDbMigrateQueueStore();
 const dialogStore = useDialogStore();
 
 const loadingContext = ref(true);
+const contextError = ref('');
 const loadingObjects = ref(false);
 const inspectError = ref('');
 const sourceConfig = ref<DbConnectionConfig | null>(null);
@@ -1324,19 +1328,31 @@ onMounted(async () => {
   await migrateQueueStore.ensureListener();
 
   try {
-    const unlisten = await tauriBridge.onDbmsMigrateWindowContext((ctx) => {
-      if (ctx.windowKey === props.windowKey) {
-        void applyContext(ctx);
+    try {
+      const unlisten = await tauriBridge.onDbmsMigrateWindowContext((ctx) => {
+        if (ctx.windowKey === props.windowKey) {
+          void applyContext(ctx);
+        }
+      });
+      if (contextDisposed) {
+        unlisten();
+        return;
       }
-    });
-    if (contextDisposed) {
-      unlisten();
-      return;
+      unlistenCtx = unlisten;
+    } catch (err: any) {
+      contextError.value = `Gagal mendengarkan konteks migrasi: ${err?.message || err}`;
     }
-    unlistenCtx = unlisten;
+
     const ctx = await tauriBridge.dbmsGetMigrateWindowContext(props.windowKey);
     if (!contextDisposed && ctx) {
+      contextError.value = '';
       await applyContext(ctx);
+    } else if (!contextDisposed && !ctx && !contextError.value) {
+      contextError.value = `Konteks kosong untuk key "${props.windowKey}".`;
+    }
+  } catch (err: any) {
+    if (!contextDisposed) {
+      contextError.value = `Gagal memuat konteks migrasi: ${err?.message || err}`;
     }
   } finally {
     loadingContext.value = false;

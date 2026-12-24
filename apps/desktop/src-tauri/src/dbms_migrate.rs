@@ -421,7 +421,7 @@ fn normalize_ssh_key(cfg: &DbConnectionConfig) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-pub fn validate_same_engine_and_target(
+pub(crate) fn validate_same_engine_and_target(
     source: &DbConnectionConfig,
     source_db: Option<&str>,
     target: &DbConnectionConfig,

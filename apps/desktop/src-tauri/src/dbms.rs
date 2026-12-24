@@ -4109,50 +4109,84 @@ impl DbmsManager {
     }
 
     pub async fn get_database_users(&self, config: &DbConnectionConfig) -> Result<Vec<DbUserItem>, String> {
+        use sqlx::Row;
+        fn decode_mysql_lossy_string(row: &sqlx::mysql::MySqlRow, idx: usize) -> Result<String, String> {
+            match row.try_get::<Option<String>, _>(idx) {
+                Ok(val) => Ok(val.unwrap_or_default()),
+                Err(_) => row
+                    .try_get::<Option<Vec<u8>>, _>(idx)
+                    .map(|opt| opt.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default())
+                    .map_err(|e| format!("Failed to read users (column {}): {}", idx, e)),
+            }
+        }
+
         match config.engine.to_lowercase().as_str() {
             "mysql" | "mariadb" => {
                 let opts = Self::build_mysql_connect_options(config)?;
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(1)
+                    .acquire_timeout(std::time::Duration::from_secs(15))
                     .connect_with(opts)
                     .await
                     .map_err(|e| format!("MySQL error: {}", e))?;
 
-                let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-                    "SELECT User, Host, Super_priv FROM mysql.user ORDER BY User, Host"
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    sqlx::query(
+                        "SELECT CAST(User AS CHAR) AS u, CAST(Host AS CHAR) AS h, CAST(Super_priv AS CHAR) AS sp FROM mysql.user ORDER BY User, Host"
+                    )
+                    .fetch_all(&pool),
                 )
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| format!("Failed to read users: {}", e))?;
+                .await;
 
                 pool.close().await;
 
-                Ok(rows.into_iter().map(|(u, h, sp)| {
-                    let is_super = sp.as_deref() == Some("Y");
-                    DbUserItem {
+                let rows = res
+                    .map_err(|_| "Failed to read users: timeout membaca mysql.user".to_string())?
+                    .map_err(|e| format!("Failed to read users: {}", e))?;
+
+                let mut users = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let u = decode_mysql_lossy_string(&row, 0)?;
+                    let h = decode_mysql_lossy_string(&row, 1)?;
+                    let sp = decode_mysql_lossy_string(&row, 2)?;
+                    let is_super = sp.eq_ignore_ascii_case("Y");
+                    users.push(DbUserItem {
                         username: u,
                         host: h,
-                        privileges: if is_super { vec!["ALL PRIVILEGES".to_string()] } else { vec!["USAGE".to_string()] },
+                        privileges: if is_super {
+                            vec!["ALL PRIVILEGES".to_string()]
+                        } else {
+                            vec!["USAGE".to_string()]
+                        },
                         is_superuser: is_super,
-                    }
-                }).collect())
+                    });
+                }
+                Ok(users)
             }
             "postgres" | "postgresql" => {
                 let url = Self::build_pg_url(config);
                 let pool = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(1)
+                    .acquire_timeout(std::time::Duration::from_secs(15))
                     .connect(&url)
                     .await
                     .map_err(|e| format!("PostgreSQL error: {}", e))?;
 
-                let rows: Vec<(String, bool, bool, bool, bool)> = sqlx::query_as(
-                    "SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolcanlogin FROM pg_roles ORDER BY rolname"
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    sqlx::query_as::<_, (String, bool, bool, bool, bool)>(
+                        "SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolcanlogin FROM pg_roles ORDER BY rolname"
+                    )
+                    .fetch_all(&pool),
                 )
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| format!("Failed to read pg roles: {}", e))?;
+                .await;
 
                 pool.close().await;
+
+                let rows = res
+                    .map_err(|_| "Failed to read pg roles: timeout membaca pg_roles".to_string())?
+                    .map_err(|e| format!("Failed to read pg roles: {}", e))?;
 
                 Ok(rows.into_iter().map(|(rname, is_super, can_create_role, can_create_db, can_login)| {
                     let mut privs = Vec::new();
