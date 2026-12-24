@@ -7,11 +7,11 @@
       isResizing ? 'select-none pointer-events-auto' : 'transition-[width] duration-150'
     ]"
   >
-    <!-- Resize Handle (Left Edge) -->
+    <!-- Resize Handle (Left Edge — kept inside drawer edge so it never overlaps workspace scrollbar) -->
     <div
       @mousedown="startResize"
       @dblclick="toggleExpandWidth"
-      class="absolute -left-1 top-0 bottom-0 w-2 cursor-col-resize hover:bg-boba-accent/60 active:bg-boba-accent transition-colors z-40 group flex items-center justify-center"
+      class="absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-boba-accent/60 active:bg-boba-accent transition-colors z-40 group flex items-center justify-center"
       title="Tarik untuk ubah ukuran chat (klik ganda untuk perlebar/kecilkan)"
     >
       <div class="h-8 w-0.5 rounded-full bg-slate-600/40 group-hover:bg-sky-400 transition-colors"></div>

@@ -14,6 +14,7 @@ import {
   buildSelectTableQuery,
   getSqlSuggestions,
   detectWriteDmlStatements,
+  buildUpdateUserSqlStatements,
 } from '../app/utils/dbmsSql.ts';
 
 test('normalizeEngine lowercases and tolerates empty input', () => {
@@ -344,4 +345,94 @@ test('detectWriteDmlStatements detects DELETE and UPDATE safely without false po
     missingWhere: false,
     statementCount: 1,
   });
+});
+
+test('buildUpdateUserSqlStatements handles MySQL/MariaDB rename, password, and global privileges safely', () => {
+  // No changes -> empty statement list
+  assert.deepEqual(
+    buildUpdateUserSqlStatements({
+      engine: 'mysql',
+      originalUsername: 'app_user',
+      originalHost: '%',
+      newUsername: 'app_user',
+      newHost: '%',
+      newPassword: '',
+      mysqlGlobalPrivilege: 'unchanged',
+    }),
+    []
+  );
+
+  // Rename + password + grant all: subsequent statements target the NEW user@host
+  const renameAndGrant = buildUpdateUserSqlStatements({
+    engine: 'mariadb',
+    originalUsername: 'old_u',
+    originalHost: '10.0.0.1',
+    newUsername: 'new_u',
+    newHost: '%',
+    newPassword: "p'w\\1",
+    mysqlGlobalPrivilege: 'all',
+  });
+  assert.equal(renameAndGrant.length, 4);
+  assert.equal(renameAndGrant[0]?.sql, "RENAME USER 'old_u'@'10.0.0.1' TO 'new_u'@'%';");
+  assert.equal(renameAndGrant[1]?.sql, "ALTER USER 'new_u'@'%' IDENTIFIED BY 'p''w\\\\1';");
+  assert.equal(renameAndGrant[2]?.sql, "GRANT ALL PRIVILEGES ON *.* TO 'new_u'@'%' WITH GRANT OPTION;");
+  assert.equal(renameAndGrant[3]?.sql, 'FLUSH PRIVILEGES;');
+  assert.equal(renameAndGrant[1]?.targetUsername, 'new_u');
+  assert.equal(renameAndGrant[1]?.targetHost, '%');
+
+  // Revoke global privileges skips GRANT OPTION revoke when explicitly false
+  const revokeOnly = buildUpdateUserSqlStatements({
+    engine: 'mysql',
+    originalUsername: 'app_user',
+    originalHost: 'localhost',
+    newUsername: 'app_user',
+    newHost: 'localhost',
+    mysqlGlobalPrivilege: 'usage',
+    revokeGlobalGrantOption: false,
+  });
+  assert.deepEqual(
+    revokeOnly.map(s => s.sql),
+    [
+      "REVOKE ALL PRIVILEGES ON *.* FROM 'app_user'@'localhost';",
+      'FLUSH PRIVILEGES;',
+    ]
+  );
+
+  // Empty newUsername returns nothing
+  assert.deepEqual(
+    buildUpdateUserSqlStatements({
+      engine: 'mysql',
+      originalUsername: 'app_user',
+      originalHost: '%',
+      newUsername: '   ',
+    }),
+    []
+  );
+});
+
+test('buildUpdateUserSqlStatements handles PostgreSQL rename, password, and changed flags only', () => {
+  const unchanged = buildUpdateUserSqlStatements({
+    engine: 'postgres',
+    originalUsername: 'app',
+    newUsername: 'app',
+    newPassword: '',
+    originalPgFlags: { superuser: false, createdb: true, createrole: false, login: true },
+    newPgFlags: { superuser: false, createdb: true, createrole: false, login: true },
+  });
+  assert.deepEqual(unchanged, []);
+
+  const updated = buildUpdateUserSqlStatements({
+    engine: 'postgresql',
+    originalUsername: 'old"role',
+    newUsername: 'new_role',
+    newPassword: "it's",
+    originalPgFlags: { superuser: false, createdb: false, createrole: false, login: true },
+    newPgFlags: { superuser: true, createdb: true, createrole: false, login: true },
+  });
+  assert.equal(updated.length, 2);
+  assert.equal(updated[0]?.sql, 'ALTER ROLE "old""role" RENAME TO "new_role";');
+  assert.equal(
+    updated[1]?.sql,
+    'ALTER ROLE "new_role" WITH SUPERUSER CREATEDB PASSWORD \'it\'\'s\';'
+  );
 });

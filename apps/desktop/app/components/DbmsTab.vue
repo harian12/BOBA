@@ -7,7 +7,7 @@
     <div
       v-show="!isSidebarCollapsed"
       :style="{ width: `${sidebarWidth}px` }"
-      class="relative border-r border-boba-800 bg-[#111622] flex flex-col shrink-0 h-full"
+      class="bg-[#111622] flex flex-col shrink-0 h-full min-w-0"
     >
       <!-- Database Header & Selector -->
       <div class="p-2.5 border-b border-boba-800 space-y-2.5">
@@ -248,15 +248,17 @@
         </template>
       </div>
 
-      <!-- Resize Handle (Right Edge) -->
-      <div
-        @mousedown="startResizeSidebar"
-        @dblclick="resetSidebarWidth"
-        class="absolute -right-1.5 top-0 bottom-0 w-3 cursor-col-resize hover:bg-sky-500/40 active:bg-sky-500/70 transition-colors z-20 group flex items-center justify-center select-none"
-        title="Tarik untuk melebarkan sidebar (klik ganda untuk reset)"
-      >
-        <div class="h-8 w-0.5 rounded-full bg-slate-600/40 group-hover:bg-sky-400 group-active:bg-sky-300 transition-colors"></div>
-      </div>
+    </div>
+
+    <!-- Dedicated Resize Divider (Right Edge — in-flow so it never overlaps the sidebar scrollbar) -->
+    <div
+      v-show="!isSidebarCollapsed"
+      @mousedown="startResizeSidebar"
+      @dblclick="resetSidebarWidth"
+      class="w-1.5 shrink-0 h-full bg-[#111622] border-r border-boba-800 cursor-col-resize hover:bg-sky-500/40 active:bg-sky-500/70 transition-colors group flex items-center justify-center select-none"
+      title="Tarik untuk melebarkan sidebar (klik ganda untuk reset)"
+    >
+      <div class="h-8 w-0.5 rounded-full bg-slate-600/40 group-hover:bg-sky-400 group-active:bg-sky-300 transition-colors"></div>
     </div>
 
     <!-- Right Pane: Split into Multi-Tab Query Editor + Data Grid -->
@@ -567,7 +569,7 @@
         <div
           @mousedown="startResizeQueryEditor"
           @dblclick="resetQueryEditorHeight"
-          class="h-2 w-full cursor-row-resize hover:bg-sky-500/40 active:bg-sky-500/70 transition-colors group flex items-center justify-center select-none border-t border-boba-800/80 -mt-1 relative z-10"
+          class="h-2 w-full shrink-0 cursor-row-resize hover:bg-sky-500/40 active:bg-sky-500/70 transition-colors group flex items-center justify-center select-none border-t border-boba-800/80 relative z-10"
           title="Tarik untuk mengubah tinggi editor SQL (klik ganda untuk reset)"
         >
           <div class="w-10 h-0.5 rounded-full bg-slate-600/50 group-hover:bg-sky-400 group-active:bg-sky-300 transition-colors"></div>

@@ -856,3 +856,163 @@ export function getSqlSuggestions(options: GetSqlSuggestionsOptions): SqlSuggest
   return scored.slice(0, limit).map(entry => entry.item);
 }
 
+export type MysqlGlobalPrivilegeMode = 'unchanged' | 'all' | 'usage';
+
+export interface PostgresRoleFlags {
+  superuser: boolean;
+  createrole: boolean;
+  createdb: boolean;
+  login: boolean;
+}
+
+export interface BuildUpdateUserSqlOptions {
+  engine: string | undefined | null;
+  originalUsername: string;
+  originalHost?: string;
+  newUsername: string;
+  newHost?: string;
+  newPassword?: string;
+  mysqlGlobalPrivilege?: MysqlGlobalPrivilegeMode;
+  revokeGlobalGrantOption?: boolean;
+  originalPgFlags?: PostgresRoleFlags;
+  newPgFlags?: PostgresRoleFlags;
+}
+
+export interface BuiltUserSqlStatement {
+  sql: string;
+  kind: 'rename' | 'password' | 'privilege' | 'flush';
+  targetUsername: string;
+  targetHost: string;
+}
+
+/**
+ * Builds ordered, individually executable SQL statements for updating a
+ * MySQL/MariaDB user or PostgreSQL role. Only changed fields emit statements so
+ * untouched passwords and database-scoped grants are preserved.
+ */
+export function buildUpdateUserSqlStatements(options: BuildUpdateUserSqlOptions): BuiltUserSqlStatement[] {
+  const e = normalizeEngine(options.engine);
+  const isPg = e === 'postgres' || e === 'postgresql';
+  const oldUser = options.originalUsername;
+  const newUser = options.newUsername.trim();
+  const password = options.newPassword ?? '';
+  const statements: BuiltUserSqlStatement[] = [];
+
+  if (!newUser) return statements;
+
+  if (isPg) {
+    let targetUser = oldUser;
+    if (newUser !== oldUser) {
+      statements.push({
+        sql: `ALTER ROLE ${quoteIdent(e, oldUser)} RENAME TO ${quoteIdent(e, newUser)};`,
+        kind: 'rename',
+        targetUsername: newUser,
+        targetHost: '%',
+      });
+      targetUser = newUser;
+    }
+
+    const alterOpts: string[] = [];
+    let hasPrivilegeChange = false;
+    if (options.originalPgFlags && options.newPgFlags) {
+      const o = options.originalPgFlags;
+      const n = options.newPgFlags;
+      if (n.superuser !== o.superuser) {
+        alterOpts.push(n.superuser ? 'SUPERUSER' : 'NOSUPERUSER');
+        hasPrivilegeChange = true;
+      }
+      if (n.createdb !== o.createdb) {
+        alterOpts.push(n.createdb ? 'CREATEDB' : 'NOCREATEDB');
+        hasPrivilegeChange = true;
+      }
+      if (n.createrole !== o.createrole) {
+        alterOpts.push(n.createrole ? 'CREATEROLE' : 'NOCREATEROLE');
+        hasPrivilegeChange = true;
+      }
+      if (n.login !== o.login) {
+        alterOpts.push(n.login ? 'LOGIN' : 'NOLOGIN');
+        hasPrivilegeChange = true;
+      }
+    }
+    if (password.length > 0) {
+      alterOpts.push(`PASSWORD ${sqlLiteral(e, password)}`);
+    }
+
+    if (alterOpts.length > 0) {
+      statements.push({
+        sql: `ALTER ROLE ${quoteIdent(e, targetUser)} WITH ${alterOpts.join(' ')};`,
+        kind: password.length > 0 ? 'password' : (hasPrivilegeChange ? 'privilege' : 'password'),
+        targetUsername: targetUser,
+        targetHost: '%',
+      });
+    }
+    return statements;
+  }
+
+  // MySQL / MariaDB
+  const oldHost = options.originalHost ?? '%';
+  const newHost = (options.newHost ?? '%').trim() || '%';
+  let targetUser = oldUser;
+  let targetHost = oldHost;
+
+  if (newUser !== oldUser || newHost !== oldHost) {
+    statements.push({
+      sql: `RENAME USER ${sqlLiteral(e, oldUser)}@${sqlLiteral(e, oldHost)} TO ${sqlLiteral(e, newUser)}@${sqlLiteral(e, newHost)};`,
+      kind: 'rename',
+      targetUsername: newUser,
+      targetHost: newHost,
+    });
+    targetUser = newUser;
+    targetHost = newHost;
+  }
+
+  const userHost = `${sqlLiteral(e, targetUser)}@${sqlLiteral(e, targetHost)}`;
+
+  if (password.length > 0) {
+    statements.push({
+      sql: `ALTER USER ${userHost} IDENTIFIED BY ${sqlLiteral(e, password)};`,
+      kind: 'password',
+      targetUsername: targetUser,
+      targetHost: targetHost,
+    });
+  }
+
+  if (options.mysqlGlobalPrivilege === 'all') {
+    statements.push({
+      sql: `GRANT ALL PRIVILEGES ON *.* TO ${userHost} WITH GRANT OPTION;`,
+      kind: 'privilege',
+      targetUsername: targetUser,
+      targetHost: targetHost,
+    });
+    statements.push({
+      sql: 'FLUSH PRIVILEGES;',
+      kind: 'flush',
+      targetUsername: targetUser,
+      targetHost: targetHost,
+    });
+  } else if (options.mysqlGlobalPrivilege === 'usage') {
+    statements.push({
+      sql: `REVOKE ALL PRIVILEGES ON *.* FROM ${userHost};`,
+      kind: 'privilege',
+      targetUsername: targetUser,
+      targetHost: targetHost,
+    });
+    if (options.revokeGlobalGrantOption !== false) {
+      statements.push({
+        sql: `REVOKE GRANT OPTION ON *.* FROM ${userHost};`,
+        kind: 'privilege',
+        targetUsername: targetUser,
+        targetHost: targetHost,
+      });
+    }
+    statements.push({
+      sql: 'FLUSH PRIVILEGES;',
+      kind: 'flush',
+      targetUsername: targetUser,
+      targetHost: targetHost,
+    });
+  }
+
+  return statements;
+}
+

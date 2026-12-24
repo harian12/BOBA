@@ -1262,10 +1262,10 @@
       :style="{ height: isQueueCollapsed ? '32px' : `${queueHeight}px` }"
       class="border-t border-[#232a3b] bg-[#10131d] flex flex-col shrink-0 relative transition-[height] duration-75"
     >
-      <!-- Resize Handle Bar (Drag to Resize) -->
+      <!-- Resize Handle Bar (Drag to Resize — kept inside top edge so it never overlaps footer bar) -->
       <div
         @mousedown="startResizeQueue"
-        class="absolute -top-1 left-0 right-0 h-2 cursor-ns-resize hover:bg-sky-500/40 active:bg-sky-500 z-30 transition-colors"
+        class="absolute top-0 left-0 right-0 h-1.5 cursor-ns-resize hover:bg-sky-500/40 active:bg-sky-500 z-30 transition-colors"
         title="Tahan & geser untuk mengubah tinggi antrean transfer"
       ></div>
 
