@@ -414,183 +414,294 @@
       </div>
 
       <!-- RIGHT PANEL: Options & Live Progress (5 cols) -->
-      <div class="col-span-5 min-h-0 flex flex-col space-y-3 overflow-hidden">
-        <!-- Options Card -->
-        <div class="bg-boba-900/90 border border-boba-800 rounded-xl p-4 space-y-3 shrink-0">
-          <div class="flex items-center justify-between">
-            <h3 class="text-xs font-bold text-slate-100 uppercase tracking-wider flex items-center space-x-1.5">
-              <Icon icon="lucide:sliders-horizontal" class="w-3.5 h-3.5 text-indigo-400" />
-              <span>Pengaturan Migrasi</span>
-            </h3>
-            <span class="text-[10px] font-mono text-slate-500">Same-engine</span>
-          </div>
-
-          <!-- Data Mode -->
-          <div class="space-y-1">
-            <label class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Mode Migrasi</label>
-            <div class="grid grid-cols-3 gap-1.5">
-              <button
-                v-for="m in dataModeOptions"
-                :key="m.value"
-                type="button"
-                @click="dataMode = m.value"
-                :class="[
-                  'px-2 py-1.5 rounded-lg text-[11px] font-medium border transition text-center',
-                  dataMode === m.value
-                    ? 'bg-indigo-600/25 border-indigo-500/70 text-indigo-200'
-                    : 'bg-boba-950 border-boba-800 text-slate-400 hover:text-slate-200'
-                ]"
-              >
-                {{ m.label }}
-              </button>
-            </div>
-          </div>
-
-          <!-- Conflict Policy -->
-          <div class="space-y-1">
-            <label class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Jika Tabel Sudah Ada di Target</label>
-            <select
-              v-model="conflictMode"
-              class="w-full px-2.5 py-1.5 bg-boba-950 border border-boba-750 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-            >
-              <option value="drop_recreate" :disabled="dataMode === 'data_only'">
-                Drop &amp; Recreate (Hapus tabel lama &amp; buat ulang){{ dataMode === 'data_only' ? ' — tidak tersedia di Data Saja' : '' }}
-              </option>
-              <option value="truncate">Truncate (Kosongkan isi tabel lalu isi baru)</option>
-              <option value="append">Append (Tambahkan baris ke tabel yang ada)</option>
-              <option value="append_ignore">Append Ignore (Tambahkan &amp; lewati duplikat)</option>
-              <option value="skip_existing">Skip Existing (Lewati tabel yang sudah ada)</option>
-            </select>
-            <p v-if="isDestructiveConflict" class="text-[10px] text-amber-300/90 flex items-center space-x-1">
-              <Icon icon="lucide:alert-triangle" class="w-3 h-3 shrink-0" />
-              <span>Mode ini dapat menghapus data lama di database target.</span>
-            </p>
-          </div>
-
-          <!-- Checkboxes -->
-          <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] text-slate-300">
-            <label class="flex items-center space-x-2 cursor-pointer">
-              <input v-model="disableFkChecks" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500" />
-              <span>Disable FK Checks</span>
-            </label>
-            <label v-if="isMysql" class="flex items-center space-x-2 cursor-pointer">
-              <input v-model="stripDefiner" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500" />
-              <span>Hapus DEFINER</span>
-            </label>
-            <label v-if="isPostgres" class="flex items-center space-x-2 cursor-pointer">
-              <input v-model="resetPgSequences" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500" />
-              <span>Reset Sequence PG</span>
-            </label>
-            <label class="flex items-center space-x-2 cursor-pointer">
-              <input v-model="createTargetDb" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500" />
-              <span>Buat DB Target</span>
-            </label>
-            <label class="flex items-center space-x-2 cursor-pointer">
-              <input v-model="continueOnError" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500" />
-              <span>Lanjut bila error</span>
-            </label>
-          </div>
-
-          <!-- Tuning Numbers -->
-          <div class="space-y-2 pt-1 border-t border-boba-800/80">
-            <div class="grid grid-cols-3 gap-2">
-              <div class="space-y-0.5">
-                <label
-                  class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help"
-                  title="Jumlah tabel yang dimigrasikan bersamaan (1 worker = 1 koneksi sumber + target). SQLite selalu 1."
-                >
-                  <span>Paralel (1–8)</span>
-                  <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500" />
-                </label>
-                <input
-                  v-model.number="concurrency"
-                  :disabled="isSqlite"
-                  @blur="clampTuningValues"
-                  type="number"
-                  min="1"
-                  max="8"
-                  class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200 disabled:opacity-50"
-                />
-              </div>
-              <div class="space-y-0.5">
-                <label
-                  class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help"
-                  title="Jumlah baris per perintah INSERT/batch. Default 1000. Lebih besar = lebih cepat tapi boros RAM & lock lebih lama."
-                >
-                  <span>Batch (50–10k)</span>
-                  <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500" />
-                </label>
-                <input
-                  v-model.number="batchRows"
-                  @blur="clampTuningValues"
-                  type="number"
-                  min="50"
-                  max="10000"
-                  step="50"
-                  class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200"
-                />
-              </div>
-              <div class="space-y-0.5">
-                <label
-                  class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help"
-                  title="Batas ukuran per statement INSERT dalam KB (default 2048 KB). Wajib di bawah max_allowed_packet MySQL/MariaDB target."
-                >
-                  <span>Max Stmt (KB)</span>
-                  <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500" />
-                </label>
-                <input
-                  v-model.number="maxStmtKb"
-                  @blur="clampTuningValues"
-                  type="number"
-                  min="256"
-                  max="16384"
-                  step="256"
-                  class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200"
-                />
-              </div>
-            </div>
-
-            <!-- Tuning Explanation & Impact -->
-            <div class="p-2 rounded-lg bg-boba-950/70 border border-boba-800/80 text-[10px] leading-relaxed text-slate-400 space-y-1">
-              <div>
-                <strong class="text-sky-300">Paralel:</strong> jumlah tabel yang diproses bersamaan{{ isSqlite ? ' (SQLite dikunci 1)' : '' }}.
-                Makin tinggi = makin cepat, <span class="text-amber-300/90">dampak:</span> CPU/RAM/I/O &amp; koneksi server naik (risiko <em>too many connections</em> atau lag).
-              </div>
-              <div>
-                <strong class="text-emerald-300">Batch:</strong> jumlah baris per sekali kirim <code class="text-slate-300">INSERT</code>.
-                Makin besar = round-trip lebih sedikit, <span class="text-amber-300/90">dampak:</span> memori, durasi lock, &amp; ukuran retry/rollback per batch ikut besar (turunkan untuk kolom lebar/BLOB).
-              </div>
-              <div>
-                <strong class="text-indigo-300">Max Stmt (KB):</strong> batas ukuran 1 statement <code class="text-slate-300">INSERT</code> (berlaku mana yang tercapai dulu bersama Batch).
-                <span class="text-amber-300/90">Dampak:</span> terlalu kecil memperlambat tabel teks/JSON besar; terlalu besar (di atas <code class="text-slate-300">max_allowed_packet</code>) menyebabkan error paket ditolak server target.
-              </div>
-            </div>
-          </div>
-
-          <!-- Primary CTA -->
+      <div class="col-span-5 min-h-0 flex flex-col gap-3 overflow-hidden">
+        <!-- Options Card (collapsible so progress & logs get full height) -->
+        <div
+          :class="[
+            'bg-boba-900/90 border border-boba-800 rounded-xl shrink-0 flex flex-col min-h-0 transition-colors',
+            settingsCollapsed ? 'px-3.5 py-2.5' : 'p-3.5 max-h-[56%]'
+          ]"
+        >
           <button
             type="button"
-            :disabled="!canStart || starting"
-            @click="confirmModalOpen = true"
-            class="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-boba-800 disabled:text-slate-500 text-white text-xs font-bold flex items-center justify-center space-x-2 transition shadow"
+            @click="settingsCollapsed = !settingsCollapsed"
+            class="w-full flex items-center justify-between gap-2 text-left shrink-0 group"
+            :title="settingsCollapsed ? 'Tampilkan pengaturan migrasi' : 'Sembunyikan pengaturan migrasi agar log lebih luas'"
           >
-            <Icon :icon="starting ? 'lucide:loader-2' : 'lucide:play'" :class="['w-4 h-4', starting ? 'animate-spin' : '']" />
-            <span>{{ starting ? 'Memulai Migrasi...' : 'Mulai Migrasi ke Target' }}</span>
+            <div class="flex items-center space-x-1.5 min-w-0">
+              <Icon icon="lucide:sliders-horizontal" class="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <h3 class="text-xs font-bold text-slate-100 uppercase tracking-wider shrink-0">
+                Pengaturan Migrasi
+              </h3>
+              <span
+                v-if="settingsCollapsed"
+                class="px-1.5 py-0.5 rounded bg-boba-950 border border-boba-800 text-[10px] font-mono text-slate-400 truncate"
+              >
+                {{ compactSettingsSummary }}
+              </span>
+            </div>
+            <div class="flex items-center space-x-1.5 shrink-0 text-[10px] text-slate-400 group-hover:text-slate-200 transition">
+              <span v-if="!settingsCollapsed" class="font-mono text-slate-500">Same-engine</span>
+              <span>{{ settingsCollapsed ? 'Tampilkan' : 'Sembunyikan' }}</span>
+              <Icon
+                icon="lucide:chevron-down"
+                :class="['w-3.5 h-3.5 transition-transform duration-150', settingsCollapsed ? '' : 'rotate-180']"
+              />
+            </div>
           </button>
+
+          <div v-show="!settingsCollapsed" class="mt-2.5 space-y-2.5 overflow-y-auto pr-1 min-h-0">
+            <!-- Data Mode -->
+            <div class="space-y-1">
+              <label class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Mode Migrasi</label>
+              <div class="grid grid-cols-3 gap-1.5">
+                <button
+                  v-for="m in dataModeOptions"
+                  :key="m.value"
+                  type="button"
+                  @click="dataMode = m.value"
+                  :class="[
+                    'px-2 py-1 rounded-lg text-[11px] font-medium border transition text-center',
+                    dataMode === m.value
+                      ? 'bg-indigo-600/25 border-indigo-500/70 text-indigo-200'
+                      : 'bg-boba-950 border-boba-800 text-slate-400 hover:text-slate-200'
+                  ]"
+                >
+                  {{ m.label }}
+                </button>
+              </div>
+            </div>
+
+            <!-- Conflict Policy -->
+            <div class="space-y-1">
+              <label class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Jika Tabel Sudah Ada di Target</label>
+              <select
+                v-model="conflictMode"
+                class="w-full h-8 px-2.5 bg-boba-950 border border-boba-750 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-indigo-500 transition"
+              >
+                <option value="drop_recreate" :disabled="dataMode === 'data_only'">
+                  Drop &amp; Recreate (Hapus tabel lama &amp; buat ulang){{ dataMode === 'data_only' ? ' — tidak tersedia di Data Saja' : '' }}
+                </option>
+                <option value="truncate">Truncate (Kosongkan isi tabel lalu isi baru)</option>
+                <option value="append">Append (Tambahkan baris ke tabel yang ada)</option>
+                <option value="append_ignore">Append Ignore (Tambahkan &amp; lewati duplikat)</option>
+                <option value="skip_existing">Skip Existing (Lewati tabel yang sudah ada)</option>
+              </select>
+              <p v-if="isDestructiveConflict" class="text-[10px] text-amber-300/90 flex items-center space-x-1">
+                <Icon icon="lucide:alert-triangle" class="w-3 h-3 shrink-0" />
+                <span>Mode ini dapat menghapus data lama di database target.</span>
+              </p>
+            </div>
+
+            <!-- Checkboxes -->
+            <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-slate-300">
+              <label class="flex items-center space-x-2 cursor-pointer select-none">
+                <input v-model="disableFkChecks" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500 accent-indigo-500" />
+                <span>Disable FK Checks</span>
+              </label>
+              <label v-if="isMysql" class="flex items-center space-x-2 cursor-pointer select-none">
+                <input v-model="stripDefiner" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500 accent-indigo-500" />
+                <span>Hapus DEFINER</span>
+              </label>
+              <label v-if="isPostgres" class="flex items-center space-x-2 cursor-pointer select-none">
+                <input v-model="resetPgSequences" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500 accent-indigo-500" />
+                <span>Reset Sequence PG</span>
+              </label>
+              <label class="flex items-center space-x-2 cursor-pointer select-none">
+                <input v-model="createTargetDb" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500 accent-indigo-500" />
+                <span>Buat DB Target</span>
+              </label>
+              <label class="flex items-center space-x-2 cursor-pointer select-none">
+                <input v-model="continueOnError" type="checkbox" class="rounded border-boba-700 bg-boba-950 text-indigo-500 accent-indigo-500" />
+                <span>Lanjut bila error</span>
+              </label>
+            </div>
+
+            <!-- Tuning Controls -->
+            <div class="space-y-2 pt-2 border-t border-boba-800/80">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Tuning Performa</span>
+                <div class="flex items-center space-x-2">
+                  <button
+                    v-if="isCustomTuning"
+                    type="button"
+                    @click="resetTuningDefaults"
+                    class="text-[10px] text-indigo-400 hover:text-indigo-300 hover:underline transition"
+                  >
+                    Reset default
+                  </button>
+                  <button
+                    type="button"
+                    @click="showTuningHelp = !showTuningHelp"
+                    class="px-1.5 py-0.5 rounded bg-boba-950 border border-boba-800 hover:border-boba-700 text-[10px] text-slate-400 hover:text-slate-200 flex items-center space-x-1 transition"
+                    :title="showTuningHelp ? 'Sembunyikan penjelasan parameter' : 'Lihat penjelasan & dampak Paralel, Batch, dan Max Stmt'"
+                  >
+                    <Icon icon="lucide:help-circle" class="w-2.5 h-2.5" />
+                    <span>{{ showTuningHelp ? 'Tutup info' : 'Info' }}</span>
+                    <Icon
+                      icon="lucide:chevron-down"
+                      :class="['w-2.5 h-2.5 transition-transform duration-150', showTuningHelp ? 'rotate-180' : '']"
+                    />
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-12 gap-2">
+                <!-- Paralel (1-8) Stepper -->
+                <div class="col-span-3 space-y-1">
+                  <label
+                    class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help truncate"
+                    title="Jumlah tabel yang dimigrasikan bersamaan (1 worker = 1 koneksi sumber + target). SQLite selalu 1."
+                  >
+                    <span>Paralel</span>
+                    <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500 shrink-0" />
+                  </label>
+                  <div
+                    :class="[
+                      'h-8 flex items-center bg-boba-950 border border-boba-750 rounded-lg overflow-hidden focus-within:border-indigo-500 transition',
+                      isSqlite ? 'opacity-50' : ''
+                    ]"
+                  >
+                    <button
+                      type="button"
+                      :disabled="isSqlite || effectiveConcurrency <= 1"
+                      @click="stepConcurrency(-1)"
+                      class="w-6 h-full flex items-center justify-center text-slate-400 hover:text-white hover:bg-boba-800 disabled:opacity-30 disabled:hover:bg-transparent transition shrink-0 text-xs"
+                      title="Kurangi paralel"
+                    >
+                      −
+                    </button>
+                    <input
+                      v-model.number="concurrency"
+                      :disabled="isSqlite"
+                      @blur="clampTuningValues"
+                      @keydown.enter="clampTuningValues"
+                      type="text"
+                      inputmode="numeric"
+                      class="w-full min-w-0 h-full bg-transparent text-center text-xs font-mono text-slate-100 focus:outline-none"
+                      aria-label="Paralel (1 sampai 8)"
+                    />
+                    <button
+                      type="button"
+                      :disabled="isSqlite || effectiveConcurrency >= 8"
+                      @click="stepConcurrency(1)"
+                      class="w-6 h-full flex items-center justify-center text-slate-400 hover:text-white hover:bg-boba-800 disabled:opacity-30 disabled:hover:bg-transparent transition shrink-0 text-xs"
+                      title="Tambah paralel"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Batch (50-10000) -->
+                <div class="col-span-4 space-y-1">
+                  <label
+                    class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help truncate"
+                    title="Jumlah baris per perintah INSERT/batch (50–10.000). Default 1.000."
+                  >
+                    <span>Batch (50–10k)</span>
+                    <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500 shrink-0" />
+                  </label>
+                  <div class="h-8 flex items-center bg-boba-950 border border-boba-750 rounded-lg px-2 focus-within:border-indigo-500 transition">
+                    <input
+                      v-model.number="batchRows"
+                      @blur="clampTuningValues"
+                      @keydown.enter="clampTuningValues"
+                      type="text"
+                      inputmode="numeric"
+                      class="w-full min-w-0 bg-transparent text-xs font-mono text-slate-100 focus:outline-none"
+                      placeholder="1000"
+                      aria-label="Batch baris (50 sampai 10000)"
+                    />
+                    <span class="text-[9.5px] font-mono text-slate-500 pl-1 shrink-0 select-none">baris</span>
+                  </div>
+                </div>
+
+                <!-- Max Stmt (Select) -->
+                <div class="col-span-5 space-y-1">
+                  <label
+                    class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help truncate"
+                    title="Batas ukuran per statement INSERT. Wajib tidak melebihi max_allowed_packet server MySQL/MariaDB target."
+                  >
+                    <span>Max Stmt</span>
+                    <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500 shrink-0" />
+                  </label>
+                  <select
+                    v-model.number="maxStmtKb"
+                    class="w-full h-8 px-2 bg-boba-950 border border-boba-750 rounded-lg text-xs font-mono text-slate-100 focus:outline-none focus:border-indigo-500 transition"
+                  >
+                    <option v-for="opt in maxStmtOptions" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- High-Load Warning -->
+              <div
+                v-if="isAggressiveTuning"
+                class="px-2.5 py-1.5 rounded-lg bg-amber-950/50 border border-amber-700/60 text-[10px] text-amber-200 flex items-start space-x-1.5 leading-snug"
+              >
+                <Icon icon="lucide:alert-triangle" class="w-3 h-3 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Nilai tinggi (Paralel {{ effectiveConcurrency }}, Batch {{ effectiveBatchRows.toLocaleString('id-ID') }}) berisiko menghabiskan RAM server &amp; masuk swap. Untuk server ≤ 4 GB RAM, disarankan Paralel 1–2 &amp; Batch 500–1000.
+                </span>
+              </div>
+
+              <!-- Tuning Explanation & Impact (hidden by default) -->
+              <div
+                v-if="showTuningHelp"
+                class="p-2 rounded-lg bg-boba-950/70 border border-boba-800/80 text-[10px] leading-snug text-slate-400 space-y-1"
+              >
+                <div class="flex items-start gap-1.5">
+                  <span class="px-1 py-0.2 rounded bg-sky-950/80 border border-sky-800/60 text-sky-300 font-mono text-[9px] shrink-0 mt-0.5">Paralel</span>
+                  <span>Tabel diproses bersamaan{{ isSqlite ? ' (SQLite: 1)' : '' }}. Makin tinggi = makin cepat, tapi CPU/RAM/I/O &amp; koneksi server naik (risiko <em>too many connections</em> / lag).</span>
+                </div>
+                <div class="flex items-start gap-1.5">
+                  <span class="px-1 py-0.2 rounded bg-emerald-950/80 border border-emerald-800/60 text-emerald-300 font-mono text-[9px] shrink-0 mt-0.5">Batch</span>
+                  <span>Baris per <code class="text-slate-300">INSERT</code>. Makin besar = round-trip lebih hemat, tapi RAM, durasi lock, &amp; beban retry/rollback ikut besar.</span>
+                </div>
+                <div class="flex items-start gap-1.5">
+                  <span class="px-1 py-0.2 rounded bg-indigo-950/80 border border-indigo-800/60 text-indigo-300 font-mono text-[9px] shrink-0 mt-0.5">Max Stmt</span>
+                  <span>Batas ukuran 1 <code class="text-slate-300">INSERT</code> (MB/KB, bukan GB). Melebihi <code class="text-slate-300">max_allowed_packet</code> target dapat membuat paket ditolak.</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Primary CTA -->
+            <button
+              type="button"
+              :disabled="!canStart || starting"
+              @click="confirmModalOpen = true"
+              class="w-full py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-boba-800 disabled:text-slate-500 text-white text-xs font-bold flex items-center justify-center space-x-2 transition shadow"
+            >
+              <Icon :icon="starting ? 'lucide:loader-2' : 'lucide:play'" :class="['w-4 h-4', starting ? 'animate-spin' : '']" />
+              <span>{{ starting ? 'Memulai Migrasi...' : 'Mulai Migrasi ke Target' }}</span>
+            </button>
+          </div>
         </div>
 
         <!-- Live Progress & Logs Card -->
-        <div class="flex-1 min-h-0 bg-boba-900/90 border border-boba-800 rounded-xl p-4 flex flex-col space-y-2.5 overflow-hidden">
+        <div class="flex-1 min-h-0 bg-boba-900/90 border border-boba-800 rounded-xl p-3.5 flex flex-col space-y-2 overflow-hidden">
           <div class="flex items-center justify-between shrink-0">
-            <h3 class="text-xs font-bold text-slate-100 uppercase tracking-wider flex items-center space-x-1.5">
-              <Icon icon="lucide:activity" class="w-3.5 h-3.5 text-emerald-400" />
-              <span>Progres &amp; Log Migrasi</span>
-            </h3>
+            <div class="flex items-center space-x-1.5">
+              <h3 class="text-xs font-bold text-slate-100 uppercase tracking-wider flex items-center space-x-1.5">
+                <Icon icon="lucide:activity" class="w-3.5 h-3.5 text-emerald-400" />
+                <span>Progres &amp; Log Migrasi</span>
+              </h3>
+              <span
+                v-if="latestJob && latestJob.objectLogs.length > 0"
+                class="px-1.5 py-0.2 rounded bg-boba-950 border border-boba-800 text-[10px] font-mono text-slate-400"
+              >
+                {{ latestJob.objectLogs.length }} log
+              </span>
+            </div>
             <button
               v-if="hasFinishedJobs"
               type="button"
-              @click="migrateQueueStore.clearFinishedJobs()"
-              class="text-[10px] text-slate-400 hover:text-slate-200 hover:underline"
+              :disabled="actionPending"
+              @click="handleClearFinished"
+              class="text-[10px] text-slate-400 hover:text-slate-200 hover:underline disabled:opacity-50"
             >
               Bersihkan Selesai
             </button>
@@ -603,7 +714,7 @@
 
           <template v-else>
             <!-- Active Job Summary -->
-            <div class="p-3 bg-boba-950/90 border border-boba-800 rounded-lg space-y-2 shrink-0">
+            <div class="p-2.5 bg-boba-950/90 border border-boba-800 rounded-lg space-y-1.5 shrink-0">
               <div class="flex items-center justify-between gap-2">
                 <div class="min-w-0">
                   <div class="flex items-center space-x-1.5">
@@ -710,11 +821,19 @@
                 :key="log.logKey ?? `${log.phase}-${log.objectType}-${log.name}-${idx}`"
                 class="flex items-start space-x-2 px-1.5 py-1 rounded hover:bg-boba-900/70"
               >
-                <span :class="['shrink-0 font-bold uppercase w-11', logStatusClass(log.status)]">
+                <span :class="['shrink-0 font-bold uppercase w-14', logStatusClass(log.status)]">
                   {{ log.status }}
                 </span>
                 <span class="shrink-0 text-slate-500">[{{ log.objectType }}]</span>
-                <span class="text-slate-200 truncate" :title="`${log.name} — ${log.message}`">
+                <span
+                  :class="[
+                    'text-slate-200 min-w-0',
+                    log.status === 'error' || log.status === 'warning'
+                      ? 'break-words whitespace-normal'
+                      : 'truncate'
+                  ]"
+                  :title="`${log.name} — ${log.message}`"
+                >
                   <strong>{{ log.name }}</strong>: {{ log.message }}
                 </span>
               </div>
@@ -880,6 +999,8 @@ const continueOnError = ref(false);
 const concurrency = ref(2);
 const batchRows = ref(1000);
 const maxStmtKb = ref(2048);
+const showTuningHelp = ref(false);
+const settingsCollapsed = ref(false);
 
 const confirmModalOpen = ref(false);
 const starting = ref(false);
@@ -905,17 +1026,76 @@ watch(confirmModalOpen, async (open) => {
   }
 });
 
+const maxStmtOptions = [
+  { value: 256, label: '256 KB' },
+  { value: 512, label: '512 KB' },
+  { value: 1024, label: '1 MB (1024 KB)' },
+  { value: 2048, label: '2 MB (Default)' },
+  { value: 4096, label: '4 MB (4096 KB)' },
+  { value: 8192, label: '8 MB (8192 KB)' },
+  { value: 16384, label: '16 MB (16384 KB)' },
+];
+
+const effectiveConcurrency = computed(() => {
+  if (isSqlite.value) return 1;
+  const raw = String(concurrency.value ?? '').trim();
+  const n = Number(raw);
+  return raw !== '' && Number.isFinite(n) ? Math.min(8, Math.max(1, Math.round(n))) : 2;
+});
+
+const effectiveBatchRows = computed(() => {
+  const raw = String(batchRows.value ?? '').trim();
+  const n = Number(raw);
+  return raw !== '' && Number.isFinite(n) ? Math.min(10000, Math.max(50, Math.round(n))) : 1000;
+});
+
+const isCustomTuning = computed(() => {
+  const defaultConcurrency = isSqlite.value ? 1 : 2;
+  return concurrency.value !== defaultConcurrency || batchRows.value !== 1000 || maxStmtKb.value !== 2048;
+});
+
+const compactSettingsSummary = computed(() => {
+  const modeShort =
+    dataMode.value === 'structure_and_data'
+      ? 'Struktur+Data'
+      : dataMode.value === 'structure_only'
+        ? 'Struktur'
+        : 'Data';
+  const stmtLabel = maxStmtKb.value >= 1024 ? `${maxStmtKb.value / 1024} MB` : `${maxStmtKb.value} KB`;
+  return `${modeShort} • P${effectiveConcurrency.value} • B${effectiveBatchRows.value} • ${stmtLabel}`;
+});
+
+const isAggressiveTuning = computed(() => {
+  return (!isSqlite.value && effectiveConcurrency.value >= 4) || effectiveBatchRows.value >= 5000;
+});
+
+function stepConcurrency(delta: number) {
+  if (isSqlite.value) return;
+  const cur = Number(concurrency.value);
+  const base = Number.isFinite(cur) && cur > 0 ? Math.round(cur) : 2;
+  concurrency.value = Math.min(8, Math.max(1, base + delta));
+}
+
+function resetTuningDefaults() {
+  concurrency.value = isSqlite.value ? 1 : 2;
+  batchRows.value = 1000;
+  maxStmtKb.value = 2048;
+}
+
 function clampTuningValues() {
   if (!isSqlite.value) {
-    const c = Number(concurrency.value);
-    concurrency.value = Number.isFinite(c) ? Math.min(8, Math.max(1, Math.round(c))) : 2;
+    const rawC = String(concurrency.value ?? '').trim();
+    const c = Number(rawC);
+    concurrency.value = rawC !== '' && Number.isFinite(c) ? Math.min(8, Math.max(1, Math.round(c))) : 2;
   } else {
     concurrency.value = 1;
   }
-  const b = Number(batchRows.value);
-  batchRows.value = Number.isFinite(b) ? Math.min(10000, Math.max(50, Math.round(b))) : 1000;
-  const m = Number(maxStmtKb.value);
-  maxStmtKb.value = Number.isFinite(m) ? Math.min(16384, Math.max(256, Math.round(m))) : 2048;
+  const rawB = String(batchRows.value ?? '').trim();
+  const b = Number(rawB);
+  batchRows.value = rawB !== '' && Number.isFinite(b) ? Math.min(10000, Math.max(50, Math.round(b))) : 1000;
+  const rawM = String(maxStmtKb.value ?? '').trim();
+  const m = Number(rawM);
+  maxStmtKb.value = rawM !== '' && Number.isFinite(m) ? Math.min(16384, Math.max(256, Math.round(m))) : 2048;
 }
 
 const dataModeOptions: { value: DbMigrateDataMode; label: string }[] = [
@@ -1380,6 +1560,7 @@ async function startMigrationConfirmed() {
       maxStatementBytes: maxStmtKb.value * 1024,
       resume: false,
     });
+    settingsCollapsed.value = true;
   } catch (err: any) {
     dialogStore.showToast(`Gagal memulai migrasi: ${err?.message || err}`, 'error', 5000);
   } finally {
@@ -1407,6 +1588,7 @@ async function handleResume(id: string) {
   actionPending.value = true;
   try {
     await migrateQueueStore.resumeJob(id);
+    settingsCollapsed.value = true;
   } catch (err: any) {
     dialogStore.showToast(`Gagal melanjutkan migrasi: ${err?.message || err}`, 'error', 4500);
   } finally {
@@ -1434,6 +1616,9 @@ async function handleRemove(id: string) {
   actionPending.value = true;
   try {
     await migrateQueueStore.removeJob(id);
+    if (windowJobs.value.length === 0) {
+      settingsCollapsed.value = false;
+    }
   } catch (err: any) {
     dialogStore.showToast(`Gagal menghapus log migrasi: ${err?.message || err}`, 'error', 4000);
   } finally {
@@ -1441,8 +1626,27 @@ async function handleRemove(id: string) {
   }
 }
 
+async function handleClearFinished() {
+  if (actionPending.value) return;
+  actionPending.value = true;
+  try {
+    await migrateQueueStore.clearFinishedJobs();
+    if (windowJobs.value.length === 0) {
+      settingsCollapsed.value = false;
+    }
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal membersihkan riwayat migrasi: ${err?.message || err}`, 'error', 4000);
+  } finally {
+    actionPending.value = false;
+  }
+}
+
 watch(
-  () => latestJob.value?.objectLogs.length,
+  () => {
+    const logs = latestJob.value?.objectLogs;
+    if (!logs || logs.length === 0) return 0;
+    return logs[logs.length - 1]?.logKey ?? logs.length;
+  },
   async () => {
     const el = logContainerRef.value;
     if (!el) return;
@@ -1524,6 +1728,14 @@ onMounted(async () => {
     if (!contextDisposed && ctx) {
       contextError.value = '';
       await applyContext(ctx);
+      if (
+        latestJob.value &&
+        (latestJob.value.status === 'running' ||
+          latestJob.value.status === 'reconnecting' ||
+          latestJob.value.status === 'paused')
+      ) {
+        settingsCollapsed.value = true;
+      }
     } else if (!contextDisposed && !ctx && !contextError.value) {
       contextError.value = `Konteks kosong untuk key "${props.windowKey}".`;
     }
