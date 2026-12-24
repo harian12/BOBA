@@ -707,16 +707,26 @@ fn write_ansi_escaped_str(s: &str, strip_nul: bool, out: &mut String) {
 }
 
 pub(crate) fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: ColKind, out: &mut String) {
+    if try_write_mysql_cell(row, idx, kind, out).is_err() {
+        out.push_str("NULL");
+    }
+}
+
+pub(crate) fn try_write_mysql_cell(
+    row: &sqlx::mysql::MySqlRow,
+    idx: usize,
+    kind: ColKind,
+    out: &mut String,
+) -> Result<(), String> {
     let raw = match row.try_get_raw(idx) {
         Ok(r) => r,
-        Err(_) => {
-            out.push_str("NULL");
-            return;
+        Err(e) => {
+            return Err(format!("try_get_raw gagal: {}", e));
         }
     };
     if raw.is_null() {
         out.push_str("NULL");
-        return;
+        return Ok(());
     }
 
     let fast_hit = match kind {
@@ -751,7 +761,7 @@ pub(crate) fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: Co
     };
 
     if fast_hit {
-        return;
+        return Ok(());
     }
 
     if let Ok(s) = row.try_get::<&str, _>(idx) {
@@ -783,8 +793,12 @@ pub(crate) fn write_mysql_cell(row: &sqlx::mysql::MySqlRow, idx: usize, kind: Co
     } else if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
         write_hex_mysql_sqlite(&bytes, out);
     } else {
-        out.push_str("NULL");
+        return Err(format!(
+            "nilai non-NULL tipe MySQL '{}' tidak dapat di-decode",
+            raw.type_info().name()
+        ));
     }
+    Ok(())
 }
 
 fn write_pg_json_raw_or_fallback(

@@ -1,7 +1,7 @@
 use crate::dbms::{DbConnectionConfig, DbmsManager};
 use crate::dbms_dump::{
     await_with_stop, classify_mysql_col, classify_pg_col, classify_sqlite_col,
-    qualify_mysql_table, write_mysql_cell, write_pg_cell, write_sqlite_cell, ColKind,
+    qualify_mysql_table, try_write_mysql_cell, write_pg_cell, write_sqlite_cell, ColKind,
     ConfigResolver, SqlDialect, STOP_CANCEL, STOP_NONE, STOP_PAUSE,
 };
 use futures_util::TryStreamExt;
@@ -3201,6 +3201,27 @@ fn classify_mysql_data_type(data_type: &str, column_type: &str) -> ColKind {
     }
 }
 
+/// Builds a SELECT expression + ColKind for MySQL/MariaDB columns where sqlx-mysql 0.8.6
+/// either rejects the wire type (SET, binary-collated ENUM, YEAR/BIT without UNSIGNED flag)
+/// or fails to decode valid legacy values (zero dates/datetimes, negative/extended TIME)
+/// and would otherwise silently fall back to NULL.
+fn mysql_select_expr_and_kind(quoted_col: &str, data_type: &str, col_type: &str) -> (String, ColKind) {
+    let dt = data_type.trim().to_ascii_lowercase();
+    match dt.as_str() {
+        "set" | "enum" | "date" | "datetime" | "timestamp" | "time" | "year" => {
+            (format!("CAST({} AS CHAR) AS {}", quoted_col, quoted_col), ColKind::Str)
+        }
+        "bit" => (
+            format!("CAST({} AS UNSIGNED) AS {}", quoted_col, quoted_col),
+            ColKind::Uint64,
+        ),
+        _ => (
+            quoted_col.to_string(),
+            classify_mysql_data_type(data_type, col_type),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_mysql_table_once(
     src_pool: &sqlx::MySqlPool,
@@ -3229,7 +3250,7 @@ async fn stream_mysql_table_once(
     .await
     .map_err(|e| format!("Gagal membaca kolom '{}': {}", table_name, e))?;
 
-    let mut cols: Vec<(String, ColKind)> = Vec::new();
+    let mut cols: Vec<(String, String, String, ColKind)> = Vec::new();
     for r in col_rows {
         let cname = get_mysql_str(&r, 0);
         let data_type = get_mysql_str(&r, 1);
@@ -3238,7 +3259,9 @@ async fn stream_mysql_table_once(
         if extra.contains("GENERATED") {
             continue;
         }
-        cols.push((cname, classify_mysql_data_type(&data_type, &col_type)));
+        let quoted = SqlDialect::MySql.quote_ident(&cname);
+        let (select_expr, kind) = mysql_select_expr_and_kind(&quoted, &data_type, &col_type);
+        cols.push((cname, quoted, select_expr, kind));
     }
     if cols.is_empty() {
         return Ok(0);
@@ -3246,14 +3269,20 @@ async fn stream_mysql_table_once(
 
     let q_src = qualify_mysql_table(Some(src_db), table_name);
     let q_tgt = qualify_mysql_table(Some(tgt_db), table_name);
-    let col_list = cols
+    let select_list = cols
         .iter()
-        .map(|(n, _)| SqlDialect::MySql.quote_ident(n))
+        .map(|(_, _, expr, _)| expr.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    let select_sql = format!("SELECT {} FROM {}", col_list, q_src);
+    let col_list = cols
+        .iter()
+        .map(|(_, quoted, _, _)| quoted.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let select_sql = format!("SELECT {} FROM {}", select_list, q_src);
     let insert_prefix = format!("{} INTO {} ({}) VALUES ", insert_verb, q_tgt, col_list);
-    let col_kinds: Vec<ColKind> = cols.iter().map(|(_, k)| *k).collect();
+    let col_kinds: Vec<ColKind> = cols.iter().map(|(_, _, _, k)| *k).collect();
+    let col_names: Vec<String> = cols.into_iter().map(|(n, _, _, _)| n).collect();
 
     let (tx, mut rx) = mpsc::channel::<MigrateBatch>(BATCH_CHANNEL_CAPACITY);
     let tgt_p = tgt_pool.clone();
@@ -3320,7 +3349,16 @@ async fn stream_mysql_table_once(
                     if idx > 0 {
                         buf.push(',');
                     }
-                    write_mysql_cell(&row, idx, *kind, &mut buf);
+                    if let Err(err) = try_write_mysql_cell(&row, idx, *kind, &mut buf) {
+                        producer_err = Some(format!(
+                            "Gagal membaca nilai '{}.{}': {}",
+                            table_name, col_names[idx], err
+                        ));
+                        break;
+                    }
+                }
+                if producer_err.is_some() {
+                    break;
                 }
                 buf.push(')');
                 rows_in_buf += 1;
@@ -6094,5 +6132,44 @@ mod tests {
         assert_eq!(sum3.total_rows, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mysql_select_expr_and_kind() {
+        let (expr_set, kind_set) = mysql_select_expr_and_kind("`tags`", "set", "set('a','b')");
+        assert_eq!(expr_set, "CAST(`tags` AS CHAR) AS `tags`");
+        assert!(matches!(kind_set, ColKind::Str));
+
+        let (expr_enum, kind_enum) = mysql_select_expr_and_kind("`month`", "enum", "enum('Jan','Feb')");
+        assert_eq!(expr_enum, "CAST(`month` AS CHAR) AS `month`");
+        assert!(matches!(kind_enum, ColKind::Str));
+
+        let (expr_date, kind_date) = mysql_select_expr_and_kind("`d`", "date", "date");
+        assert_eq!(expr_date, "CAST(`d` AS CHAR) AS `d`");
+        assert!(matches!(kind_date, ColKind::Str));
+
+        let (expr_dt, kind_dt) = mysql_select_expr_and_kind("`dt`", "datetime", "datetime(6)");
+        assert_eq!(expr_dt, "CAST(`dt` AS CHAR) AS `dt`");
+        assert!(matches!(kind_dt, ColKind::Str));
+
+        let (expr_ts, kind_ts) = mysql_select_expr_and_kind("`ts`", "timestamp", "timestamp");
+        assert_eq!(expr_ts, "CAST(`ts` AS CHAR) AS `ts`");
+        assert!(matches!(kind_ts, ColKind::Str));
+
+        let (expr_time, kind_time) = mysql_select_expr_and_kind("`t`", "time", "time");
+        assert_eq!(expr_time, "CAST(`t` AS CHAR) AS `t`");
+        assert!(matches!(kind_time, ColKind::Str));
+
+        let (expr_year, kind_year) = mysql_select_expr_and_kind("`y`", "year", "year");
+        assert_eq!(expr_year, "CAST(`y` AS CHAR) AS `y`");
+        assert!(matches!(kind_year, ColKind::Str));
+
+        let (expr_bit, kind_bit) = mysql_select_expr_and_kind("`b`", "bit", "bit(1)");
+        assert_eq!(expr_bit, "CAST(`b` AS UNSIGNED) AS `b`");
+        assert!(matches!(kind_bit, ColKind::Uint64));
+
+        let (expr_int, kind_int) = mysql_select_expr_and_kind("`id`", "bigint", "bigint unsigned");
+        assert_eq!(expr_int, "`id`");
+        assert!(matches!(kind_int, ColKind::Uint64));
     }
 }
