@@ -155,16 +155,82 @@
                 </button>
               </template>
               <template v-else>
-                <input
-                  v-model="targetDb"
-                  list="boba-migrate-target-dbs"
-                  type="text"
-                  placeholder="Nama database target"
-                  class="flex-1 min-w-0 px-2 py-1 bg-boba-900 border border-boba-750 rounded text-[11px] font-mono text-emerald-200 focus:outline-none focus:border-emerald-500"
-                />
-                <datalist id="boba-migrate-target-dbs">
-                  <option v-for="db in targetDatabases" :key="db" :value="db" />
-                </datalist>
+                <div ref="targetDbPickerRef" class="relative flex-1 min-w-0">
+                  <input
+                    v-model="targetDb"
+                    type="text"
+                    placeholder="Nama database target"
+                    @focus="handleTargetDbFocus"
+                    @input="handleTargetDbInput"
+                    @keydown.enter="targetDbDropdownOpen = false"
+                    :class="[
+                      'w-full py-1 pl-2 bg-boba-900 border border-boba-750 rounded text-[11px] font-mono text-emerald-200 focus:outline-none focus:border-emerald-500',
+                      targetDatabases.length > 0 ? 'pr-6' : 'pr-2'
+                    ]"
+                  />
+                  <button
+                    v-if="targetDatabases.length > 0"
+                    type="button"
+                    @click="toggleTargetDbDropdown"
+                    class="absolute right-1 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-emerald-300 rounded transition"
+                    title="Tampilkan daftar database target"
+                  >
+                    <Icon
+                      icon="lucide:chevron-down"
+                      :class="['w-3.5 h-3.5 transition-transform duration-150', targetDbDropdownOpen ? 'rotate-180 text-emerald-300' : '']"
+                    />
+                  </button>
+
+                  <!-- Custom searchable dropdown (replaces native datalist which hides all options when input is pre-filled in WebView2) -->
+                  <div
+                    v-if="targetDbDropdownOpen && targetDatabases.length > 0"
+                    class="absolute left-0 right-0 top-full mt-1 bg-[#111622] border border-emerald-700/60 rounded-lg shadow-2xl z-40 overflow-hidden"
+                  >
+                    <div class="px-2 py-1 bg-[#0b0f18] border-b border-boba-800 flex items-center justify-between text-[10px] text-slate-400">
+                      <span>{{ filteredTargetDatabases.length }} / {{ targetDatabases.length }} database</span>
+                      <button
+                        v-if="targetDbFilterActive && targetDb.trim()"
+                        type="button"
+                        @click="targetDbFilterActive = false"
+                        class="text-emerald-400 hover:text-emerald-300 hover:underline"
+                      >
+                        Tampilkan semua
+                      </button>
+                    </div>
+                    <div class="max-h-48 overflow-y-auto divide-y divide-boba-850/60 font-mono text-[11px]">
+                      <button
+                        v-if="targetDb.trim() && !targetDbExactExists && createTargetDb"
+                        type="button"
+                        @click="selectTargetDb(targetDb.trim())"
+                        class="w-full px-2.5 py-1.5 text-left flex items-center space-x-1.5 text-amber-200 bg-amber-950/30 hover:bg-amber-950/60 transition"
+                      >
+                        <Icon icon="lucide:plus-circle" class="w-3 h-3 text-amber-400 shrink-0" />
+                        <span class="truncate">Buat baru: <strong>{{ targetDb.trim() }}</strong></span>
+                      </button>
+                      <button
+                        v-for="db in filteredTargetDatabases"
+                        :key="db"
+                        type="button"
+                        @click="selectTargetDb(db)"
+                        :class="[
+                          'w-full px-2.5 py-1.5 text-left flex items-center justify-between transition',
+                          targetDb.trim() === db
+                            ? 'bg-emerald-950/70 text-emerald-200 font-semibold'
+                            : 'text-slate-200 hover:bg-boba-800/80 hover:text-white'
+                        ]"
+                      >
+                        <span class="truncate">{{ db }}</span>
+                        <Icon v-if="targetDb.trim() === db" icon="lucide:check" class="w-3 h-3 text-emerald-400 shrink-0" />
+                      </button>
+                      <div
+                        v-if="filteredTargetDatabases.length === 0"
+                        class="px-2.5 py-2 text-[10px] text-slate-500 font-sans italic text-center"
+                      >
+                        Tidak ada database yang cocok.
+                      </div>
+                    </div>
+                  </div>
+                </div>
                 <button
                   type="button"
                   :disabled="!targetConfig || testingTarget"
@@ -426,42 +492,78 @@
           </div>
 
           <!-- Tuning Numbers -->
-          <div class="grid grid-cols-3 gap-2 pt-1 border-t border-boba-800/80">
-            <div class="space-y-0.5">
-              <label class="text-[10px] text-slate-400">Paralel (1–8)</label>
-              <input
-                v-model.number="concurrency"
-                :disabled="isSqlite"
-                @blur="clampTuningValues"
-                type="number"
-                min="1"
-                max="8"
-                class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200 disabled:opacity-50"
-              />
+          <div class="space-y-2 pt-1 border-t border-boba-800/80">
+            <div class="grid grid-cols-3 gap-2">
+              <div class="space-y-0.5">
+                <label
+                  class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help"
+                  title="Jumlah tabel yang dimigrasikan bersamaan (1 worker = 1 koneksi sumber + target). SQLite selalu 1."
+                >
+                  <span>Paralel (1–8)</span>
+                  <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500" />
+                </label>
+                <input
+                  v-model.number="concurrency"
+                  :disabled="isSqlite"
+                  @blur="clampTuningValues"
+                  type="number"
+                  min="1"
+                  max="8"
+                  class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200 disabled:opacity-50"
+                />
+              </div>
+              <div class="space-y-0.5">
+                <label
+                  class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help"
+                  title="Jumlah baris per perintah INSERT/batch. Default 1000. Lebih besar = lebih cepat tapi boros RAM & lock lebih lama."
+                >
+                  <span>Batch (50–10k)</span>
+                  <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500" />
+                </label>
+                <input
+                  v-model.number="batchRows"
+                  @blur="clampTuningValues"
+                  type="number"
+                  min="50"
+                  max="10000"
+                  step="50"
+                  class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200"
+                />
+              </div>
+              <div class="space-y-0.5">
+                <label
+                  class="text-[10px] text-slate-400 flex items-center space-x-1 cursor-help"
+                  title="Batas ukuran per statement INSERT dalam KB (default 2048 KB). Wajib di bawah max_allowed_packet MySQL/MariaDB target."
+                >
+                  <span>Max Stmt (KB)</span>
+                  <Icon icon="lucide:info" class="w-2.5 h-2.5 text-slate-500" />
+                </label>
+                <input
+                  v-model.number="maxStmtKb"
+                  @blur="clampTuningValues"
+                  type="number"
+                  min="256"
+                  max="16384"
+                  step="256"
+                  class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200"
+                />
+              </div>
             </div>
-            <div class="space-y-0.5">
-              <label class="text-[10px] text-slate-400">Batch (50–10k)</label>
-              <input
-                v-model.number="batchRows"
-                @blur="clampTuningValues"
-                type="number"
-                min="50"
-                max="10000"
-                step="50"
-                class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200"
-              />
-            </div>
-            <div class="space-y-0.5">
-              <label class="text-[10px] text-slate-400">Max Stmt (KB)</label>
-              <input
-                v-model.number="maxStmtKb"
-                @blur="clampTuningValues"
-                type="number"
-                min="256"
-                max="16384"
-                step="256"
-                class="w-full px-2 py-1 bg-boba-950 border border-boba-800 rounded text-xs font-mono text-slate-200"
-              />
+
+            <!-- Tuning Explanation & Impact -->
+            <div class="p-2 rounded-lg bg-boba-950/70 border border-boba-800/80 text-[10px] leading-relaxed text-slate-400 space-y-1">
+              <div>
+                <strong class="text-sky-300">Paralel:</strong> jumlah tabel yang diproses bersamaan{{ isSqlite ? ' (SQLite dikunci 1)' : '' }}.
+                Makin tinggi = makin cepat, <span class="text-amber-300/90">dampak:</span> CPU/RAM/I/O &amp; koneksi server naik (risiko <em>too many connections</em> atau lag).
+              </div>
+              <div>
+                <strong class="text-emerald-300">Batch:</strong> jumlah baris per sekali kirim <code class="text-slate-300">INSERT</code>.
+                Makin besar = round-trip lebih sedikit, <span class="text-amber-300/90">dampak:</span> memori, durasi lock, &amp; ukuran retry/rollback per batch ikut besar (turunkan untuk kolom lebar/BLOB).
+              </div>
+              <div>
+                <strong class="text-indigo-300">Max Stmt (KB):</strong> batas ukuran 1 statement <code class="text-slate-300">INSERT</code> (berlaku mana yang tercapai dulu bersama Batch).
+                <span class="text-amber-300/90">Dampak:</span> terlalu kecil memperlambat tabel teks/JSON besar; terlalu besar (di atas <code class="text-slate-300">max_allowed_packet</code>) menyebabkan error paket ditolak server target.
+              </div>
             </div>
           </div>
 
@@ -736,8 +838,26 @@ const targetDatabases = ref<string[]>([]);
 const sourceDb = ref('');
 const targetConnectionId = ref('');
 const targetDb = ref('');
+const targetDbPickerRef = ref<HTMLElement | null>(null);
+const targetDbDropdownOpen = ref(false);
+const targetDbFilterActive = ref(false);
 const testingTarget = ref(false);
 const targetCheckMessage = ref('');
+
+const targetDbExactExists = computed(() => {
+  const desired = targetDb.value.trim();
+  if (!desired) return false;
+  return targetDatabases.value.some(
+    d => d === desired || (isMysql.value && d.toLowerCase() === desired.toLowerCase())
+  );
+});
+
+const filteredTargetDatabases = computed(() => {
+  if (!targetDbFilterActive.value) return targetDatabases.value;
+  const q = targetDb.value.trim().toLowerCase();
+  if (!q) return targetDatabases.value;
+  return targetDatabases.value.filter(d => d.toLowerCase().includes(q));
+});
 
 const objects = ref<DbMigrateObjectsSummary | null>(null);
 type ObjectTabKey = 'tables' | 'views' | 'triggers' | 'routines' | 'events';
@@ -1110,6 +1230,8 @@ async function loadSourceDatabaseList(): Promise<boolean> {
 
 function onTargetConnectionChange() {
   targetDatabases.value = [];
+  targetDbDropdownOpen.value = false;
+  targetDbFilterActive.value = false;
   targetCheckMessage.value = '';
   const conn = targetConfig.value;
   if (!conn) return;
@@ -1117,6 +1239,48 @@ function onTargetConnectionChange() {
     targetDb.value = conn.sqlite_path || '';
   } else {
     targetDb.value = conn.database || sourceDb.value || '';
+  }
+}
+
+function handleTargetDbFocus() {
+  if (targetDatabases.value.length > 0) {
+    targetDbFilterActive.value = false;
+    targetDbDropdownOpen.value = true;
+  }
+}
+
+function handleTargetDbInput() {
+  if (targetDatabases.value.length > 0) {
+    targetDbFilterActive.value = true;
+    targetDbDropdownOpen.value = true;
+  }
+}
+
+function toggleTargetDbDropdown() {
+  if (targetDatabases.value.length === 0) return;
+  targetDbFilterActive.value = false;
+  targetDbDropdownOpen.value = !targetDbDropdownOpen.value;
+}
+
+function selectTargetDb(db: string) {
+  targetDb.value = db;
+  targetDbFilterActive.value = false;
+  targetDbDropdownOpen.value = false;
+  const exists = targetDatabases.value.some(
+    d => d === db || (isMysql.value && d.toLowerCase() === db.toLowerCase())
+  );
+  if (exists) {
+    targetCheckMessage.value = `Database target '${db}' dipilih (${targetDatabases.value.length} database tersedia).`;
+  } else if (createTargetDb.value) {
+    targetCheckMessage.value = `Database '${db}' akan dibuat otomatis saat migrasi dimulai.`;
+  }
+}
+
+function handleWindowMousedown(e: MouseEvent) {
+  if (!targetDbDropdownOpen.value) return;
+  const el = targetDbPickerRef.value;
+  if (el && !el.contains(e.target as Node)) {
+    targetDbDropdownOpen.value = false;
   }
 }
 
@@ -1131,6 +1295,12 @@ async function testTargetAndLoadDbs() {
       : { ...targetConfig.value, database: undefined };
     const overview = await tauriBridge.dbmsGetSchemaOverview(serverCfg, undefined);
     targetDatabases.value = overview.databases || [];
+    if (targetDatabases.value.length > 0) {
+      targetDbFilterActive.value = false;
+      targetDbDropdownOpen.value = true;
+    } else {
+      targetDbDropdownOpen.value = false;
+    }
     const desired = targetDbLabel.value.trim();
     const exists = desired
       ? targetDatabases.value.some(d => d === desired || (isMysql.value && d.toLowerCase() === desired.toLowerCase()))
@@ -1285,8 +1455,14 @@ watch(
 );
 
 function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && confirmModalOpen.value) {
-    confirmModalOpen.value = false;
+  if (e.key === 'Escape') {
+    if (targetDbDropdownOpen.value) {
+      targetDbDropdownOpen.value = false;
+      return;
+    }
+    if (confirmModalOpen.value) {
+      confirmModalOpen.value = false;
+    }
   }
 }
 
@@ -1324,6 +1500,7 @@ async function applyContext(ctx: any) {
 
 onMounted(async () => {
   window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('mousedown', handleWindowMousedown);
   migrateQueueStore.setToastScope(props.windowKey || null);
   await migrateQueueStore.ensureListener();
 
@@ -1362,6 +1539,7 @@ onMounted(async () => {
 onUnmounted(() => {
   contextDisposed = true;
   window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('mousedown', handleWindowMousedown);
   if (unlistenCtx) unlistenCtx();
 });
 </script>
