@@ -832,7 +832,16 @@
             </div>
 
             <div class="flex items-center space-x-1.5">
-              <!-- Bulk Delete Button if Rows Selected -->
+              <!-- Bulk Actions if Rows Selected -->
+              <button
+                v-if="selectedRowIndices.length > 0 && activeTable"
+                @click="openBulkEditModal"
+                class="px-2.5 py-1 bg-sky-700 hover:bg-sky-600 text-white rounded text-[11px] font-medium transition flex items-center space-x-1 shadow"
+                :title="`Edit atau Find & Replace ${selectedRowIndices.length} baris yang dipilih`"
+              >
+                <Icon icon="lucide:edit-3" class="w-3.5 h-3.5" />
+                <span>Edit Terpilih ({{ selectedRowIndices.length }})</span>
+              </button>
               <button
                 v-if="selectedRowIndices.length > 0"
                 @click="confirmBulkDeleteRows"
@@ -962,22 +971,47 @@
           </div>
         </div>
 
-        <!-- Unsaved Pending Edits & Draft Rows Banner (Commit / Rollback Controls) -->
+        <!-- Unsaved Pending Edits & Draft Rows Banner (Commit / Preview / Rollback Controls) -->
         <div
           v-if="(pendingEditsCount > 0 || (pendingNewRows && pendingNewRows.length > 0)) && activeViewTab === 'data'"
-          class="px-3.5 py-2 bg-[#1c1409] border-b border-amber-600/70 flex items-center justify-between text-xs font-sans shadow-md animate-in fade-in shrink-0 select-none"
+          class="px-3.5 py-2 bg-[#1c1409] border-b border-amber-600/70 flex items-center justify-between text-xs font-sans shadow-md animate-in fade-in shrink-0 select-none gap-2"
         >
-          <div class="flex items-center space-x-2.5 text-amber-200">
-            <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-            <span class="font-bold">
+          <div class="flex items-center space-x-2.5 text-amber-200 min-w-0">
+            <span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
+            <span class="font-bold truncate">
               <span v-if="pendingEditsCount > 0">{{ pendingEditsCount }} sel diedit</span>
               <span v-if="pendingEditsCount > 0 && pendingNewRows?.length > 0"> & </span>
               <span v-if="pendingNewRows?.length > 0">{{ pendingNewRows.length }} baris draft baru</span>
               (belum di-commit ke database).
             </span>
+            <span
+              v-if="pendingValidationErrorCount > 0"
+              class="px-1.5 py-0.5 rounded bg-rose-950 border border-rose-500/70 text-rose-200 text-[10px] font-semibold shrink-0"
+              title="Ada sel yang tidak sesuai tipe/aturan kolom"
+            >
+              {{ pendingValidationErrorCount }} error validasi
+            </span>
           </div>
 
-          <div class="flex items-center space-x-2">
+          <div class="flex items-center space-x-2 shrink-0">
+            <button
+              v-if="canUndoPendingEdit"
+              @click="undoLastPendingEdit"
+              title="Urungkan edit sel terakhir (Ctrl+Z)"
+              class="px-2.5 py-1 bg-boba-900 hover:bg-boba-800 text-slate-300 hover:text-white rounded border border-boba-700 text-xs font-medium transition flex items-center space-x-1"
+            >
+              <Icon icon="lucide:undo-2" class="w-3.5 h-3.5 text-amber-300" />
+              <span>Undo</span>
+            </button>
+            <button
+              @click="openCommitPreviewModal"
+              :disabled="committingEdits"
+              title="Tinjau SQL UPDATE/INSERT sebelum commit"
+              class="px-2.5 py-1 bg-boba-900 hover:bg-boba-800 text-sky-300 hover:text-sky-200 rounded border border-sky-700/70 text-xs font-medium transition flex items-center space-x-1"
+            >
+              <Icon icon="lucide:file-code" class="w-3.5 h-3.5" />
+              <span>Lihat SQL</span>
+            </button>
             <button
               @click="rollbackPendingEdits"
               class="px-3 py-1 bg-boba-900 hover:bg-boba-800 text-slate-300 hover:text-white rounded border border-boba-700 text-xs font-medium transition flex items-center space-x-1.5"
@@ -988,6 +1022,7 @@
             <button
               @click="commitPendingEdits"
               :disabled="committingEdits"
+              title="Simpan semua perubahan ke database (Ctrl+S)"
               class="px-4 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded font-bold text-xs shadow-lg transition flex items-center space-x-1.5"
             >
               <span v-if="committingEdits" class="w-3 h-3 border border-white border-t-transparent rounded-full animate-spin"></span>
@@ -1111,36 +1146,121 @@
                     @contextmenu.prevent.stop="openCellContextMenu($event, rIdx, cIdx, row, val)"
                     :style="queryResult.columns[cIdx] && columnWidths[queryResult.columns[cIdx]] ? { maxWidth: `${columnWidths[queryResult.columns[cIdx]]}px`, width: `${columnWidths[queryResult.columns[cIdx]]}px` } : {}"
                     :class="[
-                      'px-3 py-1 border-r border-boba-850 text-slate-300 whitespace-nowrap max-w-xs truncate cursor-pointer relative',
+                      'border-r border-boba-850 text-slate-300 whitespace-nowrap max-w-xs cursor-pointer relative',
                       editingCell?.rIdx === rIdx && editingCell?.cIdx === cIdx
-                        ? 'p-0.5 bg-sky-950 ring-1 ring-sky-400'
-                        : selectedGridCell?.rIdx === rIdx && selectedGridCell?.cIdx === cIdx
-                        ? (isCellPending(rIdx, cIdx) ? 'bg-amber-950/80 text-amber-200 border-amber-600/70 font-semibold ring-2 ring-inset ring-sky-400' : 'bg-sky-950/60 text-sky-100 ring-1 ring-inset ring-sky-400')
-                        : (isCellPending(rIdx, cIdx) ? 'bg-amber-950/80 text-amber-200 border-amber-600/70 font-semibold ring-1 ring-amber-500/50' : 'hover:bg-sky-950/40')
+                        ? 'p-0.5 bg-sky-950 ring-1 ring-sky-400 z-10'
+                        : 'px-3 py-1 truncate ' + (
+                            pendingEditErrors[`${rIdx}_${cIdx}`]
+                              ? (selectedGridCell?.rIdx === rIdx && selectedGridCell?.cIdx === cIdx
+                                  ? 'bg-rose-950/80 text-rose-200 font-semibold ring-2 ring-inset ring-rose-400'
+                                  : 'bg-rose-950/70 text-rose-200 font-semibold ring-1 ring-inset ring-rose-500')
+                              : selectedGridCell?.rIdx === rIdx && selectedGridCell?.cIdx === cIdx
+                                ? (isCellPending(rIdx, cIdx) ? 'bg-amber-950/80 text-amber-200 border-amber-600/70 font-semibold ring-2 ring-inset ring-sky-400' : 'bg-sky-950/60 text-sky-100 ring-1 ring-inset ring-sky-400')
+                                : (isCellPending(rIdx, cIdx) ? 'bg-amber-950/80 text-amber-200 border-amber-600/70 font-semibold ring-1 ring-amber-500/50' : 'hover:bg-sky-950/40')
+                          )
                     ]"
-                    :title="isCellPending(rIdx, cIdx) ? `Perubahan belum disimpan (Sebelumnya: ${pendingEdits[`${rIdx}_${cIdx}`]?.oldVal})` : (typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val))"
+                    :title="getCellTooltip(rIdx, cIdx, val)"
                   >
-                    <!-- Indicator dot for pending edits -->
-                    <span
-                      v-if="isCellPending(rIdx, cIdx)"
-                      class="inline-block w-1.5 h-1.5 rounded-full bg-amber-400 mr-1 animate-pulse"
-                      title="Perubahan belum di-commit"
-                    ></span>
-
-                    <!-- Active Inline Cell Input -->
-                    <input
+                    <!-- Active Inline Cell Editor (Typed + Explicit NULL/Now Controls) -->
+                    <div
                       v-if="editingCell?.rIdx === rIdx && editingCell?.cIdx === cIdx"
-                      ref="inlineInputRef"
-                      v-model="editingCell.tempValue"
-                      @keydown.enter.prevent="saveInlineCellEdit(rIdx, cIdx)"
-                      @keydown.esc.prevent="cancelInlineCellEdit"
-                      @blur="saveInlineCellEdit(rIdx, cIdx)"
-                      class="w-full bg-[#070a12] border border-sky-400 text-sky-200 px-1.5 py-0.5 rounded text-xs font-mono outline-none shadow-inner"
-                    />
+                      class="flex items-center gap-0.5 min-w-[120px]"
+                    >
+                      <select
+                        v-if="editingCell.kind === 'boolean'"
+                        ref="inlineInputRef"
+                        v-model="editingCell.tempValue"
+                        @change="editingCell.isNull = editingCell.tempValue === '__NULL__'"
+                        @keydown.enter.prevent="saveInlineCellEdit(rIdx, cIdx, { returnFocus: true, moveRowDelta: $event.shiftKey ? -1 : 1 })"
+                        @keydown.tab.prevent="saveInlineCellEdit(rIdx, cIdx, { moveColDelta: $event.shiftKey ? -1 : 1 })"
+                        @keydown.esc.prevent="cancelInlineCellEdit(true)"
+                        @blur="handleInlineBlur(rIdx, cIdx)"
+                        class="flex-1 min-w-0 bg-[#070a12] border border-sky-400 text-sky-200 px-1 py-0.5 rounded text-xs font-mono outline-none"
+                      >
+                        <option value="1">TRUE (1)</option>
+                        <option value="0">FALSE (0)</option>
+                        <option value="__NULL__">NULL</option>
+                      </select>
+
+                      <select
+                        v-else-if="editingCell.kind === 'enum' && editingCell.options.length > 0"
+                        ref="inlineInputRef"
+                        v-model="editingCell.tempValue"
+                        @change="editingCell.isNull = editingCell.tempValue === '__NULL__'"
+                        @keydown.enter.prevent="saveInlineCellEdit(rIdx, cIdx, { returnFocus: true, moveRowDelta: $event.shiftKey ? -1 : 1 })"
+                        @keydown.tab.prevent="saveInlineCellEdit(rIdx, cIdx, { moveColDelta: $event.shiftKey ? -1 : 1 })"
+                        @keydown.esc.prevent="cancelInlineCellEdit(true)"
+                        @blur="handleInlineBlur(rIdx, cIdx)"
+                        class="flex-1 min-w-0 bg-[#070a12] border border-sky-400 text-sky-200 px-1 py-0.5 rounded text-xs font-mono outline-none"
+                      >
+                        <option value="__NULL__">NULL</option>
+                        <option v-for="opt in editingCell.options" :key="opt" :value="opt">{{ opt }}</option>
+                      </select>
+
+                      <input
+                        v-else-if="editingCell.kind === 'date' || editingCell.kind === 'datetime' || editingCell.kind === 'time'"
+                        ref="inlineInputRef"
+                        v-model="editingCell.tempValue"
+                        :type="editingCell.kind === 'datetime' ? 'datetime-local' : editingCell.kind"
+                        :step="editingCell.kind === 'date' ? undefined : '1'"
+                        @input="editingCell.isNull = false"
+                        @keydown.enter.prevent="saveInlineCellEdit(rIdx, cIdx, { returnFocus: true, moveRowDelta: $event.shiftKey ? -1 : 1 })"
+                        @keydown.tab.prevent="saveInlineCellEdit(rIdx, cIdx, { moveColDelta: $event.shiftKey ? -1 : 1 })"
+                        @keydown.esc.prevent="cancelInlineCellEdit(true)"
+                        @blur="handleInlineBlur(rIdx, cIdx)"
+                        class="flex-1 min-w-0 bg-[#070a12] border border-sky-400 text-sky-200 px-1 py-0.5 rounded text-xs font-mono outline-none"
+                      />
+
+                      <input
+                        v-else
+                        ref="inlineInputRef"
+                        v-model="editingCell.tempValue"
+                        :placeholder="editingCell.isNull ? 'NULL' : (editingCell.kind === 'text' ? '(kosong)' : '')"
+                        @input="editingCell.isNull = false"
+                        @keydown.enter.prevent="saveInlineCellEdit(rIdx, cIdx, { returnFocus: true, moveRowDelta: $event.shiftKey ? -1 : 1 })"
+                        @keydown.tab.prevent="saveInlineCellEdit(rIdx, cIdx, { moveColDelta: $event.shiftKey ? -1 : 1 })"
+                        @keydown.esc.prevent="cancelInlineCellEdit(true)"
+                        @keydown.ctrl.delete.prevent="saveInlineCellEdit(rIdx, cIdx, { returnFocus: true, forceNull: true })"
+                        @keydown.ctrl.backspace.prevent="saveInlineCellEdit(rIdx, cIdx, { returnFocus: true, forceNull: true })"
+                        @blur="handleInlineBlur(rIdx, cIdx)"
+                        class="flex-1 min-w-0 bg-[#070a12] border border-sky-400 text-sky-200 px-1.5 py-0.5 rounded text-xs font-mono outline-none shadow-inner"
+                      />
+
+                      <button
+                        v-if="editingCell.kind === 'date' || editingCell.kind === 'datetime' || editingCell.kind === 'time'"
+                        type="button"
+                        @mousedown.prevent="setInlineEditorNow"
+                        title="Isi tanggal/waktu sekarang"
+                        class="px-1 py-0.5 bg-sky-900/80 hover:bg-sky-700 text-sky-200 rounded text-[9px] font-sans shrink-0"
+                      >
+                        Now
+                      </button>
+
+                      <button
+                        v-if="editingCell.kind !== 'boolean' && editingCell.kind !== 'enum'"
+                        type="button"
+                        @mousedown.prevent="saveInlineCellEdit(rIdx, cIdx, { returnFocus: true, forceNull: true })"
+                        title="Set nilai sel ke SQL NULL (Ctrl+Delete)"
+                        class="px-1 py-0.5 bg-slate-800 hover:bg-amber-900/80 text-slate-300 hover:text-amber-200 rounded text-[9px] font-mono shrink-0"
+                      >
+                        NULL
+                      </button>
+                    </div>
 
                     <!-- Render Cell Value -->
                     <template v-else>
+                      <span
+                        v-if="pendingEditErrors[`${rIdx}_${cIdx}`]"
+                        class="inline-block w-1.5 h-1.5 rounded-full bg-rose-400 mr-1"
+                        :title="pendingEditErrors[`${rIdx}_${cIdx}`]"
+                      ></span>
+                      <span
+                        v-else-if="isCellPending(rIdx, cIdx)"
+                        class="inline-block w-1.5 h-1.5 rounded-full bg-amber-400 mr-1 animate-pulse"
+                        title="Perubahan belum di-commit"
+                      ></span>
                       <span v-if="val === null" class="text-slate-600 italic">NULL</span>
+                      <span v-else-if="val === ''" class="text-slate-600 italic text-[10px]">(kosong)</span>
                       <span v-else-if="typeof val === 'boolean'" :class="val ? 'text-emerald-400' : 'text-rose-400'">
                         {{ val ? 'TRUE' : 'FALSE' }}
                       </span>
@@ -2674,6 +2794,22 @@
         <span>Edit Nilai Sel (Inline)</span>
       </button>
       <button
+        v-if="activeTable"
+        @click="handleCellContextAction('set_null')"
+        class="w-full text-left px-2.5 py-1 hover:bg-amber-700 hover:text-white flex items-center space-x-2 transition"
+      >
+        <Icon icon="lucide:ban" class="w-3.5 h-3.5 text-amber-400" />
+        <span>Set Nilai ke NULL</span>
+      </button>
+      <button
+        v-if="isCellPending(cellContextMenu.rIdx, cellContextMenu.cIdx)"
+        @click="handleCellContextAction('revert_cell')"
+        class="w-full text-left px-2.5 py-1 hover:bg-amber-700 hover:text-white flex items-center space-x-2 transition text-amber-300"
+      >
+        <Icon icon="lucide:undo-2" class="w-3.5 h-3.5 text-amber-400" />
+        <span>Kembalikan Nilai Awal</span>
+      </button>
+      <button
         @click="handleCellContextAction('edit_row')"
         class="w-full text-left px-2.5 py-1 hover:bg-sky-600 hover:text-white flex items-center space-x-2 transition"
       >
@@ -2754,18 +2890,94 @@
 
         <div class="space-y-2.5">
           <div v-for="col in activeTable.columns" :key="col.name" class="space-y-1">
-            <div class="flex items-center justify-between text-xs">
-              <div class="flex items-center space-x-1.5">
-                <span class="font-semibold text-slate-200 font-mono">{{ col.name }}</span>
-                <span v-if="col.is_primary_key" class="text-[9px] px-1 bg-amber-950 text-amber-300 rounded font-mono">PK</span>
+            <div class="flex items-center justify-between text-xs gap-2">
+              <div class="flex items-center space-x-1.5 min-w-0">
+                <span class="font-semibold text-slate-200 font-mono truncate">{{ col.name }}</span>
+                <span v-if="col.is_primary_key" class="text-[9px] px-1 bg-amber-950 text-amber-300 rounded font-mono shrink-0">PK</span>
+                <span v-if="!col.is_nullable" class="text-[9px] px-1 bg-rose-950/70 text-rose-300 rounded font-mono shrink-0">NOT NULL</span>
               </div>
-              <span class="text-[10px] text-slate-500 font-mono">({{ col.data_type }})</span>
+              <div class="flex items-center space-x-1.5 shrink-0">
+                <span class="text-[10px] text-slate-500 font-mono">({{ col.data_type }})</span>
+                <button
+                  v-if="detectColumnInputKind(col.data_type) === 'date' || detectColumnInputKind(col.data_type) === 'datetime' || detectColumnInputKind(col.data_type) === 'time'"
+                  type="button"
+                  @click="setRowFormNow(col)"
+                  class="px-1.5 py-0.5 bg-sky-950 hover:bg-sky-800 border border-sky-700/70 text-sky-300 rounded text-[9px] font-sans"
+                >
+                  Sekarang
+                </button>
+                <button
+                  v-if="detectColumnInputKind(col.data_type) === 'json'"
+                  type="button"
+                  @click="formatRowFormJson(col.name)"
+                  class="px-1.5 py-0.5 bg-purple-950 hover:bg-purple-800 border border-purple-700/70 text-purple-300 rounded text-[9px] font-sans"
+                >
+                  Format JSON
+                </button>
+                <button
+                  type="button"
+                  @click="toggleRowFormNull(col.name)"
+                  :class="[
+                    'px-1.5 py-0.5 rounded text-[9px] font-mono border transition',
+                    rowFormNulls[col.name]
+                      ? 'bg-amber-900/80 border-amber-500 text-amber-200 font-bold'
+                      : 'bg-boba-950 border-boba-700 text-slate-400 hover:text-amber-200'
+                  ]"
+                >
+                  NULL
+                </button>
+              </div>
             </div>
+
+            <select
+              v-if="detectColumnInputKind(col.data_type) === 'boolean'"
+              v-model="rowFormValues[col.name]"
+              @change="rowFormNulls[col.name] = rowFormValues[col.name] === '__NULL__'"
+              class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent rounded px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none"
+            >
+              <option value="__NULL__">NULL</option>
+              <option value="1">TRUE (1)</option>
+              <option value="0">FALSE (0)</option>
+            </select>
+
+            <select
+              v-else-if="detectColumnInputKind(col.data_type) === 'enum' && parseEnumSetOptions(col.data_type).length > 0"
+              v-model="rowFormValues[col.name]"
+              @change="rowFormNulls[col.name] = rowFormValues[col.name] === '__NULL__'"
+              class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent rounded px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none"
+            >
+              <option value="__NULL__">NULL</option>
+              <option v-for="opt in parseEnumSetOptions(col.data_type)" :key="opt" :value="opt">{{ opt }}</option>
+            </select>
+
             <input
+              v-else-if="detectColumnInputKind(col.data_type) === 'date' || detectColumnInputKind(col.data_type) === 'datetime' || detectColumnInputKind(col.data_type) === 'time'"
+              v-model="rowFormValues[col.name]"
+              :type="detectColumnInputKind(col.data_type) === 'datetime' ? 'datetime-local' : detectColumnInputKind(col.data_type)"
+              :step="detectColumnInputKind(col.data_type) === 'date' ? undefined : '1'"
+              :disabled="Boolean(rowFormNulls[col.name])"
+              @input="rowFormNulls[col.name] = false"
+              class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent disabled:opacity-40 rounded px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none"
+            />
+
+            <textarea
+              v-else-if="detectColumnInputKind(col.data_type) === 'json'"
+              v-model="rowFormValues[col.name]"
+              rows="3"
+              :disabled="Boolean(rowFormNulls[col.name])"
+              :placeholder="rowFormNulls[col.name] ? 'NULL' : '{...}'"
+              @input="rowFormNulls[col.name] = false"
+              class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent disabled:opacity-40 rounded px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none"
+            ></textarea>
+
+            <input
+              v-else
               v-model="rowFormValues[col.name]"
               type="text"
-              :placeholder="col.default_value ? `Default: ${col.default_value}` : (col.is_nullable ? 'NULL' : 'Wajib diisi')"
-              class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent rounded px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none"
+              :disabled="Boolean(rowFormNulls[col.name])"
+              :placeholder="rowFormNulls[col.name] ? 'NULL (klik NULL untuk ubah)' : (col.default_value ? `Default: ${col.default_value}` : (col.is_nullable ? 'String kosong (\'\')' : 'Wajib diisi'))"
+              @input="rowFormNulls[col.name] = false"
+              class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent disabled:opacity-40 rounded px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none"
             />
           </div>
         </div>
@@ -2787,28 +2999,317 @@
       </div>
     </div>
 
-    <!-- Cell Detail Drawer / Modal -->
+    <!-- Cell Detail Editor Modal (Editable + JSON Formatter + Explicit NULL) -->
     <div
       v-if="selectedCell"
       class="fixed inset-0 bg-boba-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
     >
-      <div class="bg-boba-900 border border-boba-700 rounded-xl max-w-xl w-full p-5 shadow-2xl space-y-3 font-sans">
-        <div class="flex items-center justify-between border-b border-boba-800 pb-2">
-          <div class="font-bold text-xs text-sky-400 font-mono">Field: {{ selectedCell.column }}</div>
-          <button @click="selectedCell = null" class="text-slate-400 hover:text-white text-xs">✕</button>
+      <div class="bg-boba-900 border border-boba-700 rounded-xl max-w-2xl w-full p-5 shadow-2xl space-y-3 font-sans">
+        <div class="flex items-center justify-between border-b border-boba-800 pb-2 gap-2">
+          <div class="flex items-center space-x-2 min-w-0">
+            <div class="font-bold text-xs text-sky-400 font-mono truncate">Field: {{ selectedCell.column }}</div>
+            <span v-if="selectedCell.colMeta?.data_type" class="text-[10px] px-1.5 py-0.5 rounded bg-boba-950 border border-boba-800 text-slate-400 font-mono shrink-0">
+              {{ selectedCell.colMeta.data_type }}
+            </span>
+            <span v-if="selectedCell.isNull" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-950 border border-amber-600/70 text-amber-300 font-mono shrink-0">
+              NULL
+            </span>
+          </div>
+          <button @click="closeCellDetailModal" class="text-slate-400 hover:text-white text-xs shrink-0">✕</button>
         </div>
+
+        <div v-if="selectedCell.editable" class="flex items-center justify-between gap-2 text-[11px]">
+          <div class="flex items-center space-x-1.5">
+            <button
+              type="button"
+              @click="formatCellDetailJson"
+              class="px-2 py-1 bg-purple-950/80 hover:bg-purple-800 border border-purple-700/70 text-purple-200 rounded transition flex items-center space-x-1"
+            >
+              <Icon icon="lucide:braces" class="w-3 h-3" />
+              <span>Format & Validasi JSON</span>
+            </button>
+            <button
+              v-if="selectedCell.kind === 'date' || selectedCell.kind === 'datetime' || selectedCell.kind === 'time'"
+              type="button"
+              @click="selectedCell.draftText = formatCurrentTimestampForKind(selectedCell.kind); selectedCell.isNull = false; selectedCell.jsonError = null"
+              class="px-2 py-1 bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 rounded transition"
+            >
+              Sekarang
+            </button>
+            <button
+              type="button"
+              @click="selectedCell.isNull = !selectedCell.isNull; selectedCell.jsonError = null"
+              :class="[
+                'px-2 py-1 rounded border font-mono transition',
+                selectedCell.isNull
+                  ? 'bg-amber-900/80 border-amber-500 text-amber-100 font-bold'
+                  : 'bg-boba-950 border-boba-700 text-slate-300 hover:text-amber-200'
+              ]"
+            >
+              {{ selectedCell.isNull ? 'NULL Aktif' : 'Set NULL' }}
+            </button>
+          </div>
+          <span class="text-[10px] text-slate-500">Kosong = <code class="text-slate-300">''</code> (bukan NULL)</span>
+        </div>
+
         <textarea
-          :value="typeof selectedCell.value === 'object' ? JSON.stringify(selectedCell.value, null, 2) : String(selectedCell.value)"
-          readonly
+          v-model="selectedCell.draftText"
+          :readonly="!selectedCell.editable"
+          :disabled="selectedCell.editable && selectedCell.isNull"
+          :placeholder="selectedCell.isNull ? 'Nilai akan disimpan sebagai SQL NULL' : 'Ketik nilai sel...'"
+          @input="selectedCell.isNull = false; selectedCell.jsonError = null"
           rows="12"
-          class="w-full bg-boba-950 border border-boba-800 rounded-lg p-3 text-xs font-mono text-slate-200 focus:outline-none"
+          class="w-full bg-boba-950 border border-boba-800 focus:border-sky-500 disabled:opacity-40 rounded-lg p-3 text-xs font-mono text-slate-200 focus:outline-none"
         ></textarea>
-        <div class="flex justify-end">
+
+        <div v-if="selectedCell.jsonError" class="text-[11px] text-rose-300 bg-rose-950/60 border border-rose-800 rounded px-2.5 py-1.5 font-mono">
+          {{ selectedCell.jsonError }}
+        </div>
+
+        <div class="flex items-center justify-end space-x-2">
           <button
-            @click="selectedCell = null"
+            @click="closeCellDetailModal"
             class="px-4 py-1.5 bg-boba-800 hover:bg-boba-700 text-slate-300 rounded text-xs"
           >
-            Tutup
+            {{ selectedCell.editable ? 'Batal' : 'Tutup' }}
+          </button>
+          <button
+            v-if="selectedCell.editable"
+            @click="saveCellDetailModal"
+            class="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-xs font-semibold shadow"
+          >
+            Simpan ke Draft
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Preview SQL Commit Modal -->
+    <div
+      v-if="isCommitPreviewOpen"
+      class="fixed inset-0 bg-boba-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+    >
+      <div class="bg-boba-900 border border-boba-700 rounded-xl max-w-2xl w-full p-5 shadow-2xl space-y-3 font-sans max-h-[85vh] flex flex-col">
+        <div class="flex items-center justify-between border-b border-boba-800 pb-2">
+          <div>
+            <div class="font-bold text-sm text-slate-100">Preview SQL Sebelum Commit</div>
+            <div class="text-[11px] text-slate-400">
+              {{ commitPreviewResult.updateStatements.length }} UPDATE &bull; {{ commitPreviewResult.insertStatements.length }} INSERT
+            </div>
+          </div>
+          <button @click="isCommitPreviewOpen = false" class="text-slate-400 hover:text-white text-xs">✕</button>
+        </div>
+
+        <div
+          v-if="commitPreviewResult.blockedError"
+          class="p-2.5 bg-rose-950/70 border border-rose-700 rounded text-xs text-rose-200"
+        >
+          {{ commitPreviewResult.blockedError }}
+        </div>
+
+        <div
+          v-if="commitPreviewResult.validationErrors.length > 0"
+          class="p-2.5 bg-amber-950/70 border border-amber-600/70 rounded text-[11px] text-amber-200 space-y-1 max-h-28 overflow-y-auto"
+        >
+          <div class="font-bold">Peringatan Validasi ({{ commitPreviewResult.validationErrors.length }}):</div>
+          <div v-for="(err, idx) in commitPreviewResult.validationErrors" :key="idx" class="font-mono">{{ err }}</div>
+        </div>
+
+        <pre class="flex-1 min-h-[160px] overflow-auto bg-boba-950 border border-boba-800 rounded-lg p-3 text-xs font-mono text-sky-200 whitespace-pre-wrap break-all">{{ commitPreviewResult.sqlText || '-- Tidak ada statement SQL yang dihasilkan' }}</pre>
+
+        <div class="flex items-center justify-between pt-2 border-t border-boba-800 gap-2">
+          <label class="flex items-center space-x-2 text-xs text-slate-300 cursor-pointer select-none">
+            <input
+              v-model="commitUseTransaction"
+              type="checkbox"
+              class="rounded border-slate-700 bg-boba-950 text-sky-500 focus:ring-0"
+            />
+            <span>Gunakan Transaksi (rollback otomatis bila ada error)</span>
+          </label>
+          <div class="flex items-center space-x-2">
+            <button
+              type="button"
+              @click="copyCommitPreviewSql"
+              :disabled="!commitPreviewResult.sqlText"
+              class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 disabled:opacity-50 text-slate-200 rounded text-xs"
+            >
+              Salin SQL
+            </button>
+            <button
+              type="button"
+              @click="isCommitPreviewOpen = false"
+              class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 text-slate-300 rounded text-xs"
+            >
+              Tutup
+            </button>
+            <button
+              type="button"
+              @click="isCommitPreviewOpen = false; commitPendingEdits()"
+              :disabled="committingEdits || Boolean(commitPreviewResult.blockedError) || commitPreviewResult.allStatements.length === 0"
+              class="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded text-xs font-semibold shadow"
+            >
+              Commit Sekarang
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bulk Edit / Find & Replace Selected Rows Modal -->
+    <div
+      v-if="isBulkEditModalOpen && activeTable"
+      class="fixed inset-0 bg-boba-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+    >
+      <div class="bg-boba-900 border border-boba-700 rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4 font-sans">
+        <div class="flex items-center justify-between border-b border-boba-800 pb-2">
+          <div>
+            <div class="font-bold text-sm text-slate-100">Edit Massal ({{ selectedRowIndices.length }} baris terpilih)</div>
+            <div class="text-[11px] text-slate-400">Perubahan masuk ke draft sebelum di-commit ke database.</div>
+          </div>
+          <button @click="isBulkEditModalOpen = false" class="text-slate-400 hover:text-white text-xs">✕</button>
+        </div>
+
+        <div class="space-y-3 text-xs">
+          <div class="space-y-1">
+            <label class="text-slate-300 font-medium">Kolom Target</label>
+            <select
+              v-model="bulkEditForm.column"
+              class="w-full bg-boba-950 border border-boba-700 focus:border-sky-500 rounded px-2.5 py-1.5 text-slate-100 font-mono focus:outline-none"
+            >
+              <option v-for="col in (queryResult?.columns || [])" :key="col" :value="col">{{ col }}</option>
+            </select>
+          </div>
+
+          <div class="flex rounded-lg overflow-hidden border border-boba-700">
+            <button
+              type="button"
+              @click="bulkEditForm.mode = 'set'"
+              :class="['flex-1 py-1.5 text-xs font-medium transition', bulkEditForm.mode === 'set' ? 'bg-sky-700 text-white' : 'bg-boba-950 text-slate-400 hover:text-slate-200']"
+            >
+              Set Nilai Sama
+            </button>
+            <button
+              type="button"
+              @click="bulkEditForm.mode = 'replace'"
+              :class="['flex-1 py-1.5 text-xs font-medium transition', bulkEditForm.mode === 'replace' ? 'bg-sky-700 text-white' : 'bg-boba-950 text-slate-400 hover:text-slate-200']"
+            >
+              Find &amp; Replace
+            </button>
+          </div>
+
+          <template v-if="bulkEditForm.mode === 'set'">
+            <div class="space-y-1">
+              <div class="flex items-center justify-between">
+                <label class="text-slate-300 font-medium">Nilai Baru</label>
+                <div class="flex items-center space-x-1">
+                  <button
+                    v-if="bulkEditColKind === 'date' || bulkEditColKind === 'datetime' || bulkEditColKind === 'time'"
+                    type="button"
+                    @click="bulkEditForm.value = formatCurrentTimestampForKind(bulkEditColKind); bulkEditForm.isNull = false"
+                    class="px-1.5 py-0.5 bg-sky-950 hover:bg-sky-800 border border-sky-700/70 text-sky-300 rounded text-[10px]"
+                  >
+                    Sekarang
+                  </button>
+                  <button
+                    type="button"
+                    @click="bulkEditForm.isNull = !bulkEditForm.isNull"
+                    :class="[
+                      'px-1.5 py-0.5 rounded text-[10px] font-mono border',
+                      bulkEditForm.isNull
+                        ? 'bg-amber-900/80 border-amber-500 text-amber-100 font-bold'
+                        : 'bg-boba-950 border-boba-700 text-slate-400 hover:text-amber-200'
+                    ]"
+                  >
+                    NULL
+                  </button>
+                </div>
+              </div>
+
+              <select
+                v-if="bulkEditColKind === 'boolean'"
+                v-model="bulkEditForm.value"
+                :disabled="bulkEditForm.isNull"
+                class="w-full bg-boba-950 border border-boba-700 disabled:opacity-40 rounded px-2.5 py-1.5 text-slate-100 font-mono focus:outline-none"
+              >
+                <option value="1">TRUE (1)</option>
+                <option value="0">FALSE (0)</option>
+              </select>
+
+              <select
+                v-else-if="bulkEditColKind === 'enum' && bulkEditColOptions.length > 0"
+                v-model="bulkEditForm.value"
+                :disabled="bulkEditForm.isNull"
+                class="w-full bg-boba-950 border border-boba-700 disabled:opacity-40 rounded px-2.5 py-1.5 text-slate-100 font-mono focus:outline-none"
+              >
+                <option v-for="opt in bulkEditColOptions" :key="opt" :value="opt">{{ opt }}</option>
+              </select>
+
+              <input
+                v-else-if="bulkEditColKind === 'date' || bulkEditColKind === 'datetime' || bulkEditColKind === 'time'"
+                v-model="bulkEditForm.value"
+                :type="bulkEditColKind === 'datetime' ? 'datetime-local' : bulkEditColKind"
+                :step="bulkEditColKind === 'date' ? undefined : '1'"
+                :disabled="bulkEditForm.isNull"
+                class="w-full bg-boba-950 border border-boba-700 disabled:opacity-40 rounded px-2.5 py-1.5 text-slate-100 font-mono focus:outline-none"
+              />
+
+              <input
+                v-else
+                v-model="bulkEditForm.value"
+                type="text"
+                :disabled="bulkEditForm.isNull"
+                :placeholder="bulkEditForm.isNull ? 'SQL NULL' : 'Ketik nilai baru (kosong = string kosong)'"
+                class="w-full bg-boba-950 border border-boba-700 disabled:opacity-40 rounded px-2.5 py-1.5 text-slate-100 font-mono focus:outline-none"
+              />
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="space-y-2">
+              <div class="space-y-1">
+                <label class="text-slate-300 font-medium">Cari Teks</label>
+                <input
+                  v-model="bulkEditForm.find"
+                  type="text"
+                  placeholder="Teks yang akan diganti..."
+                  class="w-full bg-boba-950 border border-boba-700 rounded px-2.5 py-1.5 text-slate-100 font-mono focus:outline-none"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="text-slate-300 font-medium">Ganti Menjadi</label>
+                <input
+                  v-model="bulkEditForm.replace"
+                  type="text"
+                  placeholder="Teks pengganti..."
+                  class="w-full bg-boba-950 border border-boba-700 rounded px-2.5 py-1.5 text-slate-100 font-mono focus:outline-none"
+                />
+              </div>
+              <label class="flex items-center space-x-2 text-slate-300 cursor-pointer select-none">
+                <input
+                  v-model="bulkEditForm.caseSensitive"
+                  type="checkbox"
+                  class="rounded border-slate-700 bg-boba-950 text-sky-500 focus:ring-0"
+                />
+                <span>Peka huruf besar/kecil (case-sensitive)</span>
+              </label>
+            </div>
+          </template>
+        </div>
+
+        <div class="flex justify-end space-x-2 pt-2 border-t border-boba-800">
+          <button
+            type="button"
+            @click="isBulkEditModalOpen = false"
+            class="px-3 py-1.5 bg-boba-800 hover:bg-boba-700 text-slate-300 rounded text-xs"
+          >
+            Batal
+          </button>
+          <button
+            type="button"
+            @click="applyBulkEdit"
+            class="px-4 py-1.5 bg-sky-600 hover:bg-sky-500 text-white rounded text-xs font-semibold shadow"
+          >
+            Terapkan ke Draft
           </button>
         </div>
       </div>
@@ -2873,6 +3374,20 @@ import { useVaultStore } from '../stores/vaultStore.js';
 import { useLogViewerStore } from '../stores/logViewerStore.js';
 import { useSessionStore } from '../stores/sessionStore.js';
 import { quoteIdent, sqlLiteral, isStrictNumericLiteral, formatCellValue, escapeHtml, supportsTruncate, isSqlEngine, highlightSql, formatSql, splitSqlStatements, detectWriteDmlStatements, buildSelectTableQuery, getSqlSuggestions, type SqlSuggestionItem } from '../utils/dbmsSql.js';
+import {
+  buildPendingCommitStatements,
+  cellValuesEqual,
+  detectColumnInputKind,
+  formatCurrentTimestampForKind,
+  fromHtmlInputValue,
+  parseCellValuePreservingEmpty,
+  parseClipboardGridText,
+  parseEnumSetOptions,
+  prettyFormatJson,
+  toHtmlInputValue,
+  validateCellValueForColumn,
+  type ColumnInputKind,
+} from '../utils/dbmsGridEdit.js';
 import {
   buildPersistedDbmsWorkspace,
   cancelPendingDbmsWorkspaceSave,
@@ -4460,7 +4975,18 @@ const isActiveTabExecuting = computed(() => isTabExecuting(activeQueryTabId.valu
 const showHistory = ref(false);
 const queryHistory = ref<string[]>([]);
 
-const selectedCell = ref<{ column: string; value: any } | null>(null);
+const selectedCell = ref<{
+  rIdx: number;
+  cIdx: number;
+  column: string;
+  value: any;
+  draftText: string;
+  isNull: boolean;
+  kind: ColumnInputKind;
+  colMeta: DbColumnMeta | null;
+  jsonError: string | null;
+  editable: boolean;
+} | null>(null);
 
 // Fitur 4: EXPLAIN Plan Result
 const explainResult = ref<DbExplainResult | null>(null);
@@ -4494,6 +5020,7 @@ const isInsertModalOpen = ref(false);
 const isEditModalOpen = ref(false);
 const editingRowOriginal = ref<any[] | null>(null);
 const rowFormValues = ref<Record<string, string>>({});
+const rowFormNulls = ref<Record<string, boolean>>({});
 
 // Inline Cell Editing State
 const editingCell = ref<{
@@ -4501,9 +5028,91 @@ const editingCell = ref<{
   cIdx: number;
   tempValue: string;
   originalVal: any;
+  isNull: boolean;
+  kind: ColumnInputKind;
+  options: string[];
 } | null>(null);
 
-const inlineInputRef = ref<HTMLInputElement[] | null>(null);
+const inlineInputRef = ref<(HTMLInputElement | HTMLSelectElement)[] | HTMLInputElement | HTMLSelectElement | null>(null);
+let isTransitioningInlineCell = false;
+
+// Undo stack for pending edits (per-tab in memory)
+interface PendingUndoEntry {
+  tabId: string;
+  key: string;
+  rIdx: number;
+  cIdx: number;
+  prevEdit: PendingCellEdit | null;
+  prevValue: any;
+}
+const pendingUndoStack = ref<PendingUndoEntry[]>([]);
+
+// Commit SQL Preview Modal State
+const isCommitPreviewOpen = ref(false);
+const commitUseTransaction = ref(true);
+
+// Bulk Edit Modal State
+const isBulkEditModalOpen = ref(false);
+const bulkEditForm = ref<{
+  column: string;
+  mode: 'set' | 'replace';
+  value: string;
+  isNull: boolean;
+  find: string;
+  replace: string;
+  caseSensitive: boolean;
+}>({
+  column: '',
+  mode: 'set',
+  value: '',
+  isNull: false,
+  find: '',
+  replace: '',
+  caseSensitive: false,
+});
+
+const bulkEditColMeta = computed(() => {
+  return activeTable.value?.columns.find(c => c.name === bulkEditForm.value.column) || null;
+});
+const bulkEditColKind = computed<ColumnInputKind>(() => detectColumnInputKind(bulkEditColMeta.value?.data_type));
+const bulkEditColOptions = computed<string[]>(() => parseEnumSetOptions(bulkEditColMeta.value?.data_type));
+
+const canUndoPendingEdit = computed(() => {
+  const tid = activeQueryTab.value?.id;
+  return Boolean(tid && pendingUndoStack.value.some(e => e.tabId === tid));
+});
+
+const pendingEditErrors = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  const tbl = activeTable.value;
+  if (!tbl) return map;
+  const colMap = new Map(tbl.columns.map(c => [c.name, c]));
+  for (const [key, edit] of Object.entries(pendingEdits.value)) {
+    const err = validateCellValueForColumn(edit.newVal, colMap.get(edit.colName), { isInsert: false });
+    if (err) map[key] = err;
+  }
+  return map;
+});
+
+const pendingValidationErrorCount = computed(() => Object.keys(pendingEditErrors.value).length);
+
+const commitPreviewResult = computed(() => {
+  const tbl = activeTable.value;
+  const res = queryResult.value;
+  if (!tbl || !res) {
+    return { updateStatements: [], insertStatements: [], allStatements: [], sqlText: '', validationErrors: [] as string[], blockedError: undefined as string | undefined };
+  }
+  return buildPendingCommitStatements({
+    engine: engine.value,
+    tableName: tbl.name,
+    columns: tbl.columns,
+    resultColumns: res.columns,
+    edits: Object.values(pendingEdits.value),
+    draftRows: pendingNewRows.value,
+    buildPkWhereClause: (rowSnap) => buildRowPkWhereClause(tbl, res.columns, rowSnap),
+    wrapInTransaction: commitUseTransaction.value && isSqlEngine(engine.value),
+  });
+});
 
 // Cell Context Menu State
 const cellContextMenu = ref<{
@@ -5638,6 +6247,9 @@ function handlePageChange(page: number) {
   pageInput.value = String(target);
   editingCell.value = null;
   selectedRowIndices.value = [];
+  if (activeQueryTab.value) {
+    pendingUndoStack.value = pendingUndoStack.value.filter(e => e.tabId !== activeQueryTab.value?.id);
+  }
   const offset = (target - 1) * pageSize.value;
   const whereClause = filterState.value.active ? buildWhereClause() : '';
   const { colName, colIdx, direction } = sortState.value;
@@ -6460,62 +7072,60 @@ function handleEditorKeyDown(e: KeyboardEvent) {
   }
 }
 
-function openCellDetail(column: string, value: any) {
-  selectedCell.value = { column, value };
-}
-
-function startInlineCellEdit(rIdx: number, cIdx: number, val: any) {
-  if (val === null || val === undefined) {
-    editingCell.value = { rIdx, cIdx, tempValue: '', originalVal: null };
-  } else if (typeof val === 'object') {
-    editingCell.value = { rIdx, cIdx, tempValue: JSON.stringify(val), originalVal: val };
-  } else {
-    editingCell.value = { rIdx, cIdx, tempValue: String(val), originalVal: val };
+function getCellTooltip(rIdx: number, cIdx: number, val: any): string {
+  const key = `${rIdx}_${cIdx}`;
+  const err = pendingEditErrors.value[key];
+  if (err) return `Error validasi: ${err}`;
+  if (isCellPending(rIdx, cIdx)) {
+    const oldVal = pendingEdits.value[key]?.oldVal;
+    const oldLabel = oldVal === null ? 'NULL' : (oldVal === '' ? '(kosong)' : String(oldVal));
+    return `Perubahan belum disimpan (Sebelumnya: ${oldLabel})`;
   }
-
-  setTimeout(() => {
-    if (inlineInputRef.value && inlineInputRef.value.length > 0) {
-      inlineInputRef.value[0]?.focus();
-      inlineInputRef.value[0]?.select();
-    }
-  }, 50);
+  if (val === null) return 'NULL';
+  if (val === '') return '(string kosong)';
+  return typeof val === 'object' ? JSON.stringify(val) : String(val);
 }
 
-function cancelInlineCellEdit() {
-  editingCell.value = null;
+function getOriginalRowSnapshot(rIdx: number, currentRow: any[]): any[] {
+  const existingRowEdit = Object.values(pendingEdits.value).find(e => e.rIdx === rIdx);
+  return existingRowEdit ? [...existingRowEdit.rowSnapshot] : [...currentRow];
 }
 
-function saveInlineCellEdit(rIdx: number, cIdx: number) {
-  if (!editingCell.value || !activeTable.value || !queryResult.value) return;
-  const { tempValue, originalVal } = editingCell.value;
+function pushUndoEntry(key: string, rIdx: number, cIdx: number, prevEdit: PendingCellEdit | null, prevValue: any) {
+  const tid = activeQueryTab.value?.id;
+  if (!tid) return;
+  pendingUndoStack.value.push({
+    tabId: tid,
+    key,
+    rIdx,
+    cIdx,
+    prevEdit: prevEdit ? { ...prevEdit, rowSnapshot: [...prevEdit.rowSnapshot] } : null,
+    prevValue,
+  });
+  if (pendingUndoStack.value.length > 200) {
+    pendingUndoStack.value.shift();
+  }
+}
+
+function applyPendingCellValue(rIdx: number, cIdx: number, nextVal: any, recordUndo = true): boolean {
+  if (!activeTable.value || !queryResult.value) return false;
   const colName = queryResult.value.columns[cIdx];
   const row = queryResult.value.rows[rIdx];
-  if (colName === undefined || !row) return;
+  if (colName === undefined || !row) return false;
 
-  // Compare if changed
-  const origStr = originalVal === null ? '' : (typeof originalVal === 'object' ? JSON.stringify(originalVal) : String(originalVal));
-  if (tempValue === origStr) {
-    editingCell.value = null;
-    return;
-  }
-
-  // Parse new value respecting column type (keeps leading-zero strings like phone/ZIP intact)
-  const colMeta = activeTable.value.columns.find(c => c.name === colName);
-  const colType = (colMeta?.data_type || '').toUpperCase();
-  const isNumericCol = /(INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|BIT|BOOL|SERIAL)/.test(colType);
-  let parsedVal: any = tempValue;
-  if (tempValue.trim().toUpperCase() === 'NULL' || tempValue.trim() === '') {
-    parsedVal = null;
-  } else if (isNumericCol && isStrictNumericLiteral(tempValue)) {
-    parsedVal = Number(tempValue);
-  }
+  const curVal = row[cIdx];
+  if (cellValuesEqual(nextVal, curVal)) return false;
 
   const key = `${rIdx}_${cIdx}`;
-  const existingPending = pendingEdits.value[key];
-  const initialOldVal = existingPending ? existingPending.oldVal : originalVal;
+  const existingPending = pendingEdits.value[key] || null;
+  const initialOldVal = existingPending ? existingPending.oldVal : curVal;
+  const rowSnapshot = getOriginalRowSnapshot(rIdx, row);
 
-  const initialStr = initialOldVal === null ? '' : (typeof initialOldVal === 'object' ? JSON.stringify(initialOldVal) : String(initialOldVal));
-  if (tempValue === initialStr) {
+  if (recordUndo) {
+    pushUndoEntry(key, rIdx, cIdx, existingPending, curVal);
+  }
+
+  if (cellValuesEqual(nextVal, initialOldVal)) {
     delete pendingEdits.value[key];
   } else {
     pendingEdits.value[key] = {
@@ -6523,14 +7133,444 @@ function saveInlineCellEdit(rIdx: number, cIdx: number) {
       cIdx,
       colName,
       oldVal: initialOldVal,
-      newVal: parsedVal,
-      rowSnapshot: [...row],
+      newVal: nextVal,
+      rowSnapshot,
     };
   }
 
-  // Update view data locally (Pending commit)
-  row[cIdx] = parsedVal;
+  row[cIdx] = nextVal;
+  return true;
+}
+
+function revertPendingCell(rIdx: number, cIdx: number) {
+  const key = `${rIdx}_${cIdx}`;
+  const existing = pendingEdits.value[key];
+  if (!existing || !queryResult.value) return;
+  const row = queryResult.value.rows[rIdx];
+  pushUndoEntry(key, rIdx, cIdx, existing, row ? row[cIdx] : existing.newVal);
+  if (row) row[cIdx] = existing.oldVal;
+  delete pendingEdits.value[key];
+  dialogStore.showToast('Nilai sel dikembalikan ke semula', 'success', 1500);
+}
+
+function undoLastPendingEdit() {
+  const tid = activeQueryTab.value?.id;
+  if (!tid || !queryResult.value) return;
+  let foundIdx = -1;
+  for (let i = pendingUndoStack.value.length - 1; i >= 0; i--) {
+    if (pendingUndoStack.value[i]?.tabId === tid) {
+      foundIdx = i;
+      break;
+    }
+  }
+  if (foundIdx === -1) return;
+  const [entry] = pendingUndoStack.value.splice(foundIdx, 1);
+  if (!entry) return;
+  const row = queryResult.value.rows[entry.rIdx];
+  if (row) row[entry.cIdx] = entry.prevValue;
+  if (entry.prevEdit) {
+    pendingEdits.value[entry.key] = entry.prevEdit;
+  } else {
+    delete pendingEdits.value[entry.key];
+  }
+  selectedGridCell.value = { rIdx: entry.rIdx, cIdx: entry.cIdx };
+  dialogStore.showToast('Undo edit sel terakhir', 'success', 1200);
+}
+
+function openCellDetail(column: string, value: any, rIdx = -1, cIdx = -1) {
+  const colMeta = activeTable.value?.columns.find(c => c.name === column) || null;
+  const kind = detectColumnInputKind(colMeta?.data_type);
+  const isNull = value === null || value === undefined;
+  const draftText = isNull
+    ? ''
+    : (typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value));
+  const editable = Boolean(activeTable.value && rIdx >= 0 && cIdx >= 0);
+  selectedCell.value = {
+    rIdx,
+    cIdx,
+    column,
+    value,
+    draftText,
+    isNull,
+    kind,
+    colMeta,
+    jsonError: null,
+    editable,
+  };
+}
+
+function closeCellDetailModal() {
+  selectedCell.value = null;
+  restoreGridFocus();
+}
+
+function formatCellDetailJson() {
+  if (!selectedCell.value) return;
+  if (selectedCell.value.isNull) {
+    selectedCell.value.jsonError = 'Sel sedang diset NULL.';
+    return;
+  }
+  const formatted = prettyFormatJson(selectedCell.value.draftText);
+  if (!formatted.ok) {
+    selectedCell.value.jsonError = `JSON tidak valid: ${formatted.error}`;
+    return;
+  }
+  selectedCell.value.draftText = formatted.value;
+  selectedCell.value.jsonError = null;
+}
+
+function saveCellDetailModal() {
+  if (!selectedCell.value || !selectedCell.value.editable) {
+    closeCellDetailModal();
+    return;
+  }
+  const { rIdx, cIdx, draftText, isNull, colMeta, kind } = selectedCell.value;
+  if (!isNull && kind === 'json') {
+    const check = prettyFormatJson(draftText);
+    if (!check.ok) {
+      selectedCell.value.jsonError = `JSON tidak valid: ${check.error}`;
+      return;
+    }
+  }
+  const parsed = isNull
+    ? null
+    : parseCellValuePreservingEmpty(draftText, colMeta);
+  applyPendingCellValue(rIdx, cIdx, parsed);
+  closeCellDetailModal();
+}
+
+function restoreGridFocus() {
+  nextTick(() => {
+    if (!editingCell.value && !selectedCell.value) {
+      gridScrollRef.value?.focus({ preventScroll: true });
+    }
+  });
+}
+
+function getColumnMetaByIdx(cIdx: number): DbColumnMeta | null {
+  const colName = queryResult.value?.columns[cIdx];
+  if (!colName || !activeTable.value) return null;
+  return activeTable.value.columns.find(c => c.name === colName) || null;
+}
+
+function startInlineCellEdit(rIdx: number, cIdx: number, val: any) {
+  const colMeta = getColumnMetaByIdx(cIdx);
+  const kind = detectColumnInputKind(colMeta?.data_type);
+  const options = kind === 'enum' ? parseEnumSetOptions(colMeta?.data_type) : [];
+  const isNull = val === null || val === undefined;
+
+  let tempValue = '';
+  if (isNull) {
+    tempValue = (kind === 'boolean' || (kind === 'enum' && options.length > 0)) ? '__NULL__' : '';
+  } else if (kind === 'boolean' || kind === 'date' || kind === 'datetime' || kind === 'time') {
+    tempValue = toHtmlInputValue(val, kind);
+  } else if (typeof val === 'object') {
+    tempValue = JSON.stringify(val);
+  } else {
+    tempValue = String(val);
+  }
+
+  selectedGridCell.value = { rIdx, cIdx };
+  editingCell.value = { rIdx, cIdx, tempValue, originalVal: isNull ? null : val, isNull, kind, options };
+
+  nextTick(() => {
+    if (editingCell.value?.rIdx !== rIdx || editingCell.value?.cIdx !== cIdx) return;
+    const rawRef = inlineInputRef.value;
+    const input = Array.isArray(rawRef) ? rawRef[0] : rawRef;
+    if (!input) return;
+    input.focus();
+    if ('select' in input && typeof input.select === 'function' && (kind === 'text' || kind === 'numeric' || kind === 'json' || kind === 'set')) {
+      input.select();
+    }
+  });
+}
+
+function setInlineEditorNow() {
+  if (!editingCell.value) return;
+  const k = editingCell.value.kind;
+  if (k !== 'date' && k !== 'datetime' && k !== 'time') return;
+  const formatted = formatCurrentTimestampForKind(k);
+  editingCell.value.tempValue = toHtmlInputValue(formatted, k);
+  editingCell.value.isNull = false;
+}
+
+function cancelInlineCellEdit(returnFocus = false) {
   editingCell.value = null;
+  if (returnFocus) restoreGridFocus();
+}
+
+function handleInlineBlur(rIdx: number, cIdx: number) {
+  if (isTransitioningInlineCell) return;
+  saveInlineCellEdit(rIdx, cIdx, { returnFocus: false });
+}
+
+function scrollCellIntoViewport(rIdx: number, cIdx: number) {
+  const scroller = gridScrollRef.value;
+  if (!scroller) return;
+  const displayIdx = displayRowEntries.value.findIndex(item => item.origIdx === rIdx);
+  if (displayIdx >= 0) {
+    const headerHeight = 32;
+    const rowTop = displayIdx * GRID_ROW_HEIGHT;
+    const rowBottom = rowTop + GRID_ROW_HEIGHT;
+    if (rowTop < scroller.scrollTop) {
+      scroller.scrollTop = rowTop;
+      gridScrollTop.value = rowTop;
+    } else if (rowBottom > scroller.scrollTop + scroller.clientHeight - headerHeight) {
+      const targetTop = Math.max(0, rowBottom - (scroller.clientHeight - headerHeight));
+      scroller.scrollTop = targetTop;
+      gridScrollTop.value = targetTop;
+    }
+  }
+  nextTick(() => {
+    const cell = scroller.querySelector<HTMLElement>(`[data-grid-cell="${rIdx}_${cIdx}"]`);
+    if (!cell) return;
+    const cellRect = cell.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const pad = 24;
+    if (cellRect.left < scrollerRect.left + pad) {
+      scroller.scrollLeft -= (scrollerRect.left + pad) - cellRect.left;
+    } else if (cellRect.right > scrollerRect.right - pad) {
+      scroller.scrollLeft += cellRect.right - (scrollerRect.right - pad);
+    }
+  });
+}
+
+function saveInlineCellEdit(
+  rIdx: number,
+  cIdx: number,
+  opts: boolean | { returnFocus?: boolean; moveRowDelta?: number; moveColDelta?: number; forceNull?: boolean } = false
+) {
+  const options = typeof opts === 'boolean' ? { returnFocus: opts } : opts;
+  const returnFocus = Boolean(options.returnFocus);
+  const moveRowDelta = options.moveRowDelta ?? 0;
+  const moveColDelta = options.moveColDelta ?? 0;
+  const forceNull = Boolean(options.forceNull);
+
+  if (!editingCell.value) return;
+  if (!activeTable.value || !queryResult.value) {
+    editingCell.value = null;
+    if (returnFocus) restoreGridFocus();
+    return;
+  }
+
+  const { tempValue, originalVal, isNull, kind } = editingCell.value;
+  const colName = queryResult.value.columns[cIdx];
+  const row = queryResult.value.rows[rIdx];
+  if (colName === undefined || !row) {
+    editingCell.value = null;
+    if (returnFocus) restoreGridFocus();
+    return;
+  }
+
+  const colMeta = getColumnMetaByIdx(cIdx);
+  const wantsNull = forceNull || isNull || ((kind === 'boolean' || kind === 'enum') && tempValue === '__NULL__');
+
+  let parsedVal: any;
+  if (wantsNull) {
+    parsedVal = null;
+  } else if (kind === 'datetime' || kind === 'time') {
+    const normalized = fromHtmlInputValue(tempValue, kind);
+    parsedVal = parseCellValuePreservingEmpty(normalized, colMeta);
+  } else {
+    parsedVal = parseCellValuePreservingEmpty(tempValue, colMeta);
+  }
+
+  // Only stage change when value truly differs from current row value (preserves NULL vs '')
+  if (!cellValuesEqual(parsedVal, originalVal)) {
+    applyPendingCellValue(rIdx, cIdx, parsedVal);
+  }
+
+  const entries = displayRowEntries.value;
+  const colCount = queryResult.value.columns.length;
+  const curDisplayIdx = entries.findIndex(e => e.origIdx === rIdx);
+
+  // Tab / Shift+Tab saves and immediately enters edit mode on adjacent cell
+  if (moveColDelta !== 0 && curDisplayIdx >= 0 && colCount > 0) {
+    let nextCol = cIdx + moveColDelta;
+    let nextDisplayIdx = curDisplayIdx;
+    if (nextCol >= colCount) {
+      nextCol = 0;
+      nextDisplayIdx = Math.min(entries.length - 1, curDisplayIdx + 1);
+    } else if (nextCol < 0) {
+      nextCol = colCount - 1;
+      nextDisplayIdx = Math.max(0, curDisplayIdx - 1);
+    }
+    const nextEntry = entries[nextDisplayIdx];
+    if (nextEntry && (nextEntry.origIdx !== rIdx || nextCol !== cIdx)) {
+      isTransitioningInlineCell = true;
+      editingCell.value = null;
+      nextTick(() => {
+        isTransitioningInlineCell = false;
+        scrollCellIntoViewport(nextEntry.origIdx, nextCol);
+        startInlineCellEdit(nextEntry.origIdx, nextCol, nextEntry.row[nextCol]);
+      });
+      return;
+    }
+  }
+
+  editingCell.value = null;
+
+  if (moveRowDelta !== 0 && curDisplayIdx >= 0) {
+    const nextDisplayIdx = Math.max(0, Math.min(entries.length - 1, curDisplayIdx + moveRowDelta));
+    const nextEntry = entries[nextDisplayIdx];
+    if (nextEntry) {
+      selectedGridCell.value = { rIdx: nextEntry.origIdx, cIdx };
+      scrollCellIntoViewport(nextEntry.origIdx, cIdx);
+    }
+  }
+
+  if (returnFocus) restoreGridFocus();
+}
+
+async function pasteClipboardIntoGrid() {
+  if (!selectedGridCell.value || !activeTable.value || !queryResult.value) return;
+  let text = '';
+  try {
+    text = await navigator.clipboard.readText();
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal membaca clipboard: ${err?.message || err}`, 'error', 2500);
+    return;
+  }
+  const matrix = parseClipboardGridText(text);
+  if (matrix.length === 0) return;
+
+  const entries = displayRowEntries.value;
+  const cols = queryResult.value.columns;
+  const startDisplayIdx = entries.findIndex(e => e.origIdx === selectedGridCell.value?.rIdx);
+  const startColIdx = selectedGridCell.value.cIdx;
+  if (startDisplayIdx < 0) return;
+
+  let appliedCount = 0;
+  for (let dr = 0; dr < matrix.length; dr++) {
+    const entry = entries[startDisplayIdx + dr];
+    if (!entry) break;
+    const pasteRow = matrix[dr]!;
+    for (let dc = 0; dc < pasteRow.length; dc++) {
+      const targetCol = startColIdx + dc;
+      if (targetCol >= cols.length) break;
+      const colMeta = getColumnMetaByIdx(targetCol);
+      const rawCell = pasteRow[dc] ?? '';
+      const parsed = parseCellValuePreservingEmpty(rawCell, colMeta);
+      if (applyPendingCellValue(entry.origIdx, targetCol, parsed)) {
+        appliedCount++;
+      }
+    }
+  }
+
+  if (appliedCount > 0) {
+    dialogStore.showToast(`${appliedCount} sel ditempel ke draft (belum di-commit)`, 'success', 2200);
+  }
+}
+
+function openCommitPreviewModal() {
+  isCommitPreviewOpen.value = true;
+}
+
+async function copyCommitPreviewSql() {
+  const sql = commitPreviewResult.value.sqlText;
+  if (!sql) return;
+  try {
+    await navigator.clipboard.writeText(sql);
+    dialogStore.showToast('SQL commit disalin ke clipboard', 'success', 1500);
+  } catch (err: any) {
+    dialogStore.showToast(`Gagal menyalin SQL: ${err?.message || err}`, 'error', 2500);
+  }
+}
+
+function openBulkEditModal() {
+  if (!queryResult.value?.columns?.length) return;
+  const defaultCol =
+    (selectedGridCell.value && queryResult.value.columns[selectedGridCell.value.cIdx]) ||
+    queryResult.value.columns[0] ||
+    '';
+  const meta = activeTable.value?.columns.find(c => c.name === defaultCol) || null;
+  const kind = detectColumnInputKind(meta?.data_type);
+  const opts = parseEnumSetOptions(meta?.data_type);
+  bulkEditForm.value = {
+    column: defaultCol,
+    mode: 'set',
+    value: kind === 'boolean' ? '1' : (kind === 'enum' && opts.length > 0 ? opts[0]! : ''),
+    isNull: false,
+    find: '',
+    replace: '',
+    caseSensitive: false,
+  };
+  isBulkEditModalOpen.value = true;
+}
+
+function applyBulkEdit() {
+  if (!activeTable.value || !queryResult.value) return;
+  const { column, mode, value, isNull, find, replace, caseSensitive } = bulkEditForm.value;
+  const cIdx = queryResult.value.columns.indexOf(column);
+  if (cIdx === -1) return;
+  const colMeta = getColumnMetaByIdx(cIdx);
+  const kind = detectColumnInputKind(colMeta?.data_type);
+
+  let changedCount = 0;
+  for (const rIdx of selectedRowIndices.value) {
+    const row = queryResult.value.rows[rIdx];
+    if (!row) continue;
+
+    if (mode === 'set') {
+      const normalized = (kind === 'datetime' || kind === 'time') ? fromHtmlInputValue(value, kind) : value;
+      const nextVal = isNull ? null : parseCellValuePreservingEmpty(normalized, colMeta);
+      if (applyPendingCellValue(rIdx, cIdx, nextVal)) changedCount++;
+    } else {
+      if (!find) continue;
+      const cur = row[cIdx];
+      if (cur === null || cur === undefined) continue;
+      const curStr = typeof cur === 'object' ? JSON.stringify(cur) : String(cur);
+      const flags = caseSensitive ? 'g' : 'gi';
+      const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const nextStr = curStr.replace(new RegExp(escaped, flags), replace);
+      if (nextStr !== curStr) {
+        const parsed = parseCellValuePreservingEmpty(nextStr, colMeta);
+        if (applyPendingCellValue(rIdx, cIdx, parsed)) changedCount++;
+      }
+    }
+  }
+
+  isBulkEditModalOpen.value = false;
+  dialogStore.showToast(
+    changedCount > 0
+      ? `${changedCount} sel diubah ke draft (belum di-commit)`
+      : 'Tidak ada sel yang berubah.',
+    changedCount > 0 ? 'success' : 'info',
+    2200
+  );
+}
+
+function setRowFormNow(col: DbColumnMeta) {
+  const kind = detectColumnInputKind(col.data_type);
+  if (kind !== 'date' && kind !== 'datetime' && kind !== 'time') return;
+  const formatted = formatCurrentTimestampForKind(kind);
+  rowFormValues.value[col.name] = toHtmlInputValue(formatted, kind);
+  rowFormNulls.value[col.name] = false;
+}
+
+function toggleRowFormNull(colName: string) {
+  const nextNull = !rowFormNulls.value[colName];
+  rowFormNulls.value[colName] = nextNull;
+  const colMeta = activeTable.value?.columns.find(c => c.name === colName);
+  const kind = detectColumnInputKind(colMeta?.data_type);
+  if (nextNull) {
+    if (kind === 'boolean' || kind === 'enum') {
+      rowFormValues.value[colName] = '__NULL__';
+    }
+  } else if (rowFormValues.value[colName] === '__NULL__') {
+    rowFormValues.value[colName] = '';
+  }
+}
+
+function formatRowFormJson(colName: string) {
+  const raw = rowFormValues.value[colName] || '';
+  const res = prettyFormatJson(raw);
+  if (!res.ok) {
+    dialogStore.showToast(`JSON "${colName}" tidak valid: ${res.error}`, 'error', 2800);
+    return;
+  }
+  rowFormValues.value[colName] = res.value;
+  rowFormNulls.value[colName] = false;
 }
 
 function selectGridCell(rIdx: number, cIdx: number) {
@@ -6579,7 +7619,43 @@ function handleGridKeyDown(e: KeyboardEvent) {
     return;
   }
 
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'v' || e.key === 'V')) {
+    if (selectedGridCell.value && activeTable.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      void pasteClipboardIntoGrid();
+    }
+    return;
+  }
+
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+    if (canUndoPendingEdit.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      undoLastPendingEdit();
+    }
+    return;
+  }
+
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 's' || e.key === 'S')) {
+    if (pendingEditsCount.value > 0 || pendingNewRows.value.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      void commitPendingEdits();
+    }
+    return;
+  }
+
   if (!selectedGridCell.value) return;
+
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'Delete' || e.key === 'Backspace')) {
+    if (activeTable.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      applyPendingCellValue(selectedGridCell.value.rIdx, selectedGridCell.value.cIdx, null);
+    }
+    return;
+  }
 
   const entries = displayRowEntries.value;
   const colCount = queryResult.value.columns.length;
@@ -6705,12 +7781,16 @@ async function copyRowAsJson(row: any[]) {
   dialogStore.showToast('1 Baris (JSON) berhasil disalin ke clipboard!', 'success', 2000);
 }
 
-async function handleCellContextAction(action: 'edit_inline' | 'edit_row' | 'clone' | 'copy_cell' | 'copy_row_markdown' | 'copy_row_csv' | 'copy_row_json' | 'copy_row_sql' | 'detail' | 'delete') {
+async function handleCellContextAction(action: 'edit_inline' | 'set_null' | 'revert_cell' | 'edit_row' | 'clone' | 'copy_cell' | 'copy_row_markdown' | 'copy_row_csv' | 'copy_row_json' | 'copy_row_sql' | 'detail' | 'delete') {
   const { rIdx, cIdx, row, value, column } = cellContextMenu.value;
   closeCellContextMenu();
 
   if (action === 'edit_inline') {
     startInlineCellEdit(rIdx, cIdx, value);
+  } else if (action === 'set_null') {
+    applyPendingCellValue(rIdx, cIdx, null);
+  } else if (action === 'revert_cell') {
+    revertPendingCell(rIdx, cIdx);
   } else if (action === 'edit_row') {
     openEditRowModal(row);
   } else if (action === 'clone') {
@@ -6733,7 +7813,7 @@ async function handleCellContextAction(action: 'edit_inline' | 'edit_row' | 'clo
     await navigator.clipboard.writeText(sql);
     dialogStore.showToast('1 Baris (SQL INSERT) disalin ke clipboard!', 'success', 2000);
   } else if (action === 'detail') {
-    openCellDetail(column, value);
+    openCellDetail(column, value, rIdx, cIdx);
   } else if (action === 'delete') {
     handleDeleteRow(row);
   }
@@ -6969,16 +8049,32 @@ function closeRowModals() {
   isEditModalOpen.value = false;
   editingRowOriginal.value = null;
   rowFormValues.value = {};
+  rowFormNulls.value = {};
 }
 
 function openEditRowModal(row: any[]) {
   if (!activeTable.value || !queryResult.value) return;
   editingRowOriginal.value = row;
   const form: Record<string, string> = {};
+  const nulls: Record<string, boolean> = {};
   queryResult.value.columns.forEach((col, idx) => {
-    form[col] = row[idx] === null ? 'NULL' : String(row[idx]);
+    const colMeta = activeTable.value?.columns.find(c => c.name === col);
+    const kind = detectColumnInputKind(colMeta?.data_type);
+    const raw = row[idx];
+    const isNull = raw === null || raw === undefined;
+    nulls[col] = isNull;
+    if (isNull) {
+      form[col] = (kind === 'boolean' || kind === 'enum') ? '__NULL__' : '';
+    } else if (kind === 'json') {
+      form[col] = typeof raw === 'object' ? JSON.stringify(raw, null, 2) : String(raw);
+    } else if (kind === 'boolean' || kind === 'date' || kind === 'datetime' || kind === 'time') {
+      form[col] = toHtmlInputValue(raw, kind);
+    } else {
+      form[col] = typeof raw === 'object' ? JSON.stringify(raw) : String(raw);
+    }
   });
   rowFormValues.value = form;
+  rowFormNulls.value = nulls;
   isEditModalOpen.value = true;
 }
 
@@ -6987,20 +8083,24 @@ async function handleCommitInsert() {
   const cols: string[] = [];
   const vals: string[] = [];
 
-  for (const [colName, val] of Object.entries(rowFormValues.value)) {
-    if (val !== undefined && val !== '') {
-      cols.push(qi(colName));
-      const colMeta = activeTable.value.columns.find(c => c.name === colName);
-      const colType = (colMeta?.data_type || '').toUpperCase();
-      const isNumericCol = /(INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|BIT|BOOL|SERIAL)/.test(colType);
-      if (val.trim().toUpperCase() === 'NULL') {
+  for (const colMeta of activeTable.value.columns) {
+    const colName = colMeta.name;
+    const isNull = Boolean(rowFormNulls.value[colName]);
+    const raw = rowFormValues.value[colName];
+    const kind = detectColumnInputKind(colMeta.data_type);
+
+    if (isNull || raw === '__NULL__') {
+      if (colMeta.is_nullable) {
+        cols.push(qi(colName));
         vals.push('NULL');
-      } else if (isNumericCol && isStrictNumericLiteral(val)) {
-        vals.push(val.trim());
-      } else {
-        vals.push(sqlLiteral(engine.value, val));
       }
+      continue;
     }
+    if (raw === undefined || raw === '') continue;
+    const normalized = (kind === 'datetime' || kind === 'time') ? fromHtmlInputValue(raw, kind) : raw;
+    const parsed = parseCellValuePreservingEmpty(normalized, colMeta);
+    cols.push(qi(colName));
+    vals.push(sqlLiteral(engine.value, parsed));
   }
 
   if (cols.length === 0) {
@@ -7033,39 +8133,15 @@ function handleCommitEdit() {
     return;
   }
 
-  const row = result.rows[rIdx];
-  if (!row) return;
-
   result.columns.forEach((colName, cIdx) => {
-    const entered = rowFormValues.value[colName];
-    if (entered !== undefined) {
-      const orig = originalRow[cIdx];
-      const origStr = orig === null ? 'NULL' : String(orig);
-      if (entered !== origStr) {
-        const colMeta = activeTable.value?.columns.find(c => c.name === colName);
-        const colType = (colMeta?.data_type || '').toUpperCase();
-        const isNumericCol = /(INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|BIT|BOOL|SERIAL)/.test(colType);
-        let parsedVal: any = entered;
-        if (entered.trim().toUpperCase() === 'NULL' || entered.trim() === '') {
-          parsedVal = null;
-        } else if (isNumericCol && isStrictNumericLiteral(entered)) {
-          parsedVal = Number(entered);
-        }
+    const colMeta = activeTable.value?.columns.find(c => c.name === colName);
+    const kind = detectColumnInputKind(colMeta?.data_type);
+    const isNull = Boolean(rowFormNulls.value[colName]) || rowFormValues.value[colName] === '__NULL__';
+    const raw = rowFormValues.value[colName] ?? '';
 
-        const key = `${rIdx}_${cIdx}`;
-        const existing = pendingEdits.value[key];
-        pendingEdits.value[key] = {
-          rIdx,
-          cIdx,
-          colName,
-          oldVal: existing ? existing.oldVal : orig,
-          newVal: parsedVal,
-          rowSnapshot: [...row],
-        };
-
-        row[cIdx] = parsedVal;
-      }
-    }
+    const normalized = (kind === 'datetime' || kind === 'time') ? fromHtmlInputValue(raw, kind) : raw;
+    const parsedVal = isNull ? null : parseCellValuePreservingEmpty(normalized, colMeta);
+    applyPendingCellValue(rIdx, cIdx, parsedVal);
   });
 
   closeRowModals();
@@ -7082,26 +8158,43 @@ async function commitPendingEdits() {
   const table = activeTable.value;
   const dbConfig = props.tab.dbConnection;
   if (!result || !table || !dbConfig) return;
+
   const targetTab = activeQueryTab.value;
   const targetDb = activeDatabase.value || undefined;
-  const editsSnapshot = Object.values(pendingEdits.value).map(e => ({ ...e }));
-  const draftRowsSnapshot = pendingNewRows.value.map(r => ({
-    ...r,
-    values: { ...r.values },
-  }));
-  const defaultExprsByCol = new Map<string, string>();
-  for (const col of table.columns) {
-    if (col.default_value !== null && col.default_value !== undefined) {
-      defaultExprsByCol.set(col.name, String(col.default_value).trim());
-    }
+  const plan = buildPendingCommitStatements({
+    engine: engine.value,
+    tableName: table.name,
+    columns: table.columns,
+    resultColumns: result.columns,
+    edits: Object.values(pendingEdits.value).map(e => ({ ...e })),
+    draftRows: pendingNewRows.value.map(r => ({ ...r, values: { ...r.values } })),
+    buildPkWhereClause: (rowSnap) => buildRowPkWhereClause(table, result.columns, rowSnap),
+    wrapInTransaction: commitUseTransaction.value && isSqlEngine(engine.value),
+  });
+
+  if (plan.blockedError) {
+    await dialogStore.alert({
+      title: 'Perubahan Tidak Dapat Disimpan',
+      description: `${plan.blockedError} Gunakan tab Query untuk menulis UPDATE/DELETE dengan klausa WHERE yang eksplisit.`,
+      variant: 'error',
+    });
+    return;
   }
-  const SAFE_SQL_DEFAULT_KEYWORDS = new Set([
-    'CURRENT_TIMESTAMP',
-    'CURRENT_TIMESTAMP()',
-    'NOW()',
-    'CURRENT_DATE',
-    'CURRENT_TIME',
-  ]);
+
+  if (plan.validationErrors.length > 0) {
+    const previewErrs = plan.validationErrors.slice(0, 5).join('\n');
+    const extra = plan.validationErrors.length > 5 ? `\n...dan ${plan.validationErrors.length - 5} error lainnya.` : '';
+    const proceed = await dialogStore.confirm({
+      title: `Ada ${plan.validationErrors.length} Peringatan Validasi`,
+      description: `${previewErrs}${extra}\n\nTetap kirim perubahan ke database?`,
+      confirmText: 'Tetap Commit',
+      isDestructive: true,
+    });
+    if (!proceed) return;
+  }
+
+  if (plan.allStatements.length === 0) return;
+
   committingEdits.value = true;
   if (targetTab) {
     targetTab.errorMessage = null;
@@ -7110,81 +8203,17 @@ async function commitPendingEdits() {
   }
 
   try {
-    // 1. Process modified existing rows (UPDATE)
-    const editsByRow: Record<number, PendingCellEdit[]> = {};
-    editsSnapshot.forEach(edit => {
-      const rowEdits = editsByRow[edit.rIdx] ?? [];
-      rowEdits.push(edit);
-      editsByRow[edit.rIdx] = rowEdits;
-    });
+    await tauriBridge.dbmsExecuteQuery(
+      dbConfig,
+      targetDb,
+      plan.allStatements.join('\n')
+    );
 
-    if (Object.keys(editsByRow).length > 0) {
-      const tableIdent = qi(table.name);
-
-      for (const edits of Object.values(editsByRow)) {
-        const row = edits[0]?.rowSnapshot;
-        if (!row) continue;
-        const pkResult = buildRowPkWhereClause(table, result.columns, row);
-        if (!pkResult.ok) {
-          rollbackPendingEdits();
-          await dialogStore.alert({
-            title: 'Perubahan Tidak Dapat Disimpan',
-            description: `${pkResult.reason} Gunakan tab Query untuk menulis UPDATE/DELETE dengan klausa WHERE yang eksplisit.`,
-            variant: 'error',
-          });
-          return;
-        }
-
-        const setClauses = edits.map(e => `${qi(e.colName)} = ${sqlLiteral(engine.value, e.newVal)}`);
-
-        const updateSql = `UPDATE ${tableIdent} SET ${setClauses.join(', ')} WHERE ${pkResult.whereClause};`;
-
-        await tauriBridge.dbmsExecuteQuery(
-          dbConfig,
-          targetDb,
-          updateSql
-        );
-      }
-    }
-
-    // 2. Process new / cloned draft rows (INSERT)
-    for (const draftRow of draftRowsSnapshot) {
-      const cols: string[] = [];
-      const vals: string[] = [];
-
-      for (const [colName, rawVal] of Object.entries(draftRow.values)) {
-        if (rawVal !== undefined && String(rawVal).trim() !== '') {
-          const valStr = String(rawVal).trim();
-          const colDefault = defaultExprsByCol.get(colName);
-          if (colDefault !== undefined && valStr === colDefault) {
-            continue;
-          }
-          cols.push(qi(colName));
-          const upperVal = valStr.toUpperCase();
-          if (upperVal === 'NULL') {
-            vals.push('NULL');
-          } else if (SAFE_SQL_DEFAULT_KEYWORDS.has(upperVal)) {
-            vals.push(upperVal);
-          } else {
-            vals.push(sqlLiteral(engine.value, valStr));
-          }
-        }
-      }
-
-      if (cols.length > 0) {
-        const insertSql = `INSERT INTO ${qi(table.name)} (${cols.join(', ')}) VALUES (${vals.join(', ')});`;
-        await tauriBridge.dbmsExecuteQuery(
-          dbConfig,
-          targetDb,
-          insertSql
-        );
-      }
-    }
-
-    // Clear staging buffers on the originating tab
+    // Clear staging buffers and undo history on the originating tab
     if (targetTab) {
       targetTab.pendingEdits = {};
       targetTab.pendingNewRows = [];
+      pendingUndoStack.value = pendingUndoStack.value.filter(e => e.tabId !== targetTab.id);
     } else {
       pendingEdits.value = {};
       pendingNewRows.value = [];
@@ -7197,13 +8226,17 @@ async function commitPendingEdits() {
 
     await dialogStore.alert({
       title: 'Perubahan Berhasil Disimpan',
-      description: 'Semua perubahan baris dan data baru telah berhasil di-commit ke database.',
+      description: `Berhasil menjalankan ${plan.updateStatements.length} UPDATE dan ${plan.insertStatements.length} INSERT${commitUseTransaction.value && plan.updateStatements.length + plan.insertStatements.length > 1 ? ' dalam 1 transaksi atomik' : ''}.`,
       variant: 'success',
     });
   } catch (err: any) {
+    const rolledBackNote =
+      commitUseTransaction.value && plan.updateStatements.length + plan.insertStatements.length > 1
+        ? '\n\nTransaksi dibatalkan otomatis (rollback), tidak ada perubahan sebagian yang tersimpan.'
+        : '';
     await dialogStore.alert({
       title: 'Gagal Menyimpan Perubahan',
-      description: String(err?.message || err),
+      description: `${String(err?.message || err)}${rolledBackNote}`,
       variant: 'error',
     });
   } finally {
@@ -7221,6 +8254,10 @@ function rollbackPendingEdits() {
   });
   pendingEdits.value = {};
   pendingNewRows.value = [];
+  const tid = activeQueryTab.value?.id;
+  if (tid) {
+    pendingUndoStack.value = pendingUndoStack.value.filter(e => e.tabId !== tid);
+  }
 }
 
 async function handleDeleteRow(row: any[]) {
@@ -7431,7 +8468,6 @@ function handleWindowKeyDown(e: KeyboardEvent) {
     !e.altKey &&
     (e.key === 's' || e.key === 'S') &&
     !isActiveErdTab.value &&
-    showQueryEditor.value &&
     !editingCell.value &&
     !isEditableElementFocused() &&
     !dialogStore.isOpen &&
@@ -7440,12 +8476,23 @@ function handleWindowKeyDown(e: KeyboardEvent) {
     !isUserManagerOpen.value &&
     !isEditModalOpen.value &&
     !isInsertModalOpen.value &&
+    !isCommitPreviewOpen.value &&
+    !isBulkEditModalOpen.value &&
+    !selectedCell.value &&
     !isHealthModalOpen.value &&
     !isSnippetsDrawerOpen.value
   ) {
-    e.preventDefault();
-    void saveCurrentQuery();
-    return;
+    const hasPending = pendingEditsCount.value > 0 || pendingNewRows.value.length > 0;
+    if (activeViewTab.value === 'data' && hasPending && (!showQueryEditor.value || document.activeElement === gridScrollRef.value)) {
+      e.preventDefault();
+      void commitPendingEdits();
+      return;
+    }
+    if (showQueryEditor.value) {
+      e.preventDefault();
+      void saveCurrentQuery();
+      return;
+    }
   }
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R')) {
     e.preventDefault();
@@ -7467,6 +8514,9 @@ function handleWindowKeyDown(e: KeyboardEvent) {
     !isUserManagerOpen.value &&
     !isEditModalOpen.value &&
     !isInsertModalOpen.value &&
+    !isCommitPreviewOpen.value &&
+    !isBulkEditModalOpen.value &&
+    !selectedCell.value &&
     !isHealthModalOpen.value &&
     !isSnippetsDrawerOpen.value
   ) {
