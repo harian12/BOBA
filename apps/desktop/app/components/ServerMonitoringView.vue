@@ -40,8 +40,8 @@
     <!-- Apps & Logs Tab -->
     <div v-if="activeTab === 'apps'" class="flex-1 min-h-0 flex flex-col">
       <AppLogViewer
-        :session-id="props.sessionId"
-        :host-title="props.hostTitle"
+        :session-id="currentSessionId"
+        :host-title="currentHostTitle"
         class="flex-1 min-h-0"
       />
     </div>
@@ -57,7 +57,7 @@
             </div>
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <h1 class="text-[14px] font-semibold text-slate-100 tracking-tight truncate">{{ hostTitle }}</h1>
+                <h1 class="text-[14px] font-semibold text-slate-100 tracking-tight truncate">{{ currentHostTitle }}</h1>
                 <span
                   class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border leading-none shrink-0"
                   :class="connectionBadge.className"
@@ -134,13 +134,13 @@
 
             <!-- Manual refresh -->
             <button
-              @click="manualRefresh"
-              :disabled="inFlight"
+              @click="handleRetry"
+              :disabled="isReconnectingSsh"
               class="p-1.5 rounded-lg bg-[#090c13] hover:bg-[#141a28] border border-[#1d2536] text-slate-300 hover:text-sky-300 transition-colors disabled:opacity-40"
-              title="Ambil metrik sekarang"
+              :title="sessionLost ? 'Sambungkan ulang SSH dan ambil metrik' : 'Ambil metrik sekarang'"
               aria-label="Ambil metrik sekarang"
             >
-              <Icon icon="lucide:refresh-cw" :class="['w-3.5 h-3.5', inFlight ? 'animate-spin' : '']" />
+              <Icon icon="lucide:refresh-cw" :class="['w-3.5 h-3.5', (inFlight || isReconnectingSsh) ? 'animate-spin' : '']" />
             </button>
 
             <!-- Clear chart history -->
@@ -178,14 +178,16 @@
           class="bg-red-950/45 border border-red-800/60 text-red-200 text-[12px] px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-3"
         >
           <div class="flex items-center gap-2 min-w-0">
-            <Icon icon="lucide:alert-circle" class="w-4 h-4 text-red-400 shrink-0" />
+            <Icon :icon="isReconnectingSsh ? 'lucide:loader-2' : 'lucide:alert-circle'" :class="['w-4 h-4 shrink-0', isReconnectingSsh ? 'text-amber-300 animate-spin' : 'text-red-400']" />
             <span class="truncate" :title="errorMsg">{{ errorMsg }}</span>
           </div>
           <button
-            @click="manualRefresh"
-            class="px-2.5 py-1 rounded-md bg-red-900/60 hover:bg-red-800/70 border border-red-700/60 text-[11px] font-medium shrink-0 transition-colors"
+            @click="handleRetry"
+            :disabled="isReconnectingSsh"
+            class="px-2.5 py-1 rounded-md bg-red-900/60 hover:bg-red-800/70 disabled:opacity-60 border border-red-700/60 text-[11px] font-medium shrink-0 transition-colors inline-flex items-center gap-1.5"
           >
-            Coba Lagi
+            <Icon v-if="isReconnectingSsh" icon="lucide:loader-2" class="w-3 h-3 animate-spin" />
+            <span>{{ isReconnectingSsh ? 'Menghubungkan...' : 'Coba Lagi' }}</span>
           </button>
         </div>
 
@@ -535,18 +537,34 @@ import {
 import { formatBytesPerSec, formatMb, niceCeiling } from '../utils/chartMath';
 import { describeAiFailure } from '../utils/aiFailure';
 import { AlertTracker, type AlertEvent } from '../utils/serverAlert';
+import {
+  computeRetryDelayMs,
+  describeMonitoringError,
+  isSessionDisconnectedError,
+} from '../utils/monitoringRetry';
 
 const props = defineProps<{
   sessionId: string;
   hostTitle: string;
+  configId?: string;
+  windowLabel?: string;
 }>();
 
 const aiAgentStore = useAiAgentStore();
+
+const currentSessionId = ref(props.sessionId);
+const currentHostTitle = ref(props.hostTitle);
+const effectiveWindowLabel = computed(
+  () => props.windowLabel || `monitoring-${props.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+);
 
 const activeTab = ref<'metrics' | 'apps'>('metrics');
 const metrics = ref<ServerMetricsFull | null>(null);
 const isLive = ref(false);
 const errorMsg = ref<string | null>(null);
+const sessionLost = ref(false);
+const isReconnectingSsh = ref(false);
+const consecutiveFailures = ref(0);
 const pollingInterval = ref<number>(2000);
 const maxPoints = ref<number>(60);
 const inFlight = ref(false);
@@ -585,8 +603,13 @@ const history = ref<HistoryItem[]>([]);
 
 // Non-overlapping polling state
 let timer: ReturnType<typeof setTimeout> | null = null;
+let reconnectWaitTimer: ReturnType<typeof setTimeout> | null = null;
 let pollSeq = 0;
+let pendingImmediateRetry = false;
 let isUnmounted = false;
+let unlistenSessionConnected: (() => void) | null = null;
+let unlistenSessionClosed: (() => void) | null = null;
+let unlistenReconnectResult: (() => void) | null = null;
 
 // ---------------------------------------------------------------
 // Thresholds & alerts
@@ -623,11 +646,25 @@ const bannerTitle = computed(() => {
 });
 
 const connectionBadge = computed(() => {
+  if (isReconnectingSsh.value) {
+    return {
+      label: 'Menyambung ulang',
+      dot: 'bg-amber-400 animate-pulse',
+      className: 'bg-amber-950/45 text-amber-300 border-amber-700/50'
+    };
+  }
   if (pollingInterval.value === 0) {
     return {
       label: 'Dijeda',
       dot: 'bg-amber-400',
       className: 'bg-amber-950/40 text-amber-300 border-amber-700/45'
+    };
+  }
+  if (sessionLost.value && !isLive.value) {
+    return {
+      label: 'Terputus',
+      dot: 'bg-red-500',
+      className: 'bg-red-950/45 text-red-300 border-red-700/55'
     };
   }
   if (errorMsg.value && !isLive.value) {
@@ -691,7 +728,7 @@ async function pushAlertEvents(events: AlertEvent[]) {
     try {
       const { sendNotification } = await import('@tauri-apps/plugin-notification');
       for (const e of events) {
-        sendNotification({ title: `${props.hostTitle} — ${e.title}`, body: e.body });
+        sendNotification({ title: `${currentHostTitle.value} — ${e.title}`, body: e.body });
       }
     } catch {
       /* in-window log already records it */
@@ -981,28 +1018,45 @@ function clearTimer() {
   }
 }
 
+function clearReconnectWaitTimer() {
+  if (reconnectWaitTimer) {
+    clearTimeout(reconnectWaitTimer);
+    reconnectWaitTimer = null;
+  }
+}
+
 function scheduleNextPoll(seq: number) {
   clearTimer();
   if (isUnmounted || seq !== pollSeq) return;
   if (pollingInterval.value <= 0 || activeTab.value !== 'metrics') return;
+  const delay = computeRetryDelayMs(pollingInterval.value, consecutiveFailures.value);
   timer = setTimeout(() => {
     void pollOnce(seq);
-  }, pollingInterval.value);
+  }, delay);
 }
 
 async function pollOnce(seq: number) {
-  if (!props.sessionId || isUnmounted || seq !== pollSeq) return;
-  if (inFlight.value) return;
+  const sid = currentSessionId.value;
+  if (!sid || isUnmounted || seq !== pollSeq) return;
+  if (inFlight.value) {
+    pendingImmediateRetry = true;
+    return;
+  }
 
   inFlight.value = true;
+  pendingImmediateRetry = false;
   const startedAt = performance.now();
   try {
-    const data = await tauriBridge.sshGetServerMetricsFull(props.sessionId);
-    if (isUnmounted || seq !== pollSeq) return;
+    const data = await tauriBridge.sshGetServerMetricsFull(sid);
+    if (isUnmounted || seq !== pollSeq || sid !== currentSessionId.value) return;
 
     lastLatencyMs.value = Math.round(performance.now() - startedAt);
     metrics.value = data;
     isLive.value = true;
+    sessionLost.value = false;
+    isReconnectingSsh.value = false;
+    clearReconnectWaitTimer();
+    consecutiveFailures.value = 0;
     errorMsg.value = null;
 
     const timeStr = formatClock(new Date());
@@ -1029,13 +1083,24 @@ async function pollOnce(seq: number) {
     trimHistory();
     void pushAlertEvents(alertTracker.update(thresholds.value));
   } catch (err: any) {
-    if (isUnmounted || seq !== pollSeq) return;
+    if (isUnmounted || seq !== pollSeq || sid !== currentSessionId.value) return;
     isLive.value = false;
-    errorMsg.value = `Gagal mengambil metrik server: ${err?.message || err}`;
+    consecutiveFailures.value += 1;
+    if (isSessionDisconnectedError(err)) {
+      sessionLost.value = true;
+    }
+    if (!isReconnectingSsh.value) {
+      errorMsg.value = describeMonitoringError(err);
+    }
   } finally {
-    if (seq === pollSeq) {
-      inFlight.value = false;
-      scheduleNextPoll(seq);
+    inFlight.value = false;
+    if (!isUnmounted && seq === pollSeq) {
+      if (pendingImmediateRetry) {
+        pendingImmediateRetry = false;
+        void pollOnce(seq);
+      } else {
+        scheduleNextPoll(seq);
+      }
     }
   }
 }
@@ -1049,13 +1114,11 @@ function trimHistory() {
 function restartPolling() {
   clearTimer();
   pollSeq += 1;
-  // Do NOT clear inFlight while an older RPC is still running; let pollOnce's finally handle it
-  // or allow the new pollSeq to proceed once the timer ticks without double-firing.
   if (pollingInterval.value > 0 && activeTab.value === 'metrics') {
     if (!inFlight.value) {
       void pollOnce(pollSeq);
     } else {
-      scheduleNextPoll(pollSeq);
+      pendingImmediateRetry = true;
     }
   }
 }
@@ -1076,13 +1139,148 @@ function setMaxPoints(size: number) {
 
 function manualRefresh() {
   clearTimer();
+  consecutiveFailures.value = 0;
+  if (inFlight.value) {
+    pendingImmediateRetry = true;
+    return;
+  }
   pollSeq += 1;
-  inFlight.value = false;
   void pollOnce(pollSeq);
+}
+
+async function handleRetry() {
+  if (isReconnectingSsh.value || isUnmounted) return;
+  clearTimer();
+  consecutiveFailures.value = 0;
+
+  // Fast path: check if the backend SSH session is still alive before asking main window to reconnect
+  let sessionActive = false;
+  try {
+    sessionActive = await tauriBridge.sshIsSessionActive(currentSessionId.value);
+  } catch {
+    sessionActive = false;
+  }
+  if (isUnmounted) return;
+
+  if (sessionActive && !sessionLost.value) {
+    manualRefresh();
+    return;
+  }
+
+  // Request the main window to reconnect the SSH tab (or rebind to a reopened tab for the same host)
+  isReconnectingSsh.value = true;
+  errorMsg.value = 'Mencoba menyambungkan ulang koneksi SSH...';
+  clearReconnectWaitTimer();
+  reconnectWaitTimer = setTimeout(() => {
+    if (!isUnmounted && isReconnectingSsh.value) {
+      isReconnectingSsh.value = false;
+      errorMsg.value = 'Belum berhasil tersambung ulang ke SSH. Pastikan tab SSH aktif dan klik Coba Lagi.';
+      scheduleNextPoll(pollSeq);
+    }
+  }, 20_000);
+
+  try {
+    await tauriBridge.emitMonitoringReconnectRequest({
+      sessionId: currentSessionId.value,
+      configId: props.configId,
+      hostTitle: currentHostTitle.value,
+      windowLabel: effectiveWindowLabel.value,
+      force: !sessionActive || sessionLost.value,
+    });
+  } catch {
+    clearReconnectWaitTimer();
+    isReconnectingSsh.value = false;
+    manualRefresh();
+  }
 }
 
 function resetHistory() {
   history.value = [];
+}
+
+function cleanupSessionListeners() {
+  if (unlistenSessionConnected) {
+    unlistenSessionConnected();
+    unlistenSessionConnected = null;
+  }
+  if (unlistenSessionClosed) {
+    unlistenSessionClosed();
+    unlistenSessionClosed = null;
+  }
+}
+
+async function bindSessionListeners(sessionId: string) {
+  cleanupSessionListeners();
+  if (!sessionId || isUnmounted) return;
+  try {
+    const uConn = await tauriBridge.onSshConnected(sessionId, () => {
+      if (isUnmounted || currentSessionId.value !== sessionId) return;
+      clearReconnectWaitTimer();
+      isReconnectingSsh.value = false;
+      sessionLost.value = false;
+      consecutiveFailures.value = 0;
+      errorMsg.value = null;
+      manualRefresh();
+    });
+    const uClose = await tauriBridge.onSshClosed(sessionId, () => {
+      if (isUnmounted || currentSessionId.value !== sessionId) return;
+      isLive.value = false;
+      sessionLost.value = true;
+      if (!isReconnectingSsh.value) {
+        errorMsg.value = 'Koneksi SSH terputus. Menunggu sambung ulang otomatis atau klik Coba Lagi.';
+      }
+    });
+    if (isUnmounted || currentSessionId.value !== sessionId) {
+      uConn();
+      uClose();
+      return;
+    }
+    unlistenSessionConnected = uConn;
+    unlistenSessionClosed = uClose;
+  } catch {
+    /* ignore listener setup failures in non-Tauri test context */
+  }
+}
+
+async function bindReconnectResultListener() {
+  if (unlistenReconnectResult) {
+    unlistenReconnectResult();
+    unlistenReconnectResult = null;
+  }
+  try {
+    const uRes = await tauriBridge.onMonitoringReconnectResult(effectiveWindowLabel.value, (payload) => {
+      if (isUnmounted || !payload) return;
+      if (payload.status === 'already_connected') {
+        clearReconnectWaitTimer();
+        isReconnectingSsh.value = false;
+        sessionLost.value = false;
+        manualRefresh();
+      } else if (payload.status === 'rebound' && payload.sessionId) {
+        const nextId = payload.sessionId;
+        if (payload.title) currentHostTitle.value = payload.title;
+        if (nextId !== currentSessionId.value) {
+          currentSessionId.value = nextId;
+        } else {
+          clearReconnectWaitTimer();
+          isReconnectingSsh.value = false;
+          manualRefresh();
+        }
+      } else if (payload.status === 'tab_not_found') {
+        clearReconnectWaitTimer();
+        isReconnectingSsh.value = false;
+        sessionLost.value = true;
+        errorMsg.value = 'Tab SSH asal sudah ditutup. Buka kembali koneksi SSH lalu buka Monitoring Server.';
+      }
+      // status === 'reconnecting': keep waiting for ssh-connected event (guarded by 20s timeout)
+    });
+    if (isUnmounted) {
+      uRes();
+      return;
+    }
+    unlistenReconnectResult = uRes;
+  } catch {
+    /* ignore */
+  }
 }
 
 // ---------------------------------------------------------------
@@ -1101,7 +1299,7 @@ async function diagnoseWithAI() {
   const all = sortedProcesses.value;
 
   const prompt = [
-    `Analisis status kesehatan server "${props.hostTitle}".`,
+    `Analisis status kesehatan server "${currentHostTitle.value}".`,
     '',
     `- CPU: ${m.cpu_usage}% (rata-rata ${avgCpu.value}%, puncak ${maxCpu.value}%, I/O wait ${m.cpu_iowait ?? 0}%)`,
     `- RAM: ${m.ram_used_mb}MB / ${m.ram_total_mb}MB (${m.ram_percent}%)`,
@@ -1122,7 +1320,7 @@ async function diagnoseWithAI() {
   ].join('\n');
 
   try {
-    aiAnswer.value = await aiAgentStore.runEphemeralAnalysis(prompt, props.sessionId);
+    aiAnswer.value = await aiAgentStore.runEphemeralAnalysis(prompt, currentSessionId.value);
   } catch (err: any) {
     aiError.value = describeAiFailure(err);
   } finally {
@@ -1136,23 +1334,50 @@ watch(activeTab, () => {
 
 watch(
   () => props.sessionId,
-  () => {
+  (nextId) => {
+    currentSessionId.value = nextId;
+  }
+);
+
+watch(
+  () => props.hostTitle,
+  (nextTitle) => {
+    currentHostTitle.value = nextTitle;
+  }
+);
+
+watch(currentSessionId, async (newSid, oldSid) => {
+  if (newSid === oldSid) return;
+  const wasRebind = isReconnectingSsh.value;
+  clearReconnectWaitTimer();
+  isReconnectingSsh.value = false;
+  sessionLost.value = false;
+  consecutiveFailures.value = 0;
+  errorMsg.value = null;
+  isLive.value = false;
+  if (!wasRebind) {
     metrics.value = null;
     history.value = [];
     alertLog.value = [];
     alertTracker.reset();
     lastLatencyMs.value = null;
     lastUpdatedAt.value = '';
-    errorMsg.value = null;
-    isLive.value = false;
-    restartPolling();
   }
-);
+  await bindSessionListeners(newSid);
+  restartPolling();
+});
 
 function cleanupMonitoring() {
   isUnmounted = true;
   pollSeq += 1;
+  pendingImmediateRetry = false;
   clearTimer();
+  clearReconnectWaitTimer();
+  cleanupSessionListeners();
+  if (unlistenReconnectResult) {
+    unlistenReconnectResult();
+    unlistenReconnectResult = null;
+  }
   if (copiedPidTimer) {
     clearTimeout(copiedPidTimer);
     copiedPidTimer = null;
@@ -1161,6 +1386,8 @@ function cleanupMonitoring() {
 
 onMounted(() => {
   isUnmounted = false;
+  void bindReconnectResultListener();
+  void bindSessionListeners(currentSessionId.value);
   restartPolling();
   window.addEventListener('beforeunload', cleanupMonitoring);
   window.addEventListener('pagehide', cleanupMonitoring);

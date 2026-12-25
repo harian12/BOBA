@@ -1177,6 +1177,14 @@ pub async fn ssh_get_server_metrics(
 }
 
 #[tauri::command]
+pub fn ssh_is_session_active(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> bool {
+    state.ssh_manager.has_active_session(&session_id)
+}
+
+#[tauri::command]
 pub async fn ssh_get_server_metrics_full(
     state: State<'_, AppState>,
     session_id: String,
@@ -1304,6 +1312,7 @@ pub async fn open_monitoring_window(
     app_handle: tauri::AppHandle,
     session_id: String,
     title: String,
+    config_id: Option<String>,
 ) -> Result<(), String> {
     use tauri::Manager;
     let win_label = format!("monitoring-{}", session_id.replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-', "_"));
@@ -1326,7 +1335,23 @@ pub async fn open_monitoring_window(
     };
     let encoded_sid = encode_uri_component(&session_id);
     let encoded_title = encode_uri_component(&title);
-    let url_str = format!("index.html?window=monitoring&sessionId={}&title={}", encoded_sid, encoded_title);
+    let encoded_cfg = config_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(encode_uri_component)
+        .unwrap_or_default();
+    let encoded_label = encode_uri_component(&win_label);
+    let url_str = if encoded_cfg.is_empty() {
+        format!(
+            "index.html?window=monitoring&sessionId={}&title={}&winLabel={}",
+            encoded_sid, encoded_title, encoded_label
+        )
+    } else {
+        format!(
+            "index.html?window=monitoring&sessionId={}&title={}&configId={}&winLabel={}",
+            encoded_sid, encoded_title, encoded_cfg, encoded_label
+        )
+    };
     let win_title = format!("Monitoring - {}", title);
 
     tauri::WebviewWindowBuilder::new(

@@ -956,7 +956,7 @@ function handleCopy() {
 
 function openMonitoringWindow() {
   const sessionId = props.tab.id;
-  tauriBridge.openMonitoringWindow(sessionId, props.tab.title);
+  tauriBridge.openMonitoringWindow(sessionId, props.tab.title, props.tab.sessionConfig?.id);
 }
 
 function openInstallerWindow() {
@@ -1252,6 +1252,15 @@ function onNetworkOnline() {
   }
 }
 
+function handleExternalReconnect(e: Event) {
+  const detail = (e as CustomEvent<{ tabId?: string; force?: boolean }>).detail;
+  if (!detail || detail.tabId !== props.tab.id || isExplicitlyClosed) return;
+  if (isConnecting) return;
+  if (!props.tab.connected || detail.force) {
+    reconnect();
+  }
+}
+
 onMounted(async () => {
   await nextTick();
   initTerminal();
@@ -1269,6 +1278,7 @@ onMounted(async () => {
   window.addEventListener('click', closeContextMenu);
   window.addEventListener('blur', closeContextMenu);
   window.addEventListener('online', onNetworkOnline);
+  window.addEventListener('boba:ssh-reconnect-tab', handleExternalReconnect as EventListener);
 
   // Auto-fetch resource stats every 6 seconds for this tab
   metricsInterval = setInterval(() => {
@@ -1282,6 +1292,7 @@ onUnmounted(() => {
   window.removeEventListener('click', closeContextMenu);
   window.removeEventListener('blur', closeContextMenu);
   window.removeEventListener('online', onNetworkOnline);
+  window.removeEventListener('boba:ssh-reconnect-tab', handleExternalReconnect as EventListener);
   window.removeEventListener('resize', handleWindowResize);
   if (resizeDebounceTimer) {
     clearTimeout(resizeDebounceTimer);
@@ -1759,17 +1770,22 @@ function handleWindowResize() {
 }
 
 let connectSeq = 0;
+let isConnecting = false;
 
 async function connectSsh() {
   if (!term || !fitAddon || isExplicitlyClosed) return;
   const seq = ++connectSeq;
+  isConnecting = true;
   props.tab.connected = false;
   props.tab.error = undefined;
 
   // Cleanup existing listeners and old SSH backend session before connecting
   cleanupListeners();
   await tauriBridge.sshClose(props.tab.id).catch(() => {});
-  if (seq !== connectSeq || isExplicitlyClosed || !term) return;
+  if (seq !== connectSeq || isExplicitlyClosed || !term) {
+    if (seq === connectSeq) isConnecting = false;
+    return;
+  }
 
   term.writeln(`\x1b[36mConnecting to ${props.tab.sessionConfig.username}@${props.tab.sessionConfig.host}:${props.tab.sessionConfig.port}...\x1b[0m\r\n`);
 
@@ -1789,6 +1805,7 @@ async function connectSsh() {
     if (seq !== connectSeq || isExplicitlyClosed) {
       uData();
       uClosed();
+      if (seq === connectSeq) isConnecting = false;
       return;
     }
     unlistenData = uData;
@@ -1815,7 +1832,10 @@ async function connectSsh() {
       cols || 80,
       rows || 24
     );
-    if (seq !== connectSeq || isExplicitlyClosed || !term) return;
+    if (seq !== connectSeq || isExplicitlyClosed || !term) {
+      if (seq === connectSeq) isConnecting = false;
+      return;
+    }
 
     // Clear previous disconnect messages / history on successful connect
     term.clear();
@@ -1845,6 +1865,8 @@ async function connectSsh() {
     if (!isExplicitlyClosed && !isAuthError && hasConnectedOnce.value) {
       scheduleAutoReconnect();
     }
+  } finally {
+    if (seq === connectSeq) isConnecting = false;
   }
 }
 

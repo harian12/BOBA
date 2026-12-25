@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbImportRequest, DbImportProgressEvent, DbImportWindowContext, DbImportJobInfo, ScannedImportFile, CsvImportPreview, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, DbMigrateObjectsSummary, DbMigrateRequest, DbMigrateWindowContext, DbMigrateProgressEvent, DbMigrateJobInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
 
 export const tauriBridge = {
@@ -643,6 +643,10 @@ export const tauriBridge = {
     return await invoke('read_local_private_key_file', { filePath });
   },
 
+  async sshIsSessionActive(sessionId: string): Promise<boolean> {
+    return await invoke('ssh_is_session_active', { sessionId });
+  },
+
   async sshGetServerMetrics(sessionId: string): Promise<any> {
     return await invoke('ssh_get_server_metrics', { sessionId });
   },
@@ -651,8 +655,12 @@ export const tauriBridge = {
     return await invoke('ssh_get_server_metrics_full', { sessionId });
   },
 
-  async openMonitoringWindow(sessionId: string, title?: string): Promise<void> {
-    return await invoke('open_monitoring_window', { sessionId, title: title || 'Server' });
+  async openMonitoringWindow(sessionId: string, title?: string, configId?: string): Promise<void> {
+    return await invoke('open_monitoring_window', {
+      sessionId,
+      title: title || 'Server',
+      configId: configId || null,
+    });
   },
 
   async openInstallerWindow(sessionId: string, title?: string): Promise<void> {
@@ -806,6 +814,60 @@ export const tauriBridge = {
   onSshClosed(sessionId: string, callback: () => void): Promise<UnlistenFn> {
     return listen(`ssh-closed:${sessionId}`, () => {
       callback();
+    });
+  },
+
+  onSshConnected(sessionId: string, callback: (connId: number) => void): Promise<UnlistenFn> {
+    return listen(`ssh-connected:${sessionId}`, (event) => {
+      callback(event.payload as number);
+    });
+  },
+
+  emitMonitoringReconnectRequest(payload: {
+    sessionId: string;
+    configId?: string;
+    hostTitle: string;
+    windowLabel: string;
+    force?: boolean;
+  }): Promise<void> {
+    return emitTo('main', 'monitoring-request-reconnect', payload);
+  },
+
+  onMonitoringReconnectRequest(
+    callback: (payload: {
+      sessionId: string;
+      configId?: string;
+      hostTitle: string;
+      windowLabel: string;
+      force?: boolean;
+    }) => void
+  ): Promise<UnlistenFn> {
+    return listen('monitoring-request-reconnect', (event) => {
+      callback(event.payload as any);
+    });
+  },
+
+  emitMonitoringReconnectResult(
+    windowLabel: string,
+    payload: {
+      status: 'already_connected' | 'reconnecting' | 'rebound' | 'tab_not_found';
+      sessionId?: string;
+      title?: string;
+    }
+  ): Promise<void> {
+    return emitTo(windowLabel, `monitoring-reconnect-result:${windowLabel}`, payload);
+  },
+
+  onMonitoringReconnectResult(
+    windowLabel: string,
+    callback: (payload: {
+      status: 'already_connected' | 'reconnecting' | 'rebound' | 'tab_not_found';
+      sessionId?: string;
+      title?: string;
+    }) => void
+  ): Promise<UnlistenFn> {
+    return listen(`monitoring-reconnect-result:${windowLabel}`, (event) => {
+      callback(event.payload as any);
     });
   },
 };

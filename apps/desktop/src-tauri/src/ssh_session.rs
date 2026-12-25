@@ -882,6 +882,8 @@ impl SshManager {
             let _ = app_clone.emit(&format!("ssh-closed:{}", session_id_clone), ());
         });
 
+        let _ = app.emit(&format!("ssh-connected:{}", session_id), conn_id);
+
         Ok(())
     }
 
@@ -985,31 +987,146 @@ impl SshManager {
 
     /// Execute a quick command in a dedicated session channel with a custom timeout.
     /// Captures stdout separately from stderr so warnings cannot corrupt structured output.
+    fn cleanup_dead_session_resources(
+        session_id: &str,
+        metrics_cache: &Mutex<HashMap<String, SessionMetricsCache>>,
+        log_streams: &Mutex<HashMap<String, LogStream>>,
+        active_tunnels: &Mutex<HashMap<String, (ActiveTunnelInfo, Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+        app: Option<&tauri::AppHandle>,
+    ) {
+        metrics_cache.lock().remove(session_id);
+
+        let mut streams = log_streams.lock();
+        let stream_ids: Vec<String> = streams
+            .iter()
+            .filter(|(_, s)| s.session_id == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stream_ids {
+            if let Some(s) = streams.remove(&id) {
+                s.cancel.store(true, Ordering::SeqCst);
+                s.cancel_notify.notify_waiters();
+            }
+        }
+        drop(streams);
+
+        let mut tunnels = active_tunnels.lock();
+        let tunnel_ids: Vec<String> = tunnels
+            .iter()
+            .filter(|(_, (info, _, _))| info.session_id == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in tunnel_ids {
+            if let Some((_, cancel, notify)) = tunnels.remove(&id) {
+                cancel.store(true, Ordering::SeqCst);
+                notify.notify_waiters();
+            }
+        }
+        drop(tunnels);
+
+        if let Some(app_ref) = app {
+            let _ = app_ref.emit(&format!("ssh-closed:{}", session_id), ());
+        }
+    }
+
     pub async fn exec_command_timeout(
         &self,
         session_id: &str,
         command: &str,
         timeout: std::time::Duration,
     ) -> Result<String, String> {
-        let handle_opt = {
+        let session_opt = {
             let sessions = self.sessions.lock();
-            sessions.get(session_id).map(|s| s.session_handle.clone())
+            sessions
+                .get(session_id)
+                .map(|s| (s.conn_id, s.session_handle.clone()))
         };
 
-        if let Some(handle_arc) = handle_opt {
+        if let Some((conn_id, handle_arc)) = session_opt {
             let command_str = command.to_string();
             let secs = timeout.as_secs();
+            let sessions_map = Arc::clone(&self.sessions);
+            let metrics_cache_map = Arc::clone(&self.metrics_cache);
+            let log_streams_map = Arc::clone(&self.log_streams);
+            let active_tunnels_map = Arc::clone(&self.active_tunnels);
+            let app_handle_ref = self.app_handle.lock().clone();
+            let sid_owned = session_id.to_string();
             let exec_fut = async move {
                 let mut channel = {
                     let handle = handle_arc.lock().await;
-                    let ch = handle
-                        .channel_open_session()
-                        .await
-                        .map_err(|e| format!("Failed to open exec channel: {}", e))?;
+                    if handle.is_closed() {
+                        let removed = {
+                            let mut sessions = sessions_map.lock();
+                            if sessions.get(&sid_owned).map(|s| s.conn_id) == Some(conn_id) {
+                                sessions.remove(&sid_owned);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if removed {
+                            Self::cleanup_dead_session_resources(
+                                &sid_owned,
+                                &metrics_cache_map,
+                                &log_streams_map,
+                                &active_tunnels_map,
+                                app_handle_ref.as_ref(),
+                            );
+                        }
+                        return Err("Session closed".to_string());
+                    }
+                    let ch = match handle.channel_open_session().await {
+                        Ok(ch) => ch,
+                        Err(e) => {
+                            if handle.is_closed() {
+                                let removed = {
+                                    let mut sessions = sessions_map.lock();
+                                    if sessions.get(&sid_owned).map(|s| s.conn_id) == Some(conn_id) {
+                                        sessions.remove(&sid_owned);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if removed {
+                                    Self::cleanup_dead_session_resources(
+                                        &sid_owned,
+                                        &metrics_cache_map,
+                                        &log_streams_map,
+                                        &active_tunnels_map,
+                                        app_handle_ref.as_ref(),
+                                    );
+                                }
+                                return Err(format!("Session closed: {}", e));
+                            }
+                            return Err(format!("Failed to open exec channel: {}", e));
+                        }
+                    };
 
-                    ch.exec(true, command_str)
-                        .await
-                        .map_err(|e| format!("Failed to exec command: {}", e))?;
+                    if let Err(e) = ch.exec(true, command_str).await {
+                        if handle.is_closed() {
+                            let removed = {
+                                let mut sessions = sessions_map.lock();
+                                if sessions.get(&sid_owned).map(|s| s.conn_id) == Some(conn_id) {
+                                    sessions.remove(&sid_owned);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if removed {
+                                Self::cleanup_dead_session_resources(
+                                    &sid_owned,
+                                    &metrics_cache_map,
+                                    &log_streams_map,
+                                    &active_tunnels_map,
+                                    app_handle_ref.as_ref(),
+                                );
+                            }
+                            return Err(format!("Session closed: {}", e));
+                        }
+                        return Err(format!("Failed to exec command: {}", e));
+                    }
                     ch
                 };
 
@@ -1211,7 +1328,7 @@ echo "---TOPPROC---"
         );
 
         let output = self
-            .exec_command_timeout(session_id, &script, std::time::Duration::from_secs(12))
+            .exec_command_timeout(session_id, &script, std::time::Duration::from_secs(15))
             .await?;
         let now = Instant::now();
         let mut metrics = ServerMetricsFull::default();
@@ -6545,7 +6662,18 @@ echo "---END---"
     }
 
     pub fn has_active_session(&self, session_id: &str) -> bool {
-        self.sessions.lock().contains_key(session_id)
+        let handle_opt = {
+            let sessions = self.sessions.lock();
+            sessions.get(session_id).map(|s| s.session_handle.clone())
+        };
+        match handle_opt {
+            Some(handle_arc) => match handle_arc.try_lock() {
+                Ok(handle) => !handle.is_closed(),
+                // Lock busy with an active command/channel open means session entry is still present
+                Err(_) => true,
+            },
+            None => false,
+        }
     }
 
     pub fn close(&self, session_id: &str) {

@@ -15,6 +15,8 @@
     <ServerMonitoringView
       :session-id="monitoringSessionId"
       :host-title="monitoringHostTitle"
+      :config-id="monitoringConfigId"
+      :window-label="monitoringWindowLabel"
     />
     <AppDialog />
   </div>
@@ -585,6 +587,8 @@ import DatabaseMigrateWindow from './components/DatabaseMigrateWindow.vue';
 const isMonitoringWindow = ref(false);
 const monitoringSessionId = ref('');
 const monitoringHostTitle = ref('');
+const monitoringConfigId = ref('');
+const monitoringWindowLabel = ref('');
 
 const isInstallerWindow = ref(false);
 const installerSessionId = ref('');
@@ -609,6 +613,8 @@ if (typeof window !== 'undefined') {
     isMonitoringWindow.value = true;
     monitoringSessionId.value = urlParams.get('sessionId') || '';
     monitoringHostTitle.value = urlParams.get('title') || 'Server Monitoring';
+    monitoringConfigId.value = urlParams.get('configId') || '';
+    monitoringWindowLabel.value = urlParams.get('winLabel') || `monitoring-${monitoringSessionId.value.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   } else if (urlParams.get('window') === 'dbdump' || window.location.hash.includes('dbdump')) {
     isDbDumpWindow.value = true;
     dbDumpWindowKey.value = urlParams.get('key') || '';
@@ -1098,18 +1104,90 @@ function handleGlobalContextMenu(e: MouseEvent) {
   e.preventDefault();
 }
 
+let unlistenMonitoringReconnect: (() => void) | null = null;
+
+async function handleMonitoringReconnectRequest(payload: {
+  sessionId: string;
+  configId?: string;
+  hostTitle: string;
+  windowLabel: string;
+  force?: boolean;
+}) {
+  if (!payload?.windowLabel) return;
+  const terminalTabs = sessionStore.tabs.filter(t => t.type === 'terminal');
+
+  // 1. Exact tab ID match
+  const exactTab = terminalTabs.find(t => t.id === payload.sessionId);
+  if (exactTab) {
+    if (exactTab.connected && !payload.force) {
+      await tauriBridge.emitMonitoringReconnectResult(payload.windowLabel, {
+        status: 'already_connected',
+        sessionId: exactTab.id,
+        title: exactTab.title,
+      }).catch(() => {});
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('boba:ssh-reconnect-tab', {
+      detail: { tabId: exactTab.id, force: Boolean(payload.force) },
+    }));
+    await tauriBridge.emitMonitoringReconnectResult(payload.windowLabel, {
+      status: 'reconnecting',
+      sessionId: exactTab.id,
+      title: exactTab.title,
+    }).catch(() => {});
+    return;
+  }
+
+  // 2. Fallback: original tab was closed — look for another terminal tab to the same server
+  const candidates = terminalTabs.filter(t => {
+    if (payload.configId && t.sessionConfig?.id === payload.configId) return true;
+    if (payload.hostTitle && t.title === payload.hostTitle) return true;
+    const baseName = t.sessionConfig?.name || `${t.sessionConfig?.username}@${t.sessionConfig?.host}`;
+    return Boolean(payload.hostTitle && baseName === payload.hostTitle);
+  });
+  const match = candidates.find(t => t.connected) || candidates[0];
+  if (match) {
+    if (!match.connected) {
+      window.dispatchEvent(new CustomEvent('boba:ssh-reconnect-tab', {
+        detail: { tabId: match.id, force: Boolean(payload.force) },
+      }));
+    }
+    await tauriBridge.emitMonitoringReconnectResult(payload.windowLabel, {
+      status: 'rebound',
+      sessionId: match.id,
+      title: match.title,
+    }).catch(() => {});
+    return;
+  }
+
+  await tauriBridge.emitMonitoringReconnectResult(payload.windowLabel, {
+    status: 'tab_not_found',
+  }).catch(() => {});
+}
+
 onMounted(() => {
   window.addEventListener('keydown', handleKeyDown, { capture: true });
   window.addEventListener('click', closeTabContextMenu);
   window.addEventListener('contextmenu', handleGlobalContextMenu);
-  queueStore.initListener();
-  checkUpdateSilently();
+  if (!isMonitoringWindow.value && !isInstallerWindow.value && !isDbDumpWindow.value && !isDbImportWindow.value && !isDbMigrateWindow.value) {
+    queueStore.initListener();
+    checkUpdateSilently();
+    tauriBridge.onMonitoringReconnectRequest((payload) => {
+      void handleMonitoringReconnectRequest(payload);
+    }).then((unlisten) => {
+      unlistenMonitoringReconnect = unlisten;
+    }).catch(() => {});
+  }
 });
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeyDown, { capture: true });
   window.removeEventListener('click', closeTabContextMenu);
   window.removeEventListener('contextmenu', handleGlobalContextMenu);
+  if (unlistenMonitoringReconnect) {
+    unlistenMonitoringReconnect();
+    unlistenMonitoringReconnect = null;
+  }
 });
 
 function handleOpenNewSession(folderId?: string) {

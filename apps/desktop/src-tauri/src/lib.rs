@@ -108,6 +108,7 @@ pub fn run() {
             commands::fs_duplicate_path,
             commands::fs_get_folder_size,
             commands::read_local_private_key_file,
+            commands::ssh_is_session_active,
             commands::ssh_get_server_metrics,
             commands::ssh_get_server_metrics_full,
             commands::ssh_list_running_apps,
