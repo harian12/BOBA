@@ -54,12 +54,30 @@ export interface PersistedDbmsWorkspace {
   activeDatabase: string;
   activeQueryTabId: string;
   tabs: PersistedDbmsTab[];
+  pinnedTables?: string[];
+  queryHistory?: string[];
   updatedAt: number;
 }
 
 const VALID_VIEW_TABS = new Set<PersistedDbmsViewTab>(['data', 'structure', 'ddl', 'erd']);
 const DEFAULT_SAVE_DEBOUNCE_MS = 400;
 const MAX_PAGE_SIZE = 5000;
+const MAX_QUERY_HISTORY = 100;
+
+function normalizeStringList(raw: unknown, maxItems?: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+    if (maxItems && result.length >= maxItems) break;
+  }
+  return result;
+}
 
 interface PendingWrite {
   timer: ReturnType<typeof setTimeout> | null;
@@ -226,6 +244,8 @@ export function buildPersistedDbmsWorkspace(input: {
     filterState: PersistedDbmsFilterState;
     sortState: PersistedDbmsSortState;
   }>;
+  pinnedTables?: string[];
+  queryHistory?: string[];
   updatedAt?: number;
 }): PersistedDbmsWorkspace {
   const usedIds = new Set<string>();
@@ -238,11 +258,16 @@ export function buildPersistedDbmsWorkspace(input: {
     ? input.activeQueryTabId
     : tabs[0]?.id || 'qtab_1';
 
+  const pinnedTables = normalizeStringList(input.pinnedTables);
+  const queryHistory = normalizeStringList(input.queryHistory, MAX_QUERY_HISTORY);
+
   return {
     version: 1,
     activeDatabase: typeof input.activeDatabase === 'string' ? input.activeDatabase : '',
     activeQueryTabId,
     tabs,
+    ...(pinnedTables.length > 0 ? { pinnedTables } : {}),
+    ...(queryHistory.length > 0 ? { queryHistory } : {}),
     updatedAt: typeof input.updatedAt === 'number' ? input.updatedAt : Date.now(),
   };
 }
@@ -270,11 +295,16 @@ export function parseDbmsWorkspace(raw: string): PersistedDbmsWorkspace | null {
   const rawActiveId = typeof obj.activeQueryTabId === 'string' ? obj.activeQueryTabId : '';
   const activeQueryTabId = tabs.some(t => t.id === rawActiveId) ? rawActiveId : tabs[0]!.id;
 
+  const pinnedTables = normalizeStringList(obj.pinnedTables);
+  const queryHistory = normalizeStringList(obj.queryHistory, MAX_QUERY_HISTORY);
+
   return {
     version: 1,
     activeDatabase: typeof obj.activeDatabase === 'string' ? obj.activeDatabase : '',
     activeQueryTabId,
     tabs,
+    ...(pinnedTables.length > 0 ? { pinnedTables } : {}),
+    ...(queryHistory.length > 0 ? { queryHistory } : {}),
     updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : Date.now(),
   };
 }

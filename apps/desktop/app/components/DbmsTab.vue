@@ -193,12 +193,26 @@
 
         <!-- Filter Tables Input & Create Table Button -->
         <div class="flex items-center space-x-1.5 min-w-0">
-          <input
-            v-model="tableFilter"
-            type="text"
-            placeholder="Filter tabel..."
-            class="flex-1 min-w-0 bg-boba-950 border border-boba-800 focus:border-boba-accent rounded px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none"
-          />
+          <div class="relative flex-1 min-w-0 flex items-center">
+            <Icon icon="lucide:search" class="w-3 h-3 absolute left-2 text-slate-500 pointer-events-none" />
+            <input
+              v-model="tableFilter"
+              @keydown.esc="tableFilter = ''"
+              type="text"
+              placeholder="Filter tabel / kolom..."
+              title="Cari berdasarkan nama tabel atau nama kolom (Esc untuk bersihkan)"
+              class="w-full min-w-0 bg-boba-950 border border-boba-800 focus:border-boba-accent rounded pl-6 pr-5 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none"
+            />
+            <button
+              v-if="tableFilter"
+              type="button"
+              @click="tableFilter = ''"
+              class="absolute right-1.5 text-slate-400 hover:text-white text-[10px]"
+              title="Bersihkan filter"
+            >
+              ✕
+            </button>
+          </div>
           <button
             @click="openTableDesigner()"
             class="px-2 py-1 bg-indigo-700 hover:bg-indigo-600 text-white rounded text-xs transition flex items-center space-x-1 shrink-0 whitespace-nowrap shadow"
@@ -235,7 +249,20 @@
                 : 'text-slate-300 hover:bg-boba-800/80 hover:text-white'
             ]"
           >
-            <div class="flex items-center space-x-2 truncate mr-1.5">
+            <div class="flex items-center space-x-1.5 truncate mr-1.5 min-w-0">
+              <button
+                type="button"
+                @click.stop="togglePinTable(tbl.name)"
+                :title="isTablePinned(tbl.name) ? 'Lepas pin tabel' : 'Pin tabel ke paling atas'"
+                :class="[
+                  'shrink-0 transition p-0.5 rounded hover:bg-boba-800',
+                  isTablePinned(tbl.name)
+                    ? 'text-amber-400 opacity-100'
+                    : 'text-slate-600 opacity-0 group-hover:opacity-100 hover:text-amber-300'
+                ]"
+              >
+                <Icon icon="lucide:star" :class="['w-3 h-3', isTablePinned(tbl.name) ? 'fill-amber-400' : '']" />
+              </button>
               <svg v-if="tbl.table_type === 'VIEW'" class="w-3.5 h-3.5 text-purple-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
                 <path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
@@ -244,6 +271,13 @@
                 <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18M9 3v18M3 4a1 1 0 011-1h16a1 1 0 011 1v16a1 1 0 01-1 1H4a1 1 0 01-1-1V4z" />
               </svg>
               <span class="truncate text-[11px]">{{ tbl.name }}</span>
+              <span
+                v-if="getTableColumnMatchHint(tbl)"
+                class="text-[9px] px-1 rounded bg-sky-950/90 border border-sky-700/60 text-sky-300 font-mono shrink-0"
+                :title="`Cocok dengan kolom: ${getTableColumnMatchHint(tbl)}`"
+              >
+                kol:{{ getTableColumnMatchHint(tbl) }}
+              </span>
             </div>
 
             <div class="flex items-center space-x-1 shrink-0">
@@ -297,6 +331,7 @@
             @dragend="onQueryTabDragEnd"
             @click="selectQueryTab(qTab)"
             @dblclick="startRenameTab(qTab)"
+            @contextmenu.prevent.stop="openQueryTabContextMenu($event, qTab)"
             @mousedown.middle.prevent="closeQueryTab(qTab.id)"
             :class="[
               'group flex items-center space-x-1.5 px-3 py-1 text-xs font-mono rounded-t-md cursor-pointer border-t-2 transition mr-1 max-w-[190px]',
@@ -492,18 +527,56 @@
         </div>
 
         <!-- Query History Dropdown -->
-        <div v-if="showHistory" class="p-2 bg-boba-950 border-b border-boba-800 max-h-36 overflow-y-auto space-y-1 font-mono text-[11px]">
-          <div v-if="queryHistory.length === 0" class="text-slate-500 text-center py-2 text-xs">
-            Belum ada riwayat query.
+        <div v-if="showHistory" class="bg-boba-950 border-b border-boba-800 flex flex-col max-h-52 font-mono text-[11px]">
+          <div class="px-2 py-1.5 border-b border-boba-800/80 flex items-center gap-2 shrink-0 bg-[#0b0f18]">
+            <div class="relative flex-1 flex items-center">
+              <Icon icon="lucide:search" class="w-3 h-3 absolute left-2 text-slate-500 pointer-events-none" />
+              <input
+                v-model="queryHistorySearch"
+                @keydown.esc="queryHistorySearch = ''"
+                type="text"
+                placeholder="Cari riwayat query..."
+                class="w-full bg-boba-950 border border-boba-700 focus:border-sky-500 rounded pl-6 pr-6 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 focus:outline-none"
+              />
+              <button
+                v-if="queryHistorySearch"
+                type="button"
+                @click="queryHistorySearch = ''"
+                class="absolute right-1.5 text-slate-400 hover:text-white text-[10px]"
+              >
+                ✕
+              </button>
+            </div>
+            <span class="text-[10px] text-slate-500 font-sans shrink-0">
+              {{ filteredQueryHistory.length }} / {{ queryHistory.length }}
+            </span>
+            <button
+              v-if="queryHistory.length > 0"
+              type="button"
+              @click="clearQueryHistory"
+              class="px-1.5 py-0.5 rounded text-[10px] font-sans text-rose-400 hover:bg-rose-950/70 hover:text-rose-300 transition shrink-0"
+              title="Hapus semua riwayat query"
+            >
+              Hapus Semua
+            </button>
           </div>
-          <div
-            v-for="(h, idx) in queryHistory"
-            :key="idx"
-            @click="loadHistoryQuery(h)"
-            class="px-2.5 py-1 rounded bg-[#111622] hover:bg-sky-950/70 text-slate-300 hover:text-sky-200 cursor-pointer truncate flex items-center justify-between transition"
-          >
-            <span class="truncate mr-2">{{ h }}</span>
-            <span class="text-[10px] text-slate-500 shrink-0 font-sans">Gunakan ↵</span>
+          <div class="p-2 overflow-y-auto space-y-1">
+            <div v-if="queryHistory.length === 0" class="text-slate-500 text-center py-2 text-xs font-sans">
+              Belum ada riwayat query.
+            </div>
+            <div v-else-if="filteredQueryHistory.length === 0" class="text-slate-500 text-center py-2 text-xs font-sans italic">
+              Tidak ada riwayat yang cocok.
+            </div>
+            <div
+              v-for="(h, idx) in filteredQueryHistory"
+              :key="idx"
+              @click="loadHistoryQuery(h)"
+              :title="h"
+              class="px-2.5 py-1 rounded bg-[#111622] hover:bg-sky-950/70 text-slate-300 hover:text-sky-200 cursor-pointer truncate flex items-center justify-between transition"
+            >
+              <span class="truncate mr-2">{{ h }}</span>
+              <span class="text-[10px] text-slate-500 shrink-0 font-sans">Gunakan ↵</span>
+            </div>
           </div>
         </div>
 
@@ -2927,6 +3000,38 @@
         <span>Duplikat Baris Ini</span>
       </button>
       <div class="h-px bg-[#232b3d] my-0.5"></div>
+      <template v-if="isSqlEngine(engine) && activeTable">
+        <button
+          @click="handleCellContextAction('filter_eq')"
+          class="w-full text-left px-2.5 py-1 hover:bg-sky-600 hover:text-white flex items-center space-x-2 transition"
+        >
+          <Icon icon="lucide:filter" class="w-3.5 h-3.5 text-emerald-400" />
+          <span class="truncate">
+            Filter: {{ cellContextMenu.value === null ? 'IS NULL' : `= ${String(cellContextMenu.value).slice(0, 20)}` }}
+          </span>
+        </button>
+        <button
+          @click="handleCellContextAction('filter_neq')"
+          class="w-full text-left px-2.5 py-1 hover:bg-sky-600 hover:text-white flex items-center space-x-2 transition"
+        >
+          <Icon icon="lucide:filter-x" class="w-3.5 h-3.5 text-amber-400" />
+          <span class="truncate">
+            Filter: {{ cellContextMenu.value === null ? 'IS NOT NULL' : `!= ${String(cellContextMenu.value).slice(0, 20)}` }}
+          </span>
+        </button>
+        <button
+          v-for="fk in cellContextOutgoingFks"
+          :key="'jump_' + (fk.constraint_name || fk.to_table + '_' + fk.to_column)"
+          :disabled="cellContextMenu.value === null"
+          @click="handleCellFkJump(fk)"
+          class="w-full text-left px-2.5 py-1 hover:bg-indigo-600 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed flex items-center space-x-2 transition text-sky-300"
+          :title="`Buka ${fk.to_table} dengan filter ${fk.to_column} = ${String(cellContextMenu.value)}`"
+        >
+          <Icon icon="lucide:arrow-up-right" class="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          <span class="truncate">Lompat ke {{ fk.to_table }}.{{ fk.to_column }}</span>
+        </button>
+        <div class="h-px bg-[#232b3d] my-0.5"></div>
+      </template>
       <button
         @click="handleCellContextAction('copy_cell')"
         class="w-full text-left px-2.5 py-1 hover:bg-sky-600 hover:text-white flex items-center space-x-2 transition"
@@ -2975,6 +3080,65 @@
       >
         <Icon icon="lucide:trash-2" class="w-3.5 h-3.5 text-rose-400" />
         <span>Hapus Baris Ini</span>
+      </button>
+    </div>
+
+    <!-- Query Sub-Tab Right-Click Context Menu -->
+    <div
+      v-if="queryTabContextMenu.visible && queryTabContextMenu.tab"
+      :style="{ top: `${queryTabContextMenu.y}px`, left: `${queryTabContextMenu.x}px` }"
+      class="fixed z-[99999] bg-[#161a26] border border-[#2b354b] shadow-2xl rounded py-1 w-52 text-[11px] text-slate-200 select-none font-sans"
+      @click.stop
+    >
+      <div class="px-2.5 py-1 text-[10px] text-slate-400 font-semibold truncate border-b border-[#232b3d] mb-0.5 font-mono">
+        {{ queryTabContextMenu.tab.title }}
+      </div>
+      <button
+        @click="handleQueryTabContextAction('rename')"
+        class="w-full text-left px-2.5 py-1 hover:bg-sky-600 hover:text-white flex items-center space-x-2 transition"
+      >
+        <Icon icon="lucide:pencil" class="w-3.5 h-3.5 text-sky-400" />
+        <span>Ubah Nama Tab</span>
+      </button>
+      <button
+        v-if="!queryTabContextMenu.tab.isErd"
+        @click="handleQueryTabContextAction('duplicate')"
+        class="w-full text-left px-2.5 py-1 hover:bg-sky-600 hover:text-white flex items-center space-x-2 transition"
+      >
+        <Icon icon="lucide:copy-plus" class="w-3.5 h-3.5 text-emerald-400" />
+        <span>Duplikat Tab</span>
+      </button>
+      <button
+        v-if="queryTabContextMenu.tab.tableName"
+        @click="handleQueryTabContextAction('copy_table')"
+        class="w-full text-left px-2.5 py-1 hover:bg-sky-600 hover:text-white flex items-center space-x-2 transition"
+      >
+        <Icon icon="lucide:copy" class="w-3.5 h-3.5 text-slate-400" />
+        <span>Salin Nama Tabel</span>
+      </button>
+      <div class="h-px bg-[#232b3d] my-0.5"></div>
+      <button
+        @click="handleQueryTabContextAction('close')"
+        class="w-full text-left px-2.5 py-1 hover:bg-rose-950/80 hover:text-rose-300 flex items-center space-x-2 transition"
+      >
+        <Icon icon="lucide:x" class="w-3.5 h-3.5 text-rose-400" />
+        <span>Tutup Tab Ini</span>
+      </button>
+      <button
+        :disabled="queryTabs.length <= 1"
+        @click="handleQueryTabContextAction('close_others')"
+        class="w-full text-left px-2.5 py-1 hover:bg-rose-950/80 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed flex items-center space-x-2 transition"
+      >
+        <Icon icon="lucide:x-circle" class="w-3.5 h-3.5 text-amber-400" />
+        <span>Tutup Tab Lainnya</span>
+      </button>
+      <button
+        :disabled="!canCloseTabsRight(queryTabContextMenu.tab.id)"
+        @click="handleQueryTabContextAction('close_right')"
+        class="w-full text-left px-2.5 py-1 hover:bg-rose-950/80 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed flex items-center space-x-2 transition"
+      >
+        <Icon icon="lucide:panel-right-close" class="w-3.5 h-3.5 text-amber-400" />
+        <span>Tutup Tab di Kanan</span>
       </button>
     </div>
 
@@ -5081,6 +5245,123 @@ const isActiveTabExecuting = computed(() => isTabExecuting(activeQueryTabId.valu
 
 const showHistory = ref(false);
 const queryHistory = ref<string[]>([]);
+const queryHistorySearch = ref('');
+const pinnedTables = ref<string[]>([]);
+
+const filteredQueryHistory = computed(() => {
+  const q = queryHistorySearch.value.trim().toLowerCase();
+  if (!q) return queryHistory.value;
+  return queryHistory.value.filter(item => item.toLowerCase().includes(q));
+});
+
+async function clearQueryHistory() {
+  const confirmed = await dialogStore.confirm({
+    title: 'Hapus Riwayat Query',
+    description: 'Hapus semua riwayat query tersimpan untuk database ini?',
+    confirmText: 'Hapus Semua',
+    isDestructive: true,
+  });
+  if (!confirmed) return;
+  queryHistory.value = [];
+  queryHistorySearch.value = '';
+}
+
+function isTablePinned(tableName: string): boolean {
+  return pinnedTables.value.includes(tableName);
+}
+
+function togglePinTable(tableName: string) {
+  const idx = pinnedTables.value.indexOf(tableName);
+  if (idx >= 0) {
+    pinnedTables.value = pinnedTables.value.filter(name => name !== tableName);
+  } else {
+    pinnedTables.value = [tableName, ...pinnedTables.value];
+  }
+}
+
+function getTableColumnMatchHint(tbl: DbTableMeta): string | null {
+  const q = tableFilter.value.trim().toLowerCase();
+  if (!q) return null;
+  if (tbl.name.toLowerCase().includes(q)) return null;
+  const matchedCol = tbl.columns?.find(c => c.name.toLowerCase().includes(q));
+  return matchedCol ? matchedCol.name : null;
+}
+
+const queryTabContextMenu = ref<{
+  visible: boolean;
+  x: number;
+  y: number;
+  tab: SubQueryTab | null;
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  tab: null,
+});
+
+function openQueryTabContextMenu(e: MouseEvent, qTab: SubQueryTab) {
+  closeAllContextMenus();
+  queryTabContextMenu.value = {
+    visible: true,
+    x: Math.min(e.clientX, window.innerWidth - 220),
+    y: Math.min(e.clientY, window.innerHeight - 240),
+    tab: qTab,
+  };
+}
+
+function closeQueryTabContextMenu() {
+  queryTabContextMenu.value.visible = false;
+}
+
+function canCloseTabsRight(tabId: string): boolean {
+  const idx = queryTabs.value.findIndex(t => t.id === tabId);
+  return idx !== -1 && idx < queryTabs.value.length - 1;
+}
+
+async function handleQueryTabContextAction(
+  action: 'rename' | 'duplicate' | 'copy_table' | 'close' | 'close_others' | 'close_right'
+) {
+  const qTab = queryTabContextMenu.value.tab;
+  closeQueryTabContextMenu();
+  if (!qTab) return;
+
+  if (action === 'rename') {
+    startRenameTab(qTab);
+  } else if (action === 'duplicate') {
+    const dup = addNewQueryTab(
+      `${qTab.title} (Copy)`,
+      qTab.text,
+      qTab.tableName,
+      qTab.activeTable,
+      qTab.showQueryEditor
+    );
+    dup.currentPage = qTab.currentPage;
+    dup.pageSize = qTab.pageSize;
+    dup.activeViewTab = qTab.activeViewTab;
+    dup.filterState = {
+      active: qTab.filterState.active,
+      rules: qTab.filterState.rules.map(r => ({ ...r, id: `rule_${Date.now()}_${Math.random().toString(36).substring(2, 5)}` })),
+    };
+    dup.sortState = { ...qTab.sortState };
+    if (dup.tableName && !dup.showQueryEditor && dup.text.trim()) {
+      executeQuery(dup.text);
+    }
+  } else if (action === 'copy_table' && qTab.tableName) {
+    await navigator.clipboard.writeText(qTab.tableName);
+    dialogStore.showToast(`Nama tabel "${qTab.tableName}" disalin`, 'success', 1500);
+  } else if (action === 'close') {
+    closeQueryTab(qTab.id);
+  } else if (action === 'close_others') {
+    const others = queryTabs.value.filter(t => t.id !== qTab.id).map(t => t.id);
+    others.forEach(id => closeQueryTab(id));
+  } else if (action === 'close_right') {
+    const idx = queryTabs.value.findIndex(t => t.id === qTab.id);
+    if (idx !== -1) {
+      const rightIds = queryTabs.value.slice(idx + 1).map(t => t.id);
+      rightIds.forEach(id => closeQueryTab(id));
+    }
+  }
+}
 
 const selectedCell = ref<{
   rIdx: number;
@@ -6273,11 +6554,24 @@ function getEngineBadge(engine?: string): string {
 }
 
 const filteredTables = computed(() => {
-  if (!schemaOverview.value?.tables) return [];
-  if (!tableFilter.value.trim()) return schemaOverview.value.tables;
-  return schemaOverview.value.tables.filter(t =>
-    t.name.toLowerCase().includes(tableFilter.value.toLowerCase())
-  );
+  const all = schemaOverview.value?.tables ?? [];
+  const q = tableFilter.value.trim().toLowerCase();
+  const matched = !q
+    ? all
+    : all.filter(
+        t =>
+          t.name.toLowerCase().includes(q) ||
+          (t.columns?.some(c => c.name.toLowerCase().includes(q)) ?? false)
+      );
+  if (pinnedTables.value.length === 0) return matched;
+  const pinSet = new Set(pinnedTables.value);
+  const pinned: DbTableMeta[] = [];
+  const unpinned: DbTableMeta[] = [];
+  for (const t of matched) {
+    if (pinSet.has(t.name)) pinned.push(t);
+    else unpinned.push(t);
+  }
+  return [...pinned, ...unpinned];
 });
 
 function getTablePrimaryKeys(tbl: DbTableMeta) {
@@ -6846,9 +7140,14 @@ async function executeQuery(
       }
     }
 
-    if (!queryHistory.value.includes(q.trim())) {
-      queryHistory.value.unshift(q.trim());
-      if (queryHistory.value.length > 20) queryHistory.value.pop();
+    const trimmedQuery = q.trim();
+    if (trimmedQuery) {
+      const existingIdx = queryHistory.value.indexOf(trimmedQuery);
+      if (existingIdx !== -1) {
+        queryHistory.value.splice(existingIdx, 1);
+      }
+      queryHistory.value.unshift(trimmedQuery);
+      if (queryHistory.value.length > 100) queryHistory.value.pop();
     }
     return true;
   } catch (err: any) {
@@ -8050,9 +8349,71 @@ function closeCellContextMenu() {
   cellContextMenu.value.visible = false;
 }
 
+const cellContextOutgoingFks = computed(() => {
+  if (!activeTable.value || !cellContextMenu.value.column) return [];
+  return getColumnOutgoingFks(activeTable.value.name, cellContextMenu.value.column);
+});
+
 function closeAllContextMenus() {
   closeTableContextMenu();
   closeCellContextMenu();
+  closeQueryTabContextMenu();
+}
+
+function applyCellQuickFilter(column: string, value: any, isNegated: boolean) {
+  if (!activeTable.value || !column) return;
+  isFilterRulesExpanded.value = true;
+  if (!filterState.value.rules) filterState.value.rules = [];
+
+  const isNullVal = value === null || value === undefined;
+  const operator = isNullVal ? (isNegated ? 'IS NOT NULL' : 'IS NULL') : (isNegated ? '!=' : '=');
+  const strVal = isNullVal ? '' : (typeof value === 'object' ? JSON.stringify(value) : String(value));
+
+  const newRule = {
+    id: `rule_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+    conjunction: 'AND' as const,
+    column,
+    operator,
+    value: strVal,
+  };
+
+  if (
+    filterState.value.rules.length === 1 &&
+    !filterState.value.rules[0]?.value?.trim() &&
+    !['IS NULL', 'IS NOT NULL'].includes(filterState.value.rules[0]?.operator || '')
+  ) {
+    filterState.value.rules = [newRule];
+  } else {
+    filterState.value.rules.push(newRule);
+  }
+  applyMultiFilter();
+}
+
+function handleCellFkJump(fk: DbForeignKeyRelation) {
+  const val = cellContextMenu.value.value;
+  closeCellContextMenu();
+  if (val === null || val === undefined) return;
+  const targetTable = schemaOverview.value?.tables?.find(t => t.name === fk.to_table);
+  if (!targetTable) {
+    dialogStore.showToast(`Tabel referensi "${fk.to_table}" tidak ditemukan.`, 'error', 2500);
+    return;
+  }
+  handleSelectTable(targetTable);
+  const strVal = typeof val === 'object' ? JSON.stringify(val) : String(val);
+  nextTick(() => {
+    filterState.value.rules = [
+      {
+        id: `rule_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+        conjunction: 'AND',
+        column: fk.to_column,
+        operator: '=',
+        value: strVal,
+      },
+    ];
+    activeViewTab.value = 'data';
+    isFilterRulesExpanded.value = true;
+    applyMultiFilter();
+  });
 }
 
 async function copyRowAsMarkdown(row: any[]) {
@@ -8086,7 +8447,7 @@ async function copyRowAsJson(row: any[]) {
   dialogStore.showToast('1 Baris (JSON) berhasil disalin ke clipboard!', 'success', 2000);
 }
 
-async function handleCellContextAction(action: 'edit_inline' | 'set_null' | 'revert_cell' | 'edit_row' | 'clone' | 'copy_cell' | 'copy_row_markdown' | 'copy_row_csv' | 'copy_row_json' | 'copy_row_sql' | 'detail' | 'delete') {
+async function handleCellContextAction(action: 'edit_inline' | 'set_null' | 'revert_cell' | 'edit_row' | 'clone' | 'filter_eq' | 'filter_neq' | 'copy_cell' | 'copy_row_markdown' | 'copy_row_csv' | 'copy_row_json' | 'copy_row_sql' | 'detail' | 'delete') {
   const { rIdx, cIdx, row, value, column } = cellContextMenu.value;
   closeCellContextMenu();
 
@@ -8100,6 +8461,10 @@ async function handleCellContextAction(action: 'edit_inline' | 'set_null' | 'rev
     openEditRowModal(row);
   } else if (action === 'clone') {
     cloneRow(row);
+  } else if (action === 'filter_eq') {
+    applyCellQuickFilter(column, value, false);
+  } else if (action === 'filter_neq') {
+    applyCellQuickFilter(column, value, true);
   } else if (action === 'copy_cell') {
     const textToCopy = value === null ? 'NULL' : (typeof value === 'object' ? JSON.stringify(value) : String(value));
     await navigator.clipboard.writeText(textToCopy);
@@ -8869,8 +9234,12 @@ function applyPersistedWorkspace(saved: PersistedDbmsWorkspace | null) {
     queryTabs.value = [fresh];
     activeQueryTabId.value = fresh.id;
     pageInput.value = '1';
+    pinnedTables.value = [];
+    queryHistory.value = [];
     return;
   }
+  pinnedTables.value = Array.isArray(saved.pinnedTables) ? [...saved.pinnedTables] : [];
+  queryHistory.value = Array.isArray(saved.queryHistory) ? [...saved.queryHistory] : [];
   const restoredTabs: SubQueryTab[] = saved.tabs.map(savedTab => {
     const t = createDefaultTab(
       savedTab.id,
@@ -8918,6 +9287,8 @@ function buildCurrentWorkspaceSnapshot() {
       filterState: t.filterState,
       sortState: t.sortState,
     })),
+    pinnedTables: pinnedTables.value,
+    queryHistory: queryHistory.value,
   });
 }
 
@@ -9096,6 +9467,8 @@ async function restoreWorkspaceAndLoadSchema() {
 watch(
   () => [
     activeQueryTabId.value,
+    pinnedTables.value,
+    queryHistory.value,
     queryTabs.value.map(t => ({
       id: t.id,
       title: t.title,
