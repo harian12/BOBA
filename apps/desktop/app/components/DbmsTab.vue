@@ -175,16 +175,17 @@
               </button>
             </div>
           </div>
-          <select
+          <DbmsSearchSelect
             v-if="schemaOverview?.databases && schemaOverview.databases.length > 1"
-            :value="activeDatabase"
-            @change="handleDatabaseChange(($event.target as HTMLSelectElement).value)"
-            class="w-full bg-boba-950 border border-boba-700 rounded px-2 py-1 text-xs text-slate-200 focus:outline-none font-mono"
-          >
-            <option v-for="db in schemaOverview.databases" :key="db" :value="db">
-              {{ db }}
-            </option>
-          </select>
+            :model-value="activeDatabase"
+            :options="schemaOverview.databases"
+            placeholder="Pilih database..."
+            search-placeholder="Cari database..."
+            empty-text="Database tidak ditemukan."
+            full-width
+            icon="lucide:database"
+            @change="handleDatabaseChange"
+          />
           <div v-else class="text-xs font-mono text-slate-300 px-2 py-1 bg-boba-950/60 border border-boba-800/80 rounded truncate">
             {{ activeDatabase || tab.dbConnection?.database || 'Default Database' }}
           </div>
@@ -817,9 +818,18 @@
           class="bg-[#0e131f] border-b border-boba-800 flex flex-col px-3 py-2 space-y-2 text-xs font-mono shrink-0"
         >
           <!-- Multi-Filter Header Controls -->
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
             <div class="flex items-center space-x-2">
-              <span class="text-slate-300 text-[11px] font-sans font-bold flex items-center space-x-1.5">
+              <button
+                type="button"
+                @click="isFilterRulesExpanded = !isFilterRulesExpanded"
+                class="text-slate-300 hover:text-white text-[11px] font-sans font-bold flex items-center space-x-1.5 px-1.5 py-0.5 rounded hover:bg-boba-800/70 transition"
+                :title="isFilterRulesExpanded ? 'Sembunyikan panel aturan WHERE' : 'Tampilkan panel aturan WHERE'"
+              >
+                <Icon
+                  :icon="isFilterRulesExpanded ? 'lucide:chevron-down' : 'lucide:chevron-right'"
+                  class="w-3.5 h-3.5 text-slate-400"
+                />
                 <Icon icon="lucide:filter" class="w-3.5 h-3.5 text-sky-400" />
                 <span>Multi-Filter Query</span>
                 <span
@@ -828,10 +838,10 @@
                 >
                   Aktif ({{ filterState.rules?.length ?? 0 }} Aturan)
                 </span>
-              </span>
+              </button>
             </div>
 
-            <div class="flex items-center space-x-1.5">
+            <div class="flex items-center space-x-1.5 flex-wrap gap-y-1">
               <!-- Bulk Actions if Rows Selected -->
               <button
                 v-if="selectedRowIndices.length > 0 && activeTable"
@@ -852,19 +862,35 @@
                 <span>Hapus Terpilih ({{ selectedRowIndices.length }})</span>
               </button>
 
+              <!-- Jump to Column in Data Grid -->
+              <DbmsSearchSelect
+                v-if="queryResult?.columns && queryResult.columns.length > 0"
+                model-value=""
+                :options="gridJumpColumnOptions"
+                placeholder="Loncat kolom..."
+                search-placeholder="Cari kolom untuk scroll..."
+                empty-text="Kolom tidak ditemukan."
+                icon="lucide:move-horizontal"
+                trigger-class="!py-0.5 !text-[11px] !min-w-[130px] max-w-[155px]"
+                @change="jumpToGridColumn"
+              />
+
               <!-- Quick Search in Table Data -->
               <div class="relative flex items-center">
                 <Icon icon="lucide:search" class="w-3.5 h-3.5 absolute left-2 text-slate-400 pointer-events-none" />
                 <input
                   v-model="gridSearchQuery"
+                  @keydown.esc="gridSearchQuery = ''"
                   type="text"
                   placeholder="Cari cepat data..."
-                  class="bg-boba-950 border border-boba-700 focus:border-sky-500 rounded pl-7 pr-2 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 focus:outline-none w-44 transition font-mono"
+                  title="Cari cepat di halaman data ini (Esc untuk bersihkan)"
+                  class="bg-boba-950 border border-boba-700 focus:border-sky-500 rounded pl-7 pr-6 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 focus:outline-none w-44 transition font-mono"
                 />
                 <button
                   v-if="gridSearchQuery"
                   @click="gridSearchQuery = ''"
                   class="absolute right-1.5 text-slate-400 hover:text-white text-xs"
+                  title="Bersihkan pencarian"
                 >
                   ✕
                 </button>
@@ -894,7 +920,7 @@
           </div>
 
           <!-- Dynamic Filter Conditions Rows (Per-Filter Conjunction) -->
-          <div v-if="filterState?.rules && filterState.rules.length > 0" class="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+          <div v-if="isFilterRulesExpanded && filterState?.rules && filterState.rules.length > 0" class="space-y-1.5 max-h-44 overflow-y-auto pr-1">
             <div
               v-for="(rule, rIdx) in filterState.rules"
               :key="rule.id"
@@ -918,16 +944,13 @@
                 </select>
               </div>
 
-              <!-- Column Selector -->
-              <select
+              <!-- Column Selector (Searchable) -->
+              <DbmsColumnSearchSelect
                 v-model="rule.column"
-                class="bg-boba-950 border border-boba-700 rounded px-2 py-1 text-xs text-slate-200 focus:outline-none min-w-[140px]"
-              >
-                <option value="">-- Pilih Kolom --</option>
-                <option v-for="c in (activeTable?.columns ?? [])" :key="c.name" :value="c.name">
-                  {{ c.name }} ({{ c.data_type }})
-                </option>
-              </select>
+                :columns="activeTable?.columns ?? []"
+                placeholder="-- Pilih Kolom --"
+                @change="onFilterRuleColumnChange(rule)"
+              />
 
               <!-- Operator Selector -->
               <select
@@ -951,6 +974,7 @@
               <input
                 v-if="!['IS NULL', 'IS NOT NULL'].includes(rule.operator)"
                 v-model="rule.value"
+                :data-filter-value-id="rule.id"
                 @keydown.enter="applyMultiFilter"
                 type="text"
                 placeholder="Nilai filter..."
@@ -1078,9 +1102,13 @@
                   <th
                     v-for="(col, cIdx) in queryResult.columns"
                     :key="col"
+                    :data-grid-col="col"
                     @click="toggleSortColumn(cIdx)"
                     :style="columnWidths[col] ? { width: `${columnWidths[col]}px`, minWidth: `${columnWidths[col]}px` } : {}"
-                    class="px-3 py-1.5 border-r border-boba-800 font-semibold tracking-wide text-sky-300 select-none whitespace-nowrap cursor-pointer hover:bg-sky-950/60 transition group relative"
+                    :class="[
+                      'px-3 py-1.5 border-r border-boba-800 font-semibold tracking-wide text-sky-300 select-none whitespace-nowrap cursor-pointer hover:bg-sky-950/60 transition group relative',
+                      highlightedGridCol === col ? 'bg-sky-900/70 ring-2 ring-inset ring-sky-400 text-white' : ''
+                    ]"
                     :title="`Klik untuk mengurutkan (Sort ${isColSorted(cIdx, col) ? (sortState.direction === 'asc' ? 'Descending' : 'Default') : 'Ascending'})`"
                   >
                     <div class="flex items-center space-x-1.5 justify-between pr-2">
@@ -1511,6 +1539,34 @@
               </div>
             </div>
             <div class="flex items-center space-x-2">
+              <!-- Search Filter in Structure View -->
+              <div class="relative flex items-center">
+                <Icon icon="lucide:search" class="w-3.5 h-3.5 absolute left-2 text-slate-400 pointer-events-none" />
+                <input
+                  v-model="structSearchQuery"
+                  @keydown.esc="structSearchQuery = ''"
+                  type="text"
+                  :placeholder="structSubTab === 'columns' ? 'Cari kolom...' : 'Cari indeks...'"
+                  title="Cari kolom atau indeks (Esc untuk bersihkan)"
+                  class="bg-boba-950 border border-boba-700 focus:border-sky-500 rounded pl-7 pr-6 py-1 text-[11px] text-slate-200 placeholder-slate-500 focus:outline-none w-48 transition font-mono"
+                />
+                <button
+                  v-if="structSearchQuery"
+                  type="button"
+                  @click="structSearchQuery = ''"
+                  class="absolute right-1.5 text-slate-400 hover:text-white text-xs"
+                  title="Bersihkan pencarian"
+                >
+                  ✕
+                </button>
+              </div>
+              <span
+                v-if="structSearchQuery.trim()"
+                class="text-[10px] text-sky-400 font-mono whitespace-nowrap"
+              >
+                {{ structSubTab === 'columns' ? `${filteredStructColumns.length} / ${activeTable?.columns.length ?? 0}` : `${filteredStructIndexes.length} / ${tableIndexes.length}` }}
+              </span>
+
               <button
                 v-if="isSqlEngine(engine) && activeTable"
                 @click="openRenameTableModal(activeTable)"
@@ -1567,9 +1623,9 @@
               </thead>
               <tbody class="divide-y divide-boba-850">
                 <tr
-                  v-for="(col, sIdx) in activeTable.columns"
+                  v-for="{ col, origIdx: sIdx } in filteredStructColumns"
                   :key="col.name"
-                  :draggable="engine === 'mysql' || engine === 'mariadb'"
+                  :draggable="(engine === 'mysql' || engine === 'mariadb') && !structSearchQuery.trim()"
                   @dragstart="onStructDragStart(sIdx, $event)"
                   @dragover.prevent="onStructDragOver(sIdx)"
                   @drop="onStructDrop(sIdx)"
@@ -1582,11 +1638,11 @@
                 >
                   <td
                     class="p-1 border-r border-boba-850 text-center select-none"
-                    :class="(engine === 'mysql' || engine === 'mariadb') ? 'cursor-grab active:cursor-grabbing text-slate-500 hover:text-sky-300' : 'text-slate-600'"
-                    :title="(engine === 'mysql' || engine === 'mariadb') ? 'Tarik untuk memindahkan urutan kolom' : 'Reorder kolom hanya didukung di MySQL / MariaDB'"
+                    :class="(engine === 'mysql' || engine === 'mariadb') && !structSearchQuery.trim() ? 'cursor-grab active:cursor-grabbing text-slate-500 hover:text-sky-300' : 'text-slate-600'"
+                    :title="structSearchQuery.trim() ? 'Hapus filter pencarian untuk mengubah urutan kolom' : ((engine === 'mysql' || engine === 'mariadb') ? 'Tarik untuk memindahkan urutan kolom' : 'Reorder kolom hanya didukung di MySQL / MariaDB')"
                   >
                     <div class="flex items-center justify-center space-x-0.5">
-                      <Icon v-if="engine === 'mysql' || engine === 'mariadb'" icon="lucide:grip-vertical" class="w-3.5 h-3.5" />
+                      <Icon v-if="(engine === 'mysql' || engine === 'mariadb') && !structSearchQuery.trim()" icon="lucide:grip-vertical" class="w-3.5 h-3.5" />
                       <span class="text-[10px] font-mono">{{ sIdx + 1 }}</span>
                     </div>
                   </td>
@@ -1625,10 +1681,11 @@
                     </div>
                   </td>
                   <td class="px-3 py-1.5 font-bold text-sky-300 border-r border-boba-850">
-                    <div class="flex items-center space-x-1.5 flex-wrap gap-y-1">
-                      <span>{{ col.name }}</span>
+                    <div class="flex items-center justify-between gap-2 group/colrow">
+                      <div class="flex items-center space-x-1.5 flex-wrap gap-y-1 min-w-0">
+                        <span>{{ col.name }}</span>
 
-                      <!-- Outgoing Foreign Key Badge (Kolom ini merujuk ke tabel lain) -->
+                        <!-- Outgoing Foreign Key Badge (Kolom ini merujuk ke tabel lain) -->
                       <span
                         v-for="fk in getColumnOutgoingFks(activeTable.name, col.name)"
                         :key="'out_' + (fk.constraint_name || fk.to_table + '_' + fk.to_column)"
@@ -1658,6 +1715,31 @@
                         <Icon icon="lucide:arrow-left-to-line" class="w-3 h-3 text-emerald-400 shrink-0" />
                         <span class="truncate max-w-[130px] font-mono">{{ fk.from_table }}.{{ fk.from_column }}</span>
                       </span>
+                      </div>
+
+                      <!-- Quick Actions: Copy & Filter in Data Tab -->
+                      <div class="flex items-center space-x-0.5 shrink-0 opacity-0 group-hover/colrow:opacity-100 focus-within:opacity-100 transition">
+                        <button
+                          type="button"
+                          @click.stop="copyColumnName(col.name)"
+                          class="p-1 rounded hover:bg-boba-800 text-slate-400 hover:text-sky-300 transition"
+                          :title="copiedColumnName === col.name ? 'Tersalin!' : 'Salin nama kolom'"
+                        >
+                          <Icon
+                            :icon="copiedColumnName === col.name ? 'lucide:check' : 'lucide:copy'"
+                            :class="['w-3 h-3', copiedColumnName === col.name ? 'text-emerald-400' : '']"
+                          />
+                        </button>
+                        <button
+                          v-if="isSqlEngine(engine)"
+                          type="button"
+                          @click.stop="quickFilterByColumn(col.name)"
+                          class="p-1 rounded hover:bg-sky-950 text-slate-400 hover:text-sky-300 transition"
+                          title="Filter data berdasarkan kolom ini di tab Data"
+                        >
+                          <Icon icon="lucide:filter" class="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
                   </td>
                   <td class="px-3 py-1.5 text-amber-300 border-r border-boba-850">{{ col.data_type }}</td>
@@ -1671,6 +1753,11 @@
                     </span>
                   </td>
                   <td class="px-3 py-1.5 text-slate-400">{{ col.default_value ?? 'NULL' }}</td>
+                </tr>
+                <tr v-if="filteredStructColumns.length === 0">
+                  <td colspan="7" class="px-3 py-8 text-center text-slate-500 text-xs font-sans italic">
+                    Tidak ada kolom yang cocok dengan pencarian "{{ structSearchQuery }}".
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -1695,7 +1782,7 @@
                 </tr>
               </thead>
               <tbody class="divide-y divide-boba-850">
-                <tr v-for="idx in tableIndexes" :key="idx.name" class="hover:bg-boba-800/40">
+                <tr v-for="idx in filteredStructIndexes" :key="idx.name" class="hover:bg-boba-800/40">
                   <td class="px-2 py-1.5 border-r border-boba-850 text-center">
                     <button
                       @click="confirmDropIndex(idx.name)"
@@ -1726,6 +1813,11 @@
                   </td>
                   <td class="px-3 py-1.5 text-slate-400 font-mono text-[11px]">
                     {{ idx.index_type || 'BTREE' }}
+                  </td>
+                </tr>
+                <tr v-if="filteredStructIndexes.length === 0">
+                  <td colspan="5" class="px-3 py-8 text-center text-slate-500 text-xs font-sans italic">
+                    Tidak ada indeks yang cocok dengan pencarian "{{ structSearchQuery }}".
                   </td>
                 </tr>
               </tbody>
@@ -2419,29 +2511,30 @@
           <!-- Target Table -->
           <div class="space-y-1.5">
             <label class="block text-xs font-semibold text-slate-300">Tabel Tujuan (Referensi)</label>
-            <select
+            <DbmsSearchSelect
               v-model="addFkForm.targetTable"
+              :options="fkTargetTableOptions"
+              placeholder="-- Pilih Tabel --"
+              search-placeholder="Cari tabel tujuan..."
+              empty-text="Tabel tidak ditemukan."
+              full-width
+              trigger-class="!px-3 !py-2"
               @change="onTargetTableChange"
-              required
-              class="w-full bg-boba-950 border border-boba-700 focus:border-sky-500 rounded px-3 py-2 text-xs text-slate-200 focus:outline-none transition"
-            >
-              <option value="" disabled>-- Pilih Tabel --</option>
-              <option v-for="t in schemaOverview?.tables" :key="t.name" :value="t.name">{{ t.name }}</option>
-            </select>
+            />
           </div>
 
           <!-- Target Column -->
           <div class="space-y-1.5">
             <label class="block text-xs font-semibold text-slate-300">Kolom Tujuan (Referensi)</label>
-            <select
+            <DbmsColumnSearchSelect
               v-model="addFkForm.targetColumn"
+              :columns="targetTableColumns"
               :disabled="!addFkForm.targetTable"
-              required
-              class="w-full bg-boba-950 border border-boba-700 focus:border-sky-500 rounded px-3 py-2 text-xs text-slate-200 focus:outline-none transition disabled:opacity-50"
-            >
-              <option value="" disabled>-- Pilih Kolom --</option>
-              <option v-for="c in targetTableColumns" :key="c.name" :value="c.name">{{ c.name }}</option>
-            </select>
+              :allow-clear="false"
+              full-width
+              placeholder="-- Pilih Kolom --"
+              trigger-class="!px-3 !py-2"
+            />
             <p v-if="addFkForm.targetTable && targetTableColumns.length === 0" class="text-[10px] text-rose-400">Tabel ini tidak memiliki kolom.</p>
           </div>
 
@@ -3172,12 +3265,14 @@
         <div class="space-y-3 text-xs">
           <div class="space-y-1">
             <label class="text-slate-300 font-medium">Kolom Target</label>
-            <select
+            <DbmsColumnSearchSelect
               v-model="bulkEditForm.column"
-              class="w-full bg-boba-950 border border-boba-700 focus:border-sky-500 rounded px-2.5 py-1.5 text-slate-100 font-mono focus:outline-none"
-            >
-              <option v-for="col in (queryResult?.columns || [])" :key="col" :value="col">{{ col }}</option>
-            </select>
+              :columns="bulkEditColumnOptions"
+              :allow-clear="false"
+              full-width
+              placeholder="-- Pilih Kolom --"
+              trigger-class="!px-2.5 !py-1.5"
+            />
           </div>
 
           <div class="flex rounded-lg overflow-hidden border border-boba-700">
@@ -3398,6 +3493,8 @@ import {
 } from '../utils/dbmsWorkspace.js';
 import DataImporterModal from './DataImporterModal.vue';
 import DatabaseDumpModal from './DatabaseDumpModal.vue';
+import DbmsColumnSearchSelect from './DbmsColumnSearchSelect.vue';
+import DbmsSearchSelect from './DbmsSearchSelect.vue';
 import ProcesslistModal from './ProcesslistModal.vue';
 import TableDesignerModal from './TableDesignerModal.vue';
 import UserManagerModal from './UserManagerModal.vue';
@@ -5478,7 +5575,142 @@ async function confirmDropColumn(colName: string) {
 
 // --- Structure Sub-Tab & Indexes State ---
 const structSubTab = ref<'columns' | 'indexes'>('columns');
+const structSearchQuery = ref('');
 const loadingIndexes = ref(false);
+const copiedColumnName = ref<string | null>(null);
+let copiedColumnTimer: ReturnType<typeof setTimeout> | null = null;
+
+const isFilterRulesExpanded = ref(true);
+const highlightedGridCol = ref<string | null>(null);
+let highlightGridColTimer: ReturnType<typeof setTimeout> | null = null;
+
+const gridJumpColumnOptions = computed(() => {
+  const cols = queryResult.value?.columns ?? [];
+  const metaMap = new Map((activeTable.value?.columns ?? []).map((c) => [c.name, c]));
+  return cols.map((col) => ({
+    value: col,
+    label: col,
+    meta: metaMap.get(col)?.data_type,
+  }));
+});
+
+const fkTargetTableOptions = computed(() =>
+  (schemaOverview.value?.tables ?? []).map((t) => ({
+    value: t.name,
+    label: t.name,
+    meta: t.table_type,
+  }))
+);
+
+const bulkEditColumnOptions = computed<DbColumnMeta[]>(() => {
+  const resultCols = queryResult.value?.columns ?? [];
+  const metaMap = new Map((activeTable.value?.columns ?? []).map((c) => [c.name, c]));
+  return resultCols.map((name) =>
+    metaMap.get(name) ?? {
+      name,
+      data_type: 'column',
+      is_primary_key: false,
+      is_nullable: true,
+      default_value: null,
+    }
+  );
+});
+
+watch(
+  () => [activeQueryTabId.value, activeTable.value?.name],
+  () => {
+    structSearchQuery.value = '';
+  }
+);
+
+function focusFilterValueInput(ruleId: string) {
+  nextTick(() => {
+    const input = document.querySelector(`[data-filter-value-id="${ruleId}"]`) as HTMLInputElement | null;
+    input?.focus();
+    input?.select?.();
+  });
+}
+
+function onFilterRuleColumnChange(rule: { id: string; operator: string; column: string }) {
+  if (!rule.column) return;
+  if (['IS NULL', 'IS NOT NULL'].includes(rule.operator)) return;
+  focusFilterValueInput(rule.id);
+}
+
+function jumpToGridColumn(colName: string) {
+  if (!colName) return;
+  const scroller = gridScrollRef.value;
+  if (!scroller) return;
+  const th = scroller.querySelector(`th[data-grid-col="${CSS.escape(colName)}"]`) as HTMLElement | null;
+  if (!th) return;
+  th.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+  highlightedGridCol.value = colName;
+  if (highlightGridColTimer) clearTimeout(highlightGridColTimer);
+  highlightGridColTimer = setTimeout(() => {
+    if (highlightedGridCol.value === colName) highlightedGridCol.value = null;
+  }, 1600);
+}
+
+async function copyColumnName(colName: string) {
+  try {
+    await navigator.clipboard.writeText(colName);
+    copiedColumnName.value = colName;
+    if (copiedColumnTimer) clearTimeout(copiedColumnTimer);
+    copiedColumnTimer = setTimeout(() => {
+      if (copiedColumnName.value === colName) copiedColumnName.value = null;
+    }, 1400);
+  } catch {
+    // Fallback ignored if clipboard is unavailable
+  }
+}
+
+function quickFilterByColumn(colName: string) {
+  activeViewTab.value = 'data';
+  isFilterRulesExpanded.value = true;
+  if (!filterState.value.rules) filterState.value.rules = [];
+  let targetRule = filterState.value.rules.find((r) => !r.value?.trim() && !['IS NULL', 'IS NOT NULL'].includes(r.operator));
+  if (targetRule) {
+    targetRule.column = colName;
+  } else {
+    const newId = `rule_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`;
+    filterState.value.rules.push({
+      id: newId,
+      conjunction: 'AND',
+      column: colName,
+      operator: '=',
+      value: '',
+    });
+    targetRule = filterState.value.rules[filterState.value.rules.length - 1];
+  }
+  if (targetRule) {
+    focusFilterValueInput(targetRule.id);
+  }
+}
+
+const filteredStructColumns = computed(() => {
+  const cols = activeTable.value?.columns ?? [];
+  const q = structSearchQuery.value.trim().toLowerCase();
+  if (!q) return cols.map((col, origIdx) => ({ col, origIdx }));
+  return cols
+    .map((col, origIdx) => ({ col, origIdx }))
+    .filter(({ col }) => {
+      if (col.name.toLowerCase().includes(q)) return true;
+      if (col.data_type?.toLowerCase().includes(q)) return true;
+      if (col.default_value && String(col.default_value).toLowerCase().includes(q)) return true;
+      return false;
+    });
+});
+
+const filteredStructIndexes = computed(() => {
+  const q = structSearchQuery.value.trim().toLowerCase();
+  if (!q) return tableIndexes.value;
+  return tableIndexes.value.filter((idx) => {
+    if (idx.name.toLowerCase().includes(q)) return true;
+    if (idx.columns?.some((c) => c.toLowerCase().includes(q))) return true;
+    if (idx.index_type?.toLowerCase().includes(q)) return true;
+    return false;
+  });
+});
 
 interface TableIndexItem {
   name: string;
@@ -8868,6 +9100,14 @@ onUnmounted(() => {
   if (importRefreshTimer) {
     clearTimeout(importRefreshTimer);
     importRefreshTimer = null;
+  }
+  if (copiedColumnTimer) {
+    clearTimeout(copiedColumnTimer);
+    copiedColumnTimer = null;
+  }
+  if (highlightGridColTimer) {
+    clearTimeout(highlightGridColTimer);
+    highlightGridColTimer = null;
   }
   window.removeEventListener('click', handleExportDropdownOutside);
   window.removeEventListener('keydown', handleWindowKeyDown);
