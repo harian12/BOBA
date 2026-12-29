@@ -289,6 +289,12 @@
             v-for="qTab in queryTabs"
             :key="qTab.id"
             :data-query-tab-id="qTab.id"
+            :draggable="editingTabId !== qTab.id && queryTabs.length > 1"
+            @dragstart="onQueryTabDragStart(qTab.id, $event)"
+            @dragover.prevent="onQueryTabDragOver(qTab.id, $event)"
+            @dragleave="onQueryTabDragLeave(qTab.id)"
+            @drop.prevent="onQueryTabDrop(qTab.id)"
+            @dragend="onQueryTabDragEnd"
             @click="selectQueryTab(qTab)"
             @dblclick="startRenameTab(qTab)"
             @mousedown.middle.prevent="closeQueryTab(qTab.id)"
@@ -296,7 +302,11 @@
               'group flex items-center space-x-1.5 px-3 py-1 text-xs font-mono rounded-t-md cursor-pointer border-t-2 transition mr-1 max-w-[190px]',
               activeQueryTabId === qTab.id
                 ? 'bg-[#121724] text-sky-300 border-t-sky-500 font-bold'
-                : 'text-slate-400 hover:bg-boba-850 hover:text-slate-200 border-t-transparent'
+                : 'text-slate-400 hover:bg-boba-850 hover:text-slate-200 border-t-transparent',
+              draggedQueryTabId === qTab.id ? 'opacity-45' : '',
+              dragOverQueryTabId === qTab.id && draggedQueryTabId !== qTab.id
+                ? (dragOverQueryTabSide === 'left' ? 'border-l-2 border-l-sky-400' : 'border-r-2 border-r-sky-400')
+                : ''
             ]"
             :title="qTab.isErd ? `Interactive ERD Diagram • ${activeDatabase || 'Database'}` : `${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
             :data-tip="qTab.isErd ? `Interactive ERD Diagram • ${activeDatabase || 'Database'}` : `${qTab.tableName || `${qTab.title} • Klik ganda untuk ubah nama`}${isTabExecuting(qTab.id) ? ' • Menjalankan query...' : ''}`"
@@ -5243,6 +5253,69 @@ const tableContextMenu = ref<{
   y: 0,
   table: null,
 });
+
+// Drag & Drop Query Sub-Tab Reordering
+const draggedQueryTabId = ref<string | null>(null);
+const dragOverQueryTabId = ref<string | null>(null);
+const dragOverQueryTabSide = ref<'left' | 'right'>('left');
+
+function onQueryTabDragStart(tabId: string, e: DragEvent) {
+  if (editingTabId.value === tabId || queryTabs.value.length <= 1) {
+    e.preventDefault();
+    return;
+  }
+  draggedQueryTabId.value = tabId;
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', tabId);
+  }
+}
+
+function onQueryTabDragOver(targetTabId: string, e: DragEvent) {
+  if (!draggedQueryTabId.value || draggedQueryTabId.value === targetTabId) return;
+  const targetEl = e.currentTarget as HTMLElement | null;
+  if (targetEl) {
+    const rect = targetEl.getBoundingClientRect();
+    dragOverQueryTabSide.value = e.clientX < rect.left + rect.width / 2 ? 'left' : 'right';
+  }
+  dragOverQueryTabId.value = targetTabId;
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'move';
+  }
+}
+
+function onQueryTabDragLeave(targetTabId: string) {
+  if (dragOverQueryTabId.value === targetTabId) {
+    dragOverQueryTabId.value = null;
+  }
+}
+
+function onQueryTabDrop(targetTabId: string) {
+  const srcId = draggedQueryTabId.value;
+  const side = dragOverQueryTabSide.value;
+  onQueryTabDragEnd();
+
+  if (!srcId || srcId === targetTabId) return;
+
+  const list = [...queryTabs.value];
+  const fromIdx = list.findIndex((t) => t.id === srcId);
+  const targetIdx = list.findIndex((t) => t.id === targetTabId);
+  if (fromIdx === -1 || targetIdx === -1) return;
+
+  const [moved] = list.splice(fromIdx, 1);
+  if (!moved) return;
+
+  let insertIdx = list.findIndex((t) => t.id === targetTabId);
+  if (side === 'right') insertIdx += 1;
+  list.splice(insertIdx, 0, moved);
+
+  queryTabs.value = list;
+}
+
+function onQueryTabDragEnd() {
+  draggedQueryTabId.value = null;
+  dragOverQueryTabId.value = null;
+}
 
 // Drag & Drop Structure Columns Reordering
 const draggedStructIdx = ref<number | null>(null);
