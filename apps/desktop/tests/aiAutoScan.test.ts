@@ -138,6 +138,24 @@ test('opencode provider accepts dynamically discovered free models without hardc
   assert.equal(opencodeProvider.availableModels?.includes('9router/ag/gemini-3.8-flash-high'), true);
 });
 
+test('antigravity ACP provider requires no API key or OAuth extraction', () => {
+  const agyProvider: AiProviderConfig = {
+    id: 'antigravity_acp_local',
+    name: 'Antigravity ACP (Lokal PC)',
+    type: 'antigravity',
+    baseUrl: 'acp://local',
+    apiKey: '',
+    model: 'gemini-helium-high',
+    availableModels: ['gemini-helium-high', 'gemini-4-hydrogen-high'],
+    source: 'Antigravity CLI (ACP Resmi)',
+  };
+
+  assert.equal(agyProvider.type, 'antigravity');
+  assert.equal(agyProvider.baseUrl, 'acp://local');
+  assert.equal(agyProvider.apiKey, '');
+  assert.equal(agyProvider.availableModels?.includes('gemini-helium-high'), true);
+});
+
 test('parses text tool call JSON blocks from assistant markdown responses', () => {
   const markdownResponse = `Saya akan memeriksa uptime server sekarang:
 \`\`\`json

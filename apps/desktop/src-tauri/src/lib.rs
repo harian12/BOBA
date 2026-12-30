@@ -1,3 +1,4 @@
+pub mod antigravity_acp;
 pub mod commands;
 pub mod crypto;
 pub mod dbms;
@@ -10,6 +11,7 @@ pub mod ssh_session;
 pub mod sync;
 pub mod vault;
 
+use antigravity_acp::AntigravityAcpManager;
 use commands::AppState;
 use dbms::DbmsManager;
 use parking_lot::Mutex;
@@ -27,6 +29,7 @@ pub fn run() {
         sync_service: SyncService::new(),
         ssh_manager: Arc::new(SshManager::new()),
         dbms_manager: Arc::new(DbmsManager::new()),
+        antigravity_acp: Arc::new(AntigravityAcpManager::new()),
     };
 
     // Log streaming emits Tauri events app-wide; the monitoring window filters
@@ -132,6 +135,10 @@ pub fn run() {
             commands::detect_local_ai_providers,
             commands::ai_http_stream,
             commands::ai_opencode_stream,
+            commands::ai_antigravity_models,
+            commands::ai_antigravity_stream,
+            commands::ai_antigravity_cancel,
+            commands::ai_antigravity_close_thread,
             commands::check_app_update,
             commands::open_external_url,
             commands::dbms_test_connection,

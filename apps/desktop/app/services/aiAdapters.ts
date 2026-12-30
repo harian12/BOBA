@@ -636,7 +636,16 @@ export async function fetchAvailableModels(provider: Partial<AiProviderConfig>):
   const apiKey = (provider.apiKey || '').trim();
 
   try {
-    // 0. OPENCODE LOCAL SERVICE (Ditarik dinamis langsung dari OpenCode service aktif)
+    // 0. ANTIGRAVITY ACP (Ditarik dinamis dari binary resmi `agy models`)
+    if (type === 'antigravity') {
+      const nativeModels = await tauriBridge.aiAntigravityModels();
+      if (Array.isArray(nativeModels) && nativeModels.length > 0) {
+        return nativeModels;
+      }
+      return [];
+    }
+
+    // 0b. OPENCODE LOCAL SERVICE (Ditarik dinamis langsung dari OpenCode service aktif)
     if (type === 'opencode') {
       const url = rawBaseUrl || 'http://127.0.0.1:28894';
       const endpoint = `${url}/api/model`;
@@ -759,6 +768,7 @@ export interface StreamCallbacks {
 
 export interface StreamChatOptions {
   disableTools?: boolean;
+  threadId?: string;
 }
 
 function getPostToolLanguageReminder(aiLanguage: string): string {
@@ -790,7 +800,9 @@ export async function streamChat(
   const type = provider.type;
   const baseUrl = provider.baseUrl.trim().replace(/\/+$/, '');
 
-  if (type === 'opencode') {
+  if (type === 'antigravity') {
+    await streamAntigravity(provider.model, messages, systemPrompt, callbacks, signal, aiLanguage, options);
+  } else if (type === 'opencode') {
     await streamOpencode(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
   } else if (type === 'anthropic') {
     await streamAnthropic(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
@@ -800,6 +812,123 @@ export async function streamChat(
     // OpenAI, Ollama, DeepSeek, OpenRouter, Custom
     await streamOpenAiCompatible(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
   }
+}
+
+// -------------------------------------------------------------
+// Adapter: Antigravity Official ACP (`agy acp --stdio`)
+// Safe UI wrapper: no OAuth extraction, no external tool-loop proxy,
+// no local command execution (enforced in Rust with mode=plan & cancel on permission requests).
+// -------------------------------------------------------------
+async function streamAntigravity(
+  model: string,
+  messages: AiChatMessage[],
+  systemPrompt: string,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  aiLanguage: string = 'id',
+  options?: StreamChatOptions
+): Promise<void> {
+  const streamId = `agy_acp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+  // In native ACP mode, the session itself retains history, so send only the latest user turn.
+  const latestUser = [...messages].reverse().find(m => m.role === 'user');
+  const prompt = (latestUser?.content || messages[messages.length - 1]?.content || '').trim();
+  if (!prompt) {
+    callbacks.onFinish();
+    return;
+  }
+
+  const isId = aiLanguage === 'id';
+  const acpNote = isId
+    ? `[Mode Wrapper UI ACP — Aman & Read-Only]
+Anda berjalan melalui Antigravity ACP resmi di dalam panel BOBA SSH/DBMS Manager.
+- Jawab pertanyaan, analisis log/konfigurasi, dan berikan rekomendasi perintah/solusi secara jelas dalam Bahasa Indonesia.
+- Jangan mencoba menjalankan perintah lokal atau membaca/menulis file lokal laptop pengguna.`
+    : `[Safe Read-Only ACP UI Wrapper Mode]
+You are running via the official Antigravity ACP server inside the BOBA SSH/DBMS Manager UI.
+- Analyze logs/configurations and provide clear explanations and recommended commands.
+- Do not attempt to run local commands or read/write files on the user's laptop.`;
+
+  const systemContext = systemPrompt
+    ? `${acpNote}\n\n${systemPrompt}`
+    : acpNote;
+
+  return new Promise<void>(async (resolve, reject) => {
+    let unlisten: (() => void) | null = null;
+    let finished = false;
+
+    const cleanup = () => {
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (!finished) {
+        finished = true;
+        void tauriBridge.aiAntigravityCancel(streamId).catch(() => {});
+        cleanup();
+        callbacks.onFinish();
+        resolve();
+      }
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        callbacks.onFinish();
+        return resolve();
+      }
+      signal.addEventListener('abort', onAbort);
+    }
+
+    try {
+      unlisten = await tauriBridge.onAiStreamEvent((payload) => {
+        if (payload.stream_id !== streamId) return;
+
+        if (payload.error) {
+          if (!finished) {
+            finished = true;
+            cleanup();
+            callbacks.onError(new Error(payload.error));
+            reject(new Error(payload.error));
+          }
+          return;
+        }
+
+        if (payload.chunk) {
+          callbacks.onToken(payload.chunk);
+        }
+
+        if (payload.done) {
+          if (!finished) {
+            finished = true;
+            cleanup();
+            callbacks.onFinish();
+            resolve();
+          }
+        }
+      });
+
+      await tauriBridge.aiAntigravityStream(
+        streamId,
+        model,
+        prompt,
+        systemContext,
+        options?.threadId || null
+      );
+    } catch (err: any) {
+      if (!finished) {
+        finished = true;
+        cleanup();
+        callbacks.onError(err);
+        reject(err);
+      }
+    }
+  });
 }
 
 // -------------------------------------------------------------

@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
+use crate::antigravity_acp::{self, AntigravityAcpManager};
 use crate::crypto::CryptoEngine;
 use crate::dbms::DbmsManager;
 use crate::ssh_session::{RemoteFileItem, SshManager};
@@ -17,6 +18,7 @@ pub struct AppState {
     pub sync_service: SyncService,
     pub ssh_manager: Arc<SshManager>,
     pub dbms_manager: Arc<DbmsManager>,
+    pub antigravity_acp: Arc<AntigravityAcpManager>,
 }
 
 #[tauri::command]
@@ -2054,6 +2056,43 @@ pub async fn ai_opencode_stream(
     stream_result
 }
 
+#[tauri::command]
+pub async fn ai_antigravity_models() -> Result<Vec<String>, String> {
+    antigravity_acp::fetch_models_with_timeout(antigravity_acp::MODELS_TIMEOUT_SECS).await
+}
+
+#[tauri::command]
+pub async fn ai_antigravity_stream(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    stream_id: String,
+    model: String,
+    prompt: String,
+    system_context: Option<String>,
+    thread_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .antigravity_acp
+        .stream_prompt(app, stream_id, model, prompt, system_context, thread_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn ai_antigravity_cancel(
+    state: State<'_, AppState>,
+    stream_id: String,
+) -> Result<(), String> {
+    state.antigravity_acp.cancel_stream(&stream_id).await
+}
+
+#[tauri::command]
+pub async fn ai_antigravity_close_thread(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    state.antigravity_acp.close_thread_session(&thread_id).await
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct ReleaseAssetInfo {
     pub name: String,
@@ -3929,6 +3968,44 @@ pub fn clean_jsonc(input: &str) -> String {
 
 #[tauri::command]
 pub async fn detect_local_ai_providers() -> Result<Vec<DetectedAiProvider>, String> {
+    // Spawn independent local probes concurrently so Auto-Scan waits for max() instead of sum().
+    let agy_task = tokio::spawn(antigravity_acp::detect_local_provider());
+    let ollama_task = tokio::spawn(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(1500))
+            .build()
+            .ok()?;
+        let res = client.get("http://127.0.0.1:11434/api/tags").send().await.ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let json = res.json::<serde_json::Value>().await.ok()?;
+        let arr = json.get("models").and_then(|m| m.as_array())?;
+        let models: Vec<String> = arr
+            .iter()
+            .filter_map(|m| {
+                m.get("name")
+                    .or_else(|| m.get("model"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        let default_model = models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "llama3.2".to_string());
+        Some(DetectedAiProvider {
+            id: "local_ollama".to_string(),
+            name: "Ollama (Lokal)".to_string(),
+            provider_type: "ollama".to_string(),
+            base_url: "http://localhost:11434".to_string(),
+            api_key: "".to_string(),
+            model: default_model,
+            available_models: models,
+            source: "Ollama (Lokal)".to_string(),
+        })
+    });
+
     let mut results: Vec<DetectedAiProvider> = Vec::new();
     let mut auth_keys: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let home_opt = std::env::var("USERPROFILE")
@@ -4311,44 +4388,17 @@ pub async fn detect_local_ai_providers() -> Result<Vec<DetectedAiProvider>, Stri
         }
     }
 
-    // 5. Ollama Local (http://127.0.0.1:11434/api/tags)
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(1500))
-        .build();
-
-    if let Ok(http) = client {
-        if let Ok(res) = http.get("http://127.0.0.1:11434/api/tags").send().await {
-            if res.status().is_success() {
-                if let Ok(json) = res.json::<serde_json::Value>().await {
-                    if let Some(arr) = json.get("models").and_then(|m| m.as_array()) {
-                        let models: Vec<String> = arr
-                            .iter()
-                            .filter_map(|m| {
-                                m.get("name")
-                                    .or_else(|| m.get("model"))
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string())
-                            })
-                            .collect();
-
-                        let default_model = models.first().cloned().unwrap_or_else(|| "llama3.2".to_string());
-                        results.push(DetectedAiProvider {
-                            id: "local_ollama".to_string(),
-                            name: "Ollama (Lokal)".to_string(),
-                            provider_type: "ollama".to_string(),
-                            base_url: "http://localhost:11434".to_string(),
-                            api_key: "".to_string(),
-                            model: default_model,
-                            available_models: models,
-                            source: "Ollama (Lokal)".to_string(),
-                        });
-                    }
-                }
-            }
-        }
+    // 5. Ollama Local (started concurrently above)
+    if let Ok(Some(ollama_provider)) = ollama_task.await {
+        results.push(ollama_provider);
     }
 
-    // 6. OS Environment Variables
+    // 6. Antigravity CLI (Official ACP Wrapper — started concurrently above, no OAuth/token extraction)
+    if let Ok(Some(agy_provider)) = agy_task.await {
+        results.push(agy_provider);
+    }
+
+    // 7. OS Environment Variables
     let env_defs = [
         ("OPENAI_API_KEY", "OpenAI (Env)", "openai", "https://api.openai.com/v1", "gpt-4o"),
         ("ANTHROPIC_API_KEY", "Claude (Env)", "anthropic", "https://api.anthropic.com", "claude-3-7-sonnet-20250219"),

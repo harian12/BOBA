@@ -152,6 +152,12 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
   - **SQLite**: Pemuatan data satu transaksi atomik per tabel, penanganan teks berisi byte NUL (`\0`), sinkronisasi `sqlite_sequence`, pengecualian tabel virtual (FTS/R-Tree) dan shadow table dengan peringatan, serta `PRAGMA foreign_key_check` opsional pasca-migrasi.
 - **Jeda, Lanjutkan, Batalkan & Riwayat Job**: Mendukung Pause, Resume berbasis state persisten (menyimpan tabel/DDL/deferred index/FK yang selesai), Cancel dengan penjaga epoch/urutan event agar status lama tidak menimpa status baru, serta progress tertimbang real-time dan log ter-throttle.
 
+### 11. Integrasi Antigravity CLI Resmi via ACP pada AI Copilot (v0.2.73)
+- **Deteksi Otomatis & Daftar Model Dinamis**: Tombol **Auto-Scan** di Pengaturan Provider memindai binary resmi `agy` secara paralel bersama OpenCode dan Ollama, lalu menarik daftar model aktif dari `agy models` tanpa membaca file kredensial atau token OAuth.
+- **Mode Resmi Agent Client Protocol (`agy acp --stdio`)**: Terhubung langsung ke runtime resmi Antigravity menggunakan protokol ACP standar per thread chat (tanpa proxy HTTP/OpenAI-compatible dan tanpa loop tool eksternal).
+- **Pembatasan Keamanan Lokal**: Sesi ACP dijalankan di direktori kerja sandbox terisolasi (`boba-antigravity-acp`) dengan kapabilitas `fs` dan `terminal` dinonaktifkan, mode sesi dikunci ke `plan` (read-only), serta setiap permintaan `session/request_permission` ditolak otomatis (`cancelled`).
+- **Pembatalan & Manajemen Sesi**: Mendukung pembatalan stream (`session/cancel`) termasuk pembatalan sebelum prompt dikirim, penutupan sesi otomatis saat thread dihapus/dibersihkan, penutupan sesi ephemeral di background setelah respon selesai, serta batas cache LRU 20 sesi thread aktif.
+
 ---
 
 ## Arsitektur & Teknologi

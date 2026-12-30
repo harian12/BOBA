@@ -758,6 +758,34 @@ export const tauriBridge = {
     return await invoke('ai_opencode_stream', { streamId, baseUrl, password, model, prompt });
   },
 
+  async aiAntigravityModels(): Promise<string[]> {
+    return await invoke('ai_antigravity_models');
+  },
+
+  async aiAntigravityStream(
+    streamId: string,
+    model: string,
+    prompt: string,
+    systemContext?: string | null,
+    threadId?: string | null
+  ): Promise<void> {
+    return await invoke('ai_antigravity_stream', {
+      streamId,
+      model,
+      prompt,
+      systemContext: systemContext || null,
+      threadId: threadId || null,
+    });
+  },
+
+  async aiAntigravityCancel(streamId: string): Promise<void> {
+    return await invoke('ai_antigravity_cancel', { streamId });
+  },
+
+  async aiAntigravityCloseThread(threadId: string): Promise<void> {
+    return await invoke('ai_antigravity_close_thread', { threadId });
+  },
+
   onAiStreamEvent(callback: (payload: { stream_id: string; chunk?: string; done: boolean; error?: string }) => void): Promise<UnlistenFn> {
     return listen('ai-stream-event', (event) => {
       callback(event.payload as any);

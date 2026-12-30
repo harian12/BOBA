@@ -32,7 +32,7 @@
                 @click="handleScanLocal"
                 :disabled="isScanning"
                 class="px-2 py-0.5 bg-purple-900/50 hover:bg-purple-800 text-purple-200 border border-purple-700/60 rounded text-[10px] font-medium transition flex items-center space-x-1 shadow disabled:opacity-50"
-                title="Pindai AI dari OpenCode, Codex CLI, Claude CLI, Ollama, & Environment PC"
+                title="Pindai AI dari Antigravity (agy ACP), OpenCode, Codex CLI, Claude CLI, Ollama, & Environment PC"
               >
                 <Icon icon="lucide:scan" :class="['w-3 h-3', isScanning ? 'animate-spin' : '']" />
                 <span>{{ isScanning ? 'Scan...' : 'Auto-Scan' }}</span>
@@ -412,7 +412,7 @@
                   <span>Provider AI Terdeteksi di PC</span>
                 </h3>
                 <p class="text-[11px] text-slate-400 mt-0.5">
-                  Ditemukan {{ detectedList.length }} provider dari OpenCode, Codex CLI, Claude CLI, Ollama, dan Environment OS.
+                  Ditemukan {{ detectedList.length }} provider dari Antigravity (agy ACP), OpenCode, Codex CLI, Claude CLI, Ollama, dan Environment OS.
                 </p>
               </div>
               <div class="flex items-center space-x-2">
@@ -432,7 +432,7 @@
               <Icon icon="lucide:search-x" class="w-8 h-8 mx-auto text-slate-500" />
               <p class="text-xs">Tidak ditemukan provider AI aktif di PC.</p>
               <p class="text-[10px] text-slate-500">
-                Pastikan OpenCode, Codex CLI, Claude CLI, atau Ollama sudah terpasang.
+                Pastikan Antigravity CLI (agy), OpenCode, Codex CLI, Claude CLI, atau Ollama sudah terpasang.
               </p>
             </div>
 
@@ -523,14 +523,14 @@
             <!-- Provider Type -->
             <div>
               <label class="block text-[11px] font-semibold text-slate-300 mb-1">Tipe Provider</label>
-              <div class="grid grid-cols-3 sm:grid-cols-5 gap-2">
+              <div class="flex flex-wrap gap-1.5">
                 <button
                   v-for="t in providerTypes"
                   :key="t.value"
                   type="button"
                   @click="changeType(t.value as any)"
                   :class="[
-                    'py-1.5 px-2 rounded border text-[11px] font-medium transition text-center',
+                    'py-1.5 px-2.5 rounded border text-[11px] font-medium transition text-center',
                     form.type === t.value
                       ? 'bg-boba-accent text-white border-boba-accent shadow'
                       : 'bg-boba-900 border-boba-800 text-slate-300 hover:bg-boba-850 hover:border-boba-700'
@@ -539,6 +539,20 @@
                   {{ t.label }}
                 </button>
               </div>
+            </div>
+
+            <!-- Safe ACP Info Banner -->
+            <div
+              v-if="form.type === 'antigravity'"
+              class="p-2.5 rounded-lg bg-emerald-950/30 border border-emerald-700/50 text-[11px] text-emerald-100 space-y-1"
+            >
+              <div class="font-semibold flex items-center space-x-1.5 text-emerald-300">
+                <Icon icon="lucide:shield-check" class="w-3.5 h-3.5 shrink-0" />
+                <span>Mode Resmi Antigravity ACP (<code class="font-mono">agy acp --stdio</code>)</span>
+              </div>
+              <p class="text-[10.5px] text-emerald-100/80 leading-relaxed">
+                Memakai runtime resmi tanpa mengambil token/OAuth dan tanpa proxy loop tool eksternal. Berjalan dalam mode <strong>Plan (Read-Only)</strong> dengan izin aksi lokal otomatis ditolak agar aman dari suspend dan eksekusi lokal tak disengaja.
+              </p>
             </div>
 
             <!-- Profile Name -->
@@ -558,7 +572,7 @@
             </div>
 
             <!-- Base URL -->
-            <div>
+            <div v-if="form.type !== 'antigravity'">
               <div class="flex items-center justify-between mb-1">
                 <label class="text-[11px] font-semibold text-slate-300">Base URL Endpoint</label>
                 <span class="text-[10px] text-slate-500 font-mono">Contoh: https://router.hariansaku.id/v1</span>
@@ -572,7 +586,7 @@
             </div>
 
             <!-- API Key -->
-            <div>
+            <div v-if="form.type !== 'antigravity'">
               <div class="flex items-center justify-between mb-1">
                 <label class="text-[11px] font-semibold text-slate-300">API Key</label>
                 <button
@@ -622,7 +636,7 @@
               <input
                 v-model="form.model"
                 type="text"
-                placeholder="gpt-4o, claude-3-7-sonnet-20250219, ag/gemini-3.8-flash..."
+                :placeholder="form.type === 'antigravity' ? 'gemini-helium-high, gemini-4-hydrogen-high...' : 'gpt-4o, claude-3-7-sonnet-20250219, ag/gemini-3.8-flash...'"
                 class="w-full bg-boba-900 border border-boba-800 rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-boba-accent focus:ring-1 focus:ring-boba-accent/30 font-mono transition"
               />
             </div>
@@ -678,6 +692,7 @@ const aiStore = useAiAgentStore();
 const dialogStore = useDialogStore();
 
 const providerTypes = [
+  { value: 'antigravity', label: 'Antigravity ACP' },
   { value: 'opencode', label: 'OpenCode Free' },
   { value: 'openai', label: 'OpenAI' },
   { value: 'anthropic', label: 'Claude' },
@@ -894,7 +909,12 @@ async function handleImportDetected() {
 function changeType(type: AiProviderType) {
   form.value.type = type;
   availableModels.value = [];
-  if (type === 'opencode') {
+  if (type === 'antigravity') {
+    form.value.baseUrl = 'acp://local';
+    form.value.apiKey = '';
+    form.value.model = '';
+    void handleFetchModels();
+  } else if (type === 'opencode') {
     form.value.baseUrl = 'http://127.0.0.1:28894';
     form.value.model = '';
     void handleFetchModels();
@@ -922,7 +942,7 @@ async function selectProvider(p: AiProviderConfig) {
   selectedId.value = p.id;
   form.value = { ...p };
   availableModels.value = p.availableModels || [];
-  if (!p.apiKey && p.type !== 'ollama') {
+  if (!p.apiKey && p.type !== 'ollama' && p.type !== 'antigravity') {
     const enriched = await aiStore.getProviderWithSecret(p);
     if (enriched?.apiKey && selectedId.value === p.id) {
       form.value.apiKey = enriched.apiKey;

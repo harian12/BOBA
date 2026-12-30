@@ -349,6 +349,7 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
     if (!provider) return null;
     if (provider.apiKey) return provider;
     if (provider.type === 'ollama') return { ...provider, apiKey: '' };
+    if (provider.type === 'antigravity') return { ...provider, apiKey: '' };
     if (provider.type === 'opencode') return { ...provider, apiKey: provider.apiKey || '' };
     try {
       const apiKey = await tauriBridge.aiGetProviderSecret(provider.id);
@@ -466,7 +467,7 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
   async function runEphemeralAnalysis(promptText: string, sessionId: string): Promise<string> {
     const provider = await getProviderWithSecret(activeProvider.value);
     if (!provider) throw new Error('NO_PROVIDER');
-    if (!provider.apiKey && provider.type !== 'ollama' && provider.type !== 'opencode') throw new Error('NO_API_KEY');
+    if (!provider.apiKey && provider.type !== 'ollama' && provider.type !== 'opencode' && provider.type !== 'antigravity') throw new Error('NO_API_KEY');
     if (isThinking.value) throw new Error('BUSY');
 
     const abort = new AbortController();
@@ -554,7 +555,7 @@ ${channelContext}`;
       } catch (e) {
         console.warn('Gagal menyimpan AI secret:', e);
       }
-    } else if (config.type !== 'ollama') {
+    } else if (config.type !== 'ollama' && config.type !== 'antigravity') {
       try {
         await tauriBridge.aiDeleteProviderSecret(config.id);
       } catch (e) {
@@ -692,6 +693,7 @@ ${channelContext}`;
     }
     const deleted = threads.value.splice(idx, 1)[0];
     if (!deleted) return;
+    void tauriBridge.aiAntigravityCloseThread(threadId).catch(() => {});
     const sid = deleted.sessionId;
 
     if (activeThreadPerSession.value[sid] === threadId) {
@@ -717,6 +719,7 @@ ${channelContext}`;
     if (pausedAtStepLimitThreadId.value === threadId) {
       pausedAtStepLimitThreadId.value = null;
     }
+    void tauriBridge.aiAntigravityCloseThread(threadId).catch(() => {});
     const thread = threads.value.find(t => t.id === threadId);
     if (thread) {
       thread.messages = [];
@@ -1635,7 +1638,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
         return false;
       }
       const canUseProvider = Boolean(
-        provider && (provider.apiKey || provider.type === 'ollama' || provider.type === 'opencode')
+        provider && (provider.apiKey || provider.type === 'ollama' || provider.type === 'opencode' || provider.type === 'antigravity')
       );
 
       if (provider && canUseProvider) {
@@ -1745,7 +1748,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
       return;
     }
 
-    if (!provider.apiKey && provider.type !== 'ollama' && provider.type !== 'opencode') {
+    if (!provider.apiKey && provider.type !== 'ollama' && provider.type !== 'opencode' && provider.type !== 'antigravity') {
       dialogStore.alert({
         title: 'API Key Belum Diisi',
         description: `Silakan isi API Key untuk provider ${provider.name} di pengaturan.`,
@@ -1816,7 +1819,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
       }
     }
 
-    if (shouldAutoCompact(chatList, thread.compaction, autoCompactTokens.value, aiLanguage.value)) {
+    if (provider.type !== 'antigravity' && shouldAutoCompact(chatList, thread.compaction, autoCompactTokens.value, aiLanguage.value)) {
       await compactThread(sid, undefined, { auto: true });
       if (myEpoch !== loopEpoch) return;
     }
@@ -1999,7 +2002,8 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
         },
         activeAbortController.signal,
         copilotMode.value,
-        aiLanguage.value
+        aiLanguage.value,
+        { threadId: thread.id }
       );
     } catch (err: any) {
       if (err?.name !== 'AbortError' && !errorReported) {
