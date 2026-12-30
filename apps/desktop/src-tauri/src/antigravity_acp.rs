@@ -6,9 +6,11 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use uuid::Uuid;
 
 use crate::commands::{AiStreamChunkEvent, DetectedAiProvider};
 
@@ -16,11 +18,46 @@ use crate::commands::{AiStreamChunkEvent, DetectedAiProvider};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const THOUGHT_LEVELS: [&str; 4] = ["xhigh", "high", "medium", "low"];
-const ACP_TIMEOUT_SECS: u64 = 180;
+const ACP_TIMEOUT_SECS: u64 = 300;
+const MCP_TOOL_TIMEOUT_SECS: u64 = 300;
 const INIT_TIMEOUT_SECS: u64 = 15;
 pub const MODELS_TIMEOUT_SECS: u64 = 10;
 const SCAN_MODELS_TIMEOUT_SECS: u64 = 4;
 const MAX_THREAD_SESSIONS: usize = 20;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MCP_SERVER_NAME: &str = "boba_server_tools";
+
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct AiAntigravityMcpToolEvent {
+    pub request_id: String,
+    pub stream_id: String,
+    pub thread_id: Option<String>,
+    pub session_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug)]
+struct McpToolResult {
+    ok: bool,
+    content: String,
+}
+
+#[derive(Clone, Debug)]
+struct McpSessionContext {
+    tools: Vec<Value>,
+    tool_names: Vec<String>,
+    active_turn: Option<McpActiveTurn>,
+}
+
+#[derive(Clone, Debug)]
+struct McpActiveTurn {
+    stream_id: String,
+    thread_id: Option<String>,
+    session_id: String,
+    app: AppHandle,
+}
 
 /// Resolve the official unmodified `agy` CLI binary without reading any credentials.
 pub fn resolve_agy_binary() -> Option<PathBuf> {
@@ -182,6 +219,30 @@ pub fn extract_agent_message_text(params: &Value) -> Option<String> {
     None
 }
 
+/// Check whether an ACP `session/request_permission` belongs specifically to BOBA's
+/// registered MCP server (`boba_server_tools`). Every local shell/file request returns false.
+pub fn is_boba_mcp_permission_request(params: &Value, known_tools: &[String]) -> bool {
+    let Some(tool_call) = params.get("toolCall") else {
+        return false;
+    };
+    let haystack = tool_call.to_string().to_lowercase();
+    if haystack.contains(MCP_SERVER_NAME) {
+        return true;
+    }
+    // Check explicit MCP prefix + registered tool name (never match bare local names like read_file).
+    let title = tool_call
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if title.contains("mcp") {
+        return known_tools
+            .iter()
+            .any(|name| !name.is_empty() && title.contains(&name.to_lowercase()));
+    }
+    false
+}
+
 /// Build a safe deny/cancel response for `session/request_permission`.
 /// BOBA never auto-approves local file/terminal actions requested by `agy`.
 pub fn build_permission_deny_response(id: Value) -> Value {
@@ -194,6 +255,42 @@ pub fn build_permission_deny_response(id: Value) -> Value {
             }
         }
     })
+}
+
+/// Build an `allow_once` response ONLY for calls that belong to BOBA's own MCP server
+/// (actual user approval & Plan/Build guards run inside BOBA's `executeTool`).
+pub fn build_permission_allow_once_response(id: Value, params: &Value) -> Value {
+    let opt_id = params
+        .get("options")
+        .and_then(|v| v.as_array())
+        .and_then(|opts| {
+            opts.iter()
+                .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some("allow_once"))
+                .or_else(|| {
+                    opts.iter().find(|o| {
+                        o.get("optionId")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_lowercase().contains("allow"))
+                            .unwrap_or(false)
+                    })
+                })
+                .and_then(|o| o.get("optionId").and_then(|s| s.as_str()))
+        });
+
+    if let Some(option_id) = opt_id {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": option_id
+                }
+            }
+        })
+    } else {
+        build_permission_deny_response(id)
+    }
 }
 
 fn sandbox_cwd() -> PathBuf {
@@ -303,6 +400,420 @@ pub async fn detect_local_provider() -> Option<DetectedAiProvider> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Embedded Loopback HTTP MCP Server (127.0.0.1:0 + random Bearer token)
+// ---------------------------------------------------------------------------
+
+struct McpBridge {
+    port: u16,
+    token: String,
+    sessions: Mutex<HashMap<String, McpSessionContext>>,
+    pending_calls: Mutex<HashMap<String, (String, oneshot::Sender<McpToolResult>)>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl McpBridge {
+    async fn start(alive: Arc<AtomicBool>) -> Result<Arc<Self>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Gagal membuka MCP loopback server: {}", e))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Gagal membaca port MCP loopback: {}", e))?
+            .port();
+        let token = Uuid::new_v4().to_string();
+
+        let bridge = Arc::new(Self {
+            port,
+            token,
+            sessions: Mutex::new(HashMap::new()),
+            pending_calls: Mutex::new(HashMap::new()),
+            alive,
+        });
+
+        let accept_bridge = bridge.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        if !accept_bridge.alive.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let conn_bridge = accept_bridge.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_mcp_http_connection(stream, conn_bridge).await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(bridge)
+    }
+
+    fn mcp_server_entry(&self, mcp_key: &str) -> Value {
+        json!({
+            "type": "http",
+            "name": MCP_SERVER_NAME,
+            "url": format!("http://127.0.0.1:{}/mcp/{}", self.port, mcp_key),
+            "headers": [
+                {
+                    "name": "Authorization",
+                    "value": format!("Bearer {}", self.token)
+                }
+            ]
+        })
+    }
+
+    fn all_known_tool_names(&self) -> Vec<String> {
+        let guard = self.sessions.lock();
+        let mut names = Vec::new();
+        for ctx in guard.values() {
+            for n in &ctx.tool_names {
+                if !names.contains(n) {
+                    names.push(n.clone());
+                }
+            }
+        }
+        names
+    }
+
+    fn resolve_tool_call(&self, request_id: &str, ok: bool, content: String) {
+        if let Some((_stream_id, tx)) = self.pending_calls.lock().remove(request_id) {
+            let _ = tx.send(McpToolResult { ok, content });
+        }
+    }
+
+    fn cancel_stream_calls(&self, stream_id: &str) {
+        let mut pending = self.pending_calls.lock();
+        let to_cancel: Vec<String> = pending
+            .iter()
+            .filter(|(_, (sid, _))| sid == stream_id)
+            .map(|(req_id, _)| req_id.clone())
+            .collect();
+        for req_id in to_cancel {
+            if let Some((_, tx)) = pending.remove(&req_id) {
+                let _ = tx.send(McpToolResult {
+                    ok: false,
+                    content: "Aksi dibatalkan oleh pengguna.".to_string(),
+                });
+            }
+        }
+    }
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
+    let mut reader = BufReader::new(stream);
+    let mut header_bytes = 0usize;
+
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line).await.ok()?;
+    if n == 0 {
+        return None;
+    }
+    header_bytes += n;
+    let mut parts = request_line.trim_end().split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        header_bytes += n;
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .map(|v| v.to_lowercase().contains("chunked"))
+        .unwrap_or(false);
+
+    let mut body = Vec::new();
+    if is_chunked {
+        loop {
+            let mut size_line = String::new();
+            let n = reader.read_line(&mut size_line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            let size_hex = size_line.trim().split(';').next().unwrap_or("0").trim();
+            let chunk_size = usize::from_str_radix(size_hex, 16).ok()?;
+            if chunk_size == 0 {
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer).await;
+                break;
+            }
+            if body.len().saturating_add(chunk_size) > MAX_HTTP_BODY_BYTES {
+                return None;
+            }
+            let mut chunk = vec![0u8; chunk_size];
+            reader.read_exact(&mut chunk).await.ok()?;
+            body.extend_from_slice(&chunk);
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf).await;
+        }
+    } else if let Some(len_str) = headers.get("content-length") {
+        let len = len_str.parse::<usize>().ok()?;
+        if len > MAX_HTTP_BODY_BYTES {
+            return None;
+        }
+        if len > 0 {
+            body = vec![0u8; len];
+            reader.read_exact(&mut body).await.ok()?;
+        }
+    }
+
+    Some((method, path, headers, body))
+}
+
+async fn handle_mcp_http_connection(mut stream: TcpStream, bridge: Arc<McpBridge>) -> Result<(), ()> {
+    let Some((method, raw_path, headers, body)) = read_http_request(&mut stream).await else {
+        return Ok(());
+    };
+
+    let expected_auth = format!("Bearer {}", bridge.token);
+    if headers.get("authorization").map(|s| s.as_str()) != Some(expected_auth.as_str()) {
+        let _ = write_http_response(&mut stream, "401 Unauthorized", "text/plain", b"Unauthorized")
+            .await;
+        return Ok(());
+    }
+
+    let path = raw_path.split('?').next().unwrap_or(&raw_path);
+    let Some(mcp_key) = path.strip_prefix("/mcp/").filter(|k| !k.is_empty()) else {
+        let _ = write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found").await;
+        return Ok(());
+    };
+
+    match method.as_str() {
+        "OPTIONS" => {
+            let _ = write_http_response(&mut stream, "204 No Content", "text/plain", b"").await;
+            return Ok(());
+        }
+        "GET" | "DELETE" => {
+            let _ = write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "text/plain",
+                b"Method Not Allowed",
+            )
+            .await;
+            return Ok(());
+        }
+        "POST" => {}
+        _ => {
+            let _ = write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "text/plain",
+                b"Method Not Allowed",
+            )
+            .await;
+            return Ok(());
+        }
+    }
+
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        let err = json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32700, "message": "Parse error" }
+        });
+        let bytes = serde_json::to_vec(&err).unwrap_or_default();
+        let _ = write_http_response(&mut stream, "400 Bad Request", "application/json", &bytes).await;
+        return Ok(());
+    };
+
+    let rpc_method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let req_id = msg.get("id").cloned();
+
+    // Notifications (no `id`) get 202 Accepted per MCP Streamable HTTP spec.
+    if req_id.is_none() || req_id.as_ref() == Some(&Value::Null) {
+        let _ = write_http_response(&mut stream, "202 Accepted", "text/plain", b"").await;
+        return Ok(());
+    }
+    let id = req_id.unwrap();
+
+    let resp = match rpc_method {
+        "server/discover" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": MCP_SERVER_NAME,
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+        "initialize" => {
+            let proto = msg
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("2025-03-26");
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": MCP_SERVER_NAME,
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            })
+        }
+        "tools/list" => {
+            let tools = bridge
+                .sessions
+                .lock()
+                .get(mcp_key)
+                .map(|c| c.tools.clone())
+                .unwrap_or_default();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools }
+            })
+        }
+        "tools/call" => {
+            let params = msg.get("params").unwrap_or(&Value::Null);
+            let tool_name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+            let active_turn = bridge
+                .sessions
+                .lock()
+                .get(mcp_key)
+                .and_then(|c| c.active_turn.clone());
+
+            if let Some(turn) = active_turn {
+                // Forward execution to BOBA's existing `executeTool` + safety/approval layer via Tauri event.
+                let request_id = format!("mcp_{}", Uuid::new_v4().simple());
+                let (tx, rx) = oneshot::channel();
+                bridge
+                    .pending_calls
+                    .lock()
+                    .insert(request_id.clone(), (turn.stream_id.clone(), tx));
+
+                let emit_res = turn.app.emit(
+                    "ai-antigravity-mcp-tool",
+                    AiAntigravityMcpToolEvent {
+                        request_id: request_id.clone(),
+                        stream_id: turn.stream_id.clone(),
+                        thread_id: turn.thread_id.clone(),
+                        session_id: turn.session_id.clone(),
+                        tool_name,
+                        arguments,
+                    },
+                );
+
+                let tool_res = if emit_res.is_err() {
+                    bridge.pending_calls.lock().remove(&request_id);
+                    McpToolResult {
+                        ok: false,
+                        content: "Gagal mengirim permintaan tool ke UI BOBA.".to_string(),
+                    }
+                } else {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(MCP_TOOL_TIMEOUT_SECS),
+                        rx,
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(_)) => McpToolResult {
+                            ok: false,
+                            content: "Eksekusi tool dibatalkan.".to_string(),
+                        },
+                        Err(_) => {
+                            bridge.pending_calls.lock().remove(&request_id);
+                            McpToolResult {
+                                ok: false,
+                                content: format!(
+                                    "Timeout menunggu eksekusi/persetujuan tool ({} detik).",
+                                    MCP_TOOL_TIMEOUT_SECS
+                                ),
+                            }
+                        }
+                    }
+                };
+
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": tool_res.content }],
+                        "isError": !tool_res.ok
+                    }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": "Tidak ada giliran chat BOBA yang aktif untuk menjalankan tool." }],
+                        "isError": true
+                    }
+                })
+            }
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {}", rpc_method) }
+        }),
+    };
+
+    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+    let _ = write_http_response(&mut stream, "200 OK", "application/json", &bytes).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ACP Process & Session Manager
+// ---------------------------------------------------------------------------
+
 struct ActiveStreamSink {
     stream_id: String,
     app: AppHandle,
@@ -316,6 +827,7 @@ struct AcpProcess {
     sinks: Arc<Mutex<HashMap<String, ActiveStreamSink>>>,
     alive: Arc<AtomicBool>,
     session_configs: Mutex<HashMap<String, SessionConfigState>>,
+    mcp_bridge: Arc<McpBridge>,
 }
 
 impl AcpProcess {
@@ -324,6 +836,9 @@ impl AcpProcess {
             "Antigravity CLI (agy) tidak ditemukan. Pastikan `agy` terpasang dan tersedia di PATH."
                 .to_string()
         })?;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let mcp_bridge = McpBridge::start(alive.clone()).await?;
 
         let mut cmd = Command::new(&bin);
         cmd.args(["acp", "--stdio"])
@@ -352,12 +867,12 @@ impl AcpProcess {
             Arc::new(Mutex::new(HashMap::new()));
         let sinks: Arc<Mutex<HashMap<String, ActiveStreamSink>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let alive = Arc::new(AtomicBool::new(true));
 
         let reader_stdin = stdin_arc.clone();
         let reader_pending = pending.clone();
         let reader_sinks = sinks.clone();
         let reader_alive = alive.clone();
+        let reader_mcp = mcp_bridge.clone();
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -402,7 +917,16 @@ impl AcpProcess {
 
                     if let Some(req_id) = msg.get("id").cloned() {
                         let reply = if method == "session/request_permission" {
-                            build_permission_deny_response(req_id)
+                            let params = msg.get("params").unwrap_or(&Value::Null);
+                            let known_tools = reader_mcp.all_known_tool_names();
+                            if is_boba_mcp_permission_request(params, &known_tools) {
+                                // Only delegate BOBA's own MCP tools; BOBA's `executeTool` enforces
+                                // Plan/Build, Confirm/Auto, dangerous-command & SSH-key guards.
+                                build_permission_allow_once_response(req_id, params)
+                            } else {
+                                // Strictly deny every local laptop shell/file permission request.
+                                build_permission_deny_response(req_id)
+                            }
                         } else {
                             json!({
                                 "jsonrpc": "2.0",
@@ -441,6 +965,14 @@ impl AcpProcess {
                     }
                 }));
             }
+            let mcp_drained: Vec<(String, oneshot::Sender<McpToolResult>)> =
+                reader_mcp.pending_calls.lock().drain().map(|(_, v)| v).collect();
+            for (_, tx) in mcp_drained {
+                let _ = tx.send(McpToolResult {
+                    ok: false,
+                    content: "Proses Antigravity ACP berhenti.".to_string(),
+                });
+            }
         });
 
         let proc = Arc::new(Self {
@@ -451,6 +983,7 @@ impl AcpProcess {
             sinks,
             alive,
             session_configs: Mutex::new(HashMap::new()),
+            mcp_bridge,
         });
 
         let init_params = json!({
@@ -557,8 +1090,11 @@ impl AcpProcess {
         Ok(())
     }
 
-    fn close_session_background(self: &Arc<Self>, acp_sid: String) {
+    fn close_session_background(self: &Arc<Self>, acp_sid: String, mcp_key: Option<String>) {
         self.session_configs.lock().remove(&acp_sid);
+        if let Some(key) = mcp_key {
+            self.mcp_bridge.sessions.lock().remove(&key);
+        }
         if !self.alive.load(Ordering::SeqCst) {
             return;
         }
@@ -583,22 +1119,27 @@ fn extract_rpc_error(msg: &Value) -> String {
     "Antigravity ACP mengembalikan error yang tidak diketahui.".to_string()
 }
 
+struct ThreadSessionEntry {
+    acp_sid: String,
+    mcp_key: Option<String>,
+}
+
 struct AcpState {
     proc: Option<Arc<AcpProcess>>,
-    thread_sessions: HashMap<String, String>,
+    thread_sessions: HashMap<String, ThreadSessionEntry>,
     session_order: VecDeque<String>,
 }
 
 fn record_thread_session(
-    thread_sessions: &mut HashMap<String, String>,
+    thread_sessions: &mut HashMap<String, ThreadSessionEntry>,
     session_order: &mut VecDeque<String>,
     key: String,
-    acp_sid: String,
+    entry: ThreadSessionEntry,
     max_sessions: usize,
-) -> Option<String> {
+) -> Option<ThreadSessionEntry> {
     session_order.retain(|k| k != &key);
     session_order.push_back(key.clone());
-    thread_sessions.insert(key, acp_sid);
+    thread_sessions.insert(key, entry);
 
     if thread_sessions.len() > max_sessions {
         if let Some(oldest_key) = session_order.pop_front() {
@@ -620,9 +1161,7 @@ fn touch_thread_session(session_order: &mut VecDeque<String>, key: &str) {
 
 pub struct AntigravityAcpManager {
     state: AsyncMutex<AcpState>,
-    /// Tracks active `stream_id -> (acp_session_id, stdin)` so cancel never blocks on state lock.
     active_cancels: Arc<Mutex<HashMap<String, (String, Arc<AsyncMutex<ChildStdin>>)>>>,
-    /// Tracks stream IDs cancelled before `session/prompt` was sent (prevents wasted quota).
     cancelled_streams: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -645,7 +1184,26 @@ impl AntigravityAcpManager {
         }
     }
 
+    pub async fn resolve_mcp_tool_result(
+        &self,
+        request_id: &str,
+        ok: bool,
+        content: String,
+    ) -> Result<(), String> {
+        let proc_opt = self.state.lock().await.proc.clone();
+        if let Some(proc) = proc_opt {
+            proc.mcp_bridge
+                .resolve_tool_call(request_id, ok, content);
+        }
+        Ok(())
+    }
+
     pub async fn cancel_stream(&self, stream_id: &str) -> Result<(), String> {
+        let proc_opt = self.state.lock().await.proc.clone();
+        if let Some(proc) = proc_opt {
+            proc.mcp_bridge.cancel_stream_calls(stream_id);
+        }
+
         let active = self.active_cancels.lock().remove(stream_id);
         if let Some((acp_sid, stdin)) = active {
             let payload = json!({
@@ -668,13 +1226,13 @@ impl AntigravityAcpManager {
     }
 
     pub async fn close_thread_session(&self, thread_id: &str) -> Result<(), String> {
-        let (proc_opt, sid_opt) = {
+        let (proc_opt, entry_opt) = {
             let mut st = self.state.lock().await;
             st.session_order.retain(|k| k != thread_id);
             (st.proc.clone(), st.thread_sessions.remove(thread_id))
         };
-        if let (Some(proc), Some(acp_sid)) = (proc_opt, sid_opt) {
-            proc.close_session_background(acp_sid);
+        if let (Some(proc), Some(entry)) = (proc_opt, entry_opt) {
+            proc.close_session_background(entry.acp_sid, entry.mcp_key);
         }
         Ok(())
     }
@@ -695,6 +1253,7 @@ impl AntigravityAcpManager {
         Ok(st.proc.as_ref().expect("ACP process alive").clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn stream_prompt(
         &self,
         app: AppHandle,
@@ -703,6 +1262,8 @@ impl AntigravityAcpManager {
         prompt: String,
         system_context: Option<String>,
         thread_id: Option<String>,
+        session_id: Option<String>,
+        tools: Option<Vec<Value>>,
     ) -> Result<(), String> {
         let proc = match self.get_or_spawn_proc().await {
             Ok(p) => p,
@@ -723,12 +1284,35 @@ impl AntigravityAcpManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let target_session_id = session_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let mcp_tools = tools.unwrap_or_default();
+        let has_mcp = !mcp_tools.is_empty();
+        let tool_names: Vec<String> = mcp_tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
 
-        let existing_sid = if let Some(ref key) = persistent_key {
+        // Reuse existing ACP session only if its MCP attachment matches `has_mcp`.
+        let existing_entry = if let Some(ref key) = persistent_key {
             let mut st = self.state.lock().await;
-            if let Some(sid) = st.thread_sessions.get(key).cloned() {
+            let matches = st
+                .thread_sessions
+                .get(key)
+                .map(|e| e.mcp_key.is_some() == has_mcp)
+                .unwrap_or(false);
+            if matches {
                 touch_thread_session(&mut st.session_order, key);
-                Some(sid)
+                st.thread_sessions
+                    .get(key)
+                    .map(|e| (e.acp_sid.clone(), e.mcp_key.clone()))
+            } else if let Some(old) = st.thread_sessions.remove(key) {
+                st.session_order.retain(|k| k != key);
+                proc.close_session_background(old.acp_sid, old.mcp_key);
+                None
             } else {
                 None
             }
@@ -736,16 +1320,41 @@ impl AntigravityAcpManager {
             None
         };
 
-        let (acp_sid, is_new_session) = if let Some(sid) = existing_sid {
-            (sid, false)
+        let (acp_sid, mcp_key_opt, is_new_session) = if let Some((sid, mk)) = existing_entry {
+            (sid, mk, false)
         } else {
-            let (sid, initial_cfg) = match create_acp_session(&proc, &app, &stream_id).await {
-                Ok(v) => v,
-                Err(e) => {
-                    self.cancelled_streams.lock().remove(&stream_id);
-                    return Err(e);
-                }
+            let mcp_key = if has_mcp {
+                let k = Uuid::new_v4().simple().to_string();
+                proc.mcp_bridge.sessions.lock().insert(
+                    k.clone(),
+                    McpSessionContext {
+                        tools: mcp_tools.clone(),
+                        tool_names: tool_names.clone(),
+                        active_turn: None,
+                    },
+                );
+                Some(k)
+            } else {
+                None
             };
+
+            let mcp_servers = if let Some(ref k) = mcp_key {
+                json!([proc.mcp_bridge.mcp_server_entry(k)])
+            } else {
+                json!([])
+            };
+
+            let (sid, initial_cfg) =
+                match create_acp_session(&proc, &app, &stream_id, mcp_servers).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(ref k) = mcp_key {
+                            proc.mcp_bridge.sessions.lock().remove(k);
+                        }
+                        self.cancelled_streams.lock().remove(&stream_id);
+                        return Err(e);
+                    }
+                };
             proc.session_configs.lock().insert(sid.clone(), initial_cfg);
             if let Some(ref key) = persistent_key {
                 let evicted = {
@@ -755,26 +1364,53 @@ impl AntigravityAcpManager {
                         &mut st.thread_sessions,
                         &mut st.session_order,
                         key.clone(),
-                        sid.clone(),
+                        ThreadSessionEntry {
+                            acp_sid: sid.clone(),
+                            mcp_key: mcp_key.clone(),
+                        },
                         MAX_THREAD_SESSIONS,
                     )
                 };
-                if let Some(old_sid) = evicted {
-                    proc.close_session_background(old_sid);
+                if let Some(old) = evicted {
+                    proc.close_session_background(old.acp_sid, old.mcp_key);
                 }
             }
-            (sid, true)
+            (sid, mcp_key, true)
         };
 
+        // Keep MCP tool definitions & active turn routing fresh before `session/prompt`.
+        if let Some(ref k) = mcp_key_opt {
+            let mut guard = proc.mcp_bridge.sessions.lock();
+            if let Some(ctx) = guard.get_mut(k) {
+                ctx.tools = mcp_tools;
+                ctx.tool_names = tool_names;
+                ctx.active_turn = Some(McpActiveTurn {
+                    stream_id: stream_id.clone(),
+                    thread_id: persistent_key.clone(),
+                    session_id: target_session_id,
+                    app: app.clone(),
+                });
+            }
+        }
+
         if self.cancelled_streams.lock().remove(&stream_id) {
+            if let Some(ref k) = mcp_key_opt {
+                if let Some(ctx) = proc.mcp_bridge.sessions.lock().get_mut(k) {
+                    ctx.active_turn = None;
+                }
+            }
             if persistent_key.is_none() {
-                proc.close_session_background(acp_sid);
+                proc.close_session_background(acp_sid, mcp_key_opt);
             }
             emit_stream_done(&app, &stream_id);
             return Ok(());
         }
 
         // Only send `set_config_option` when current session state differs (saves 1-3 RPCs).
+        // With BOBA MCP tools attached, use `default` mode so `agy` invokes our MCP tools directly;
+        // local laptop actions remain blocked via `fs: false`, `terminal: false`, and permission denial.
+        // Without MCP tools (ephemeral/compaction), keep `plan` mode.
+        let target_mode = if has_mcp { "default" } else { "plan" };
         let current_cfg = proc
             .session_configs
             .lock()
@@ -783,9 +1419,13 @@ impl AntigravityAcpManager {
             .unwrap_or_default();
         let mut updated_cfg = current_cfg.clone();
 
-        if current_cfg.mode.as_deref() != Some("plan") {
-            if proc.set_config_option(&acp_sid, "mode", "plan").await.is_ok() {
-                updated_cfg.mode = Some("plan".to_string());
+        if current_cfg.mode.as_deref() != Some(target_mode) {
+            if proc
+                .set_config_option(&acp_sid, "mode", target_mode)
+                .await
+                .is_ok()
+            {
+                updated_cfg.mode = Some(target_mode.to_string());
             }
         }
 
@@ -817,7 +1457,6 @@ impl AntigravityAcpManager {
                 .insert(acp_sid.clone(), updated_cfg);
         }
 
-        // Inject BOBA server context only once when starting a new ACP session.
         let effective_prompt = if is_new_session {
             if let Some(ctx) = system_context
                 .as_deref()
@@ -832,10 +1471,14 @@ impl AntigravityAcpManager {
             prompt
         };
 
-        // Final pre-flight cancellation check before sending `session/prompt`.
         if self.cancelled_streams.lock().remove(&stream_id) {
+            if let Some(ref k) = mcp_key_opt {
+                if let Some(ctx) = proc.mcp_bridge.sessions.lock().get_mut(k) {
+                    ctx.active_turn = None;
+                }
+            }
             if persistent_key.is_none() {
-                proc.close_session_background(acp_sid);
+                proc.close_session_background(acp_sid, mcp_key_opt);
             }
             emit_stream_done(&app, &stream_id);
             return Ok(());
@@ -852,7 +1495,6 @@ impl AntigravityAcpManager {
             .lock()
             .insert(stream_id.clone(), (acp_sid.clone(), proc.stdin.clone()));
 
-        // Manager state lock is NOT held here, so cancel/close/other requests never block.
         let rpc_result = tokio::time::timeout(
             std::time::Duration::from_secs(ACP_TIMEOUT_SECS),
             proc.request(
@@ -873,6 +1515,12 @@ impl AntigravityAcpManager {
         self.active_cancels.lock().remove(&stream_id);
         self.cancelled_streams.lock().remove(&stream_id);
         proc.sinks.lock().remove(&acp_sid);
+        proc.mcp_bridge.cancel_stream_calls(&stream_id);
+        if let Some(ref k) = mcp_key_opt {
+            if let Some(ctx) = proc.mcp_bridge.sessions.lock().get_mut(k) {
+                ctx.active_turn = None;
+            }
+        }
 
         let final_res = match rpc_result {
             Ok(Ok(res)) => {
@@ -889,7 +1537,7 @@ impl AntigravityAcpManager {
                 if !proc.alive.load(Ordering::SeqCst) {
                     if let Some(ref key) = persistent_key {
                         let mut st = self.state.lock().await;
-                        if st.thread_sessions.get(key) == Some(&acp_sid) {
+                        if st.thread_sessions.get(key).map(|e| &e.acp_sid) == Some(&acp_sid) {
                             st.thread_sessions.remove(key);
                             st.session_order.retain(|k| k != key);
                         }
@@ -911,9 +1559,8 @@ impl AntigravityAcpManager {
             }
         };
 
-        // Close ephemeral sessions AFTER emitting done/error for lowest perceived latency.
         if persistent_key.is_none() {
-            proc.close_session_background(acp_sid);
+            proc.close_session_background(acp_sid, mcp_key_opt);
         }
 
         final_res
@@ -924,6 +1571,7 @@ async fn create_acp_session(
     proc: &AcpProcess,
     app: &AppHandle,
     stream_id: &str,
+    mcp_servers: Value,
 ) -> Result<(String, SessionConfigState), String> {
     let cwd = sandbox_cwd().to_string_lossy().to_string();
     let res = tokio::time::timeout(
@@ -932,7 +1580,7 @@ async fn create_acp_session(
             "session/new",
             json!({
                 "cwd": cwd,
-                "mcpServers": []
+                "mcpServers": mcp_servers
             }),
         ),
     )
@@ -1032,10 +1680,33 @@ gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)
     }
 
     #[test]
-    fn permission_response_always_cancels() {
-        let resp = build_permission_deny_response(json!(42));
-        assert_eq!(resp["id"], 42);
-        assert_eq!(resp["result"]["outcome"]["outcome"], "cancelled");
+    fn permission_response_denies_local_and_allows_only_boba_mcp() {
+        let known = vec!["get_system_metrics".to_string(), "read_file".to_string()];
+
+        // Local shell/file tool MUST be denied even if name overlaps (`read_file`).
+        let local_req = json!({
+            "toolCall": { "title": "read_file /etc/passwd", "kind": "read" },
+            "options": [{ "optionId": "allow_once", "kind": "allow_once" }]
+        });
+        assert!(!is_boba_mcp_permission_request(&local_req, &known));
+
+        // BOBA MCP tool IS allowed to enter BOBA's own approval/security gate.
+        let mcp_req = json!({
+            "toolCall": { "title": "mcp: boba_server_tools/get_system_metrics", "kind": "other" },
+            "options": [
+                { "optionId": "allow_once_id", "kind": "allow_once" },
+                { "optionId": "reject_once_id", "kind": "reject_once" }
+            ]
+        });
+        assert!(is_boba_mcp_permission_request(&mcp_req, &known));
+
+        let allow = build_permission_allow_once_response(json!(7), &mcp_req);
+        assert_eq!(allow["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(allow["result"]["outcome"]["optionId"], "allow_once_id");
+
+        let deny = build_permission_deny_response(json!(42));
+        assert_eq!(deny["id"], 42);
+        assert_eq!(deny["result"]["outcome"]["outcome"], "cancelled");
     }
 
     #[test]
@@ -1065,21 +1736,41 @@ gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)
         let mut order = VecDeque::new();
 
         assert_eq!(
-            record_thread_session(&mut sessions, &mut order, "t1".into(), "s1".into(), 2),
+            record_thread_session(
+                &mut sessions,
+                &mut order,
+                "t1".into(),
+                ThreadSessionEntry { acp_sid: "s1".into(), mcp_key: Some("m1".into()) },
+                2
+            )
+            .map(|e| e.acp_sid),
             None
         );
         assert_eq!(
-            record_thread_session(&mut sessions, &mut order, "t2".into(), "s2".into(), 2),
+            record_thread_session(
+                &mut sessions,
+                &mut order,
+                "t2".into(),
+                ThreadSessionEntry { acp_sid: "s2".into(), mcp_key: Some("m2".into()) },
+                2
+            )
+            .map(|e| e.acp_sid),
             None
         );
-        // Touch t1 so t2 becomes the oldest entry.
         touch_thread_session(&mut order, "t1");
         assert_eq!(
-            record_thread_session(&mut sessions, &mut order, "t3".into(), "s3".into(), 2),
+            record_thread_session(
+                &mut sessions,
+                &mut order,
+                "t3".into(),
+                ThreadSessionEntry { acp_sid: "s3".into(), mcp_key: Some("m3".into()) },
+                2
+            )
+            .map(|e| e.acp_sid),
             Some("s2".to_string())
         );
-        assert_eq!(sessions.get("t1"), Some(&"s1".to_string()));
-        assert_eq!(sessions.get("t3"), Some(&"s3".to_string()));
+        assert_eq!(sessions.get("t1").map(|e| e.acp_sid.as_str()), Some("s1"));
+        assert_eq!(sessions.get("t3").map(|e| e.acp_sid.as_str()), Some("s3"));
         assert!(!sessions.contains_key("t2"));
     }
 }

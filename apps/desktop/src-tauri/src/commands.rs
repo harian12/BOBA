@@ -2070,10 +2070,34 @@ pub async fn ai_antigravity_stream(
     prompt: String,
     system_context: Option<String>,
     thread_id: Option<String>,
+    session_id: Option<String>,
+    tools: Option<Vec<serde_json::Value>>,
 ) -> Result<(), String> {
     state
         .antigravity_acp
-        .stream_prompt(app, stream_id, model, prompt, system_context, thread_id)
+        .stream_prompt(
+            app,
+            stream_id,
+            model,
+            prompt,
+            system_context,
+            thread_id,
+            session_id,
+            tools,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn ai_antigravity_mcp_result(
+    state: State<'_, AppState>,
+    request_id: String,
+    ok: bool,
+    content: String,
+) -> Result<(), String> {
+    state
+        .antigravity_acp
+        .resolve_mcp_tool_result(&request_id, ok, content)
         .await
 }
 

@@ -551,7 +551,7 @@
                 <span>Mode Resmi Antigravity ACP (<code class="font-mono">agy acp --stdio</code>)</span>
               </div>
               <p class="text-[10.5px] text-emerald-100/80 leading-relaxed">
-                Memakai runtime resmi tanpa mengambil token/OAuth dan tanpa proxy loop tool eksternal. Berjalan dalam mode <strong>Plan (Read-Only)</strong> dengan izin aksi lokal otomatis ditolak agar aman dari suspend dan eksekusi lokal tak disengaja.
+                Memakai runtime resmi tanpa mengambil token/OAuth dan tanpa proxy loop tool eksternal. Tool server remote (CPU/RAM/Disk, SSH, SFTP, DBMS) terhubung via <strong>MCP lokal BOBA</strong> (loopback + token acak), tetap melewati guard <strong>Plan/Build</strong> &amp; <strong>Confirm/Auto</strong>, sementara eksekusi perintah lokal di laptop otomatis ditolak.
               </p>
             </div>
 

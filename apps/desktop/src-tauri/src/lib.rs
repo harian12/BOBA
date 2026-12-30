@@ -137,6 +137,7 @@ pub fn run() {
             commands::ai_opencode_stream,
             commands::ai_antigravity_models,
             commands::ai_antigravity_stream,
+            commands::ai_antigravity_mcp_result,
             commands::ai_antigravity_cancel,
             commands::ai_antigravity_close_thread,
             commands::check_app_update,

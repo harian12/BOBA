@@ -112,6 +112,7 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
   const isThinking = ref<boolean>(false);
   const isExecutingTool = ref<boolean>(false);
   const activeToolCancelMap = new Map<string, (err: Error) => void>();
+  const pendingMcpResolvers = new Map<string, (approved: boolean) => void>();
   let activeAbortController: AbortController | null = null;
   let compactAbortController: AbortController | null = null;
 
@@ -1115,6 +1116,13 @@ ${channelContext}`;
   }
 
   async function approveToolCall(toolCallId: string, targetSessionId?: string) {
+    const mcpResolve = pendingMcpResolvers.get(toolCallId);
+    if (mcpResolve) {
+      pendingMcpResolvers.delete(toolCallId);
+      mcpResolve(true);
+      return;
+    }
+
     let thread = targetSessionId
       ? threads.value.find(t => t.sessionId === targetSessionId && t.messages.some(m => m.toolCalls?.some(tc => tc.id === toolCallId)))
       : null;
@@ -1159,6 +1167,13 @@ ${channelContext}`;
   }
 
   async function rejectToolCall(toolCallId: string, targetSessionId?: string) {
+    const mcpResolve = pendingMcpResolvers.get(toolCallId);
+    if (mcpResolve) {
+      pendingMcpResolvers.delete(toolCallId);
+      mcpResolve(false);
+      return;
+    }
+
     let thread = targetSessionId
       ? threads.value.find(t => t.sessionId === targetSessionId && t.messages.some(m => m.toolCalls?.some(tc => tc.id === toolCallId)))
       : null;
@@ -1307,6 +1322,10 @@ ${channelContext}`;
       try { cancelFn(new Error('Perintah dihentikan oleh pengguna.')); } catch (_) {}
     }
     activeToolCancelMap.clear();
+    for (const resolveFn of pendingMcpResolvers.values()) {
+      try { resolveFn(false); } catch (_) {}
+    }
+    pendingMcpResolvers.clear();
 
     const thread = activeThread.value;
     if (thread) {
@@ -2003,7 +2022,93 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
         activeAbortController.signal,
         copilotMode.value,
         aiLanguage.value,
-        { threadId: thread.id }
+        {
+          threadId: thread.id,
+          sessionId: sid,
+          onMcpToolCall: provider.type === 'antigravity'
+            ? async (req) => {
+                if (myEpoch !== loopEpoch) {
+                  return { ok: false, content: 'Permintaan dihentikan oleh pengguna.' };
+                }
+                const tc = reactive<AiToolCall>({
+                  id: req.requestId,
+                  name: req.toolName,
+                  args: req.arguments || {},
+                  status: 'pending_approval',
+                });
+                if (!assistantMsg.toolCalls) {
+                  assistantMsg.toolCalls = [];
+                }
+                assistantMsg.toolCalls.push(tc);
+                thread.updatedAt = Date.now();
+                saveState();
+
+                const cmd = String(tc.args?.command || tc.args?.cmd || tc.args?.bash || '').trim();
+                const blockedInPlan = copilotMode.value === 'plan' && (
+                  tc.name === 'write_file'
+                  || tc.name === 'setup_security_hardening'
+                  || (tc.name === 'db_execute_query' && isDbMutation(tc.args?.query || ''))
+                  || (tc.name === 'exec_command' && isDangerousCommand(cmd))
+                );
+                if (blockedInPlan) {
+                  tc.status = 'rejected';
+                  tc.error = 'Modifikasi dicegah dalam Mode Plan (Read-Only).';
+                  thread.updatedAt = Date.now();
+                  saveState();
+                  return {
+                    ok: false,
+                    content: 'Aksi ditolak: Mode saat ini adalah PLAN (Read-Only). Gunakan perintah read-only atau minta pengguna mengubah ke Mode BUILD.',
+                  };
+                }
+
+                const needsApproval = executionMode.value !== 'auto'
+                  || (tc.name === 'exec_command' && isDangerousCommand(cmd))
+                  || (tc.name === 'db_execute_query' && (isDbMutation(tc.args?.query || '') || Boolean(tc.args?.include_data_for_ai)));
+
+                if (needsApproval) {
+                  if (executionMode.value === 'auto') {
+                    dialogStore.showToast(
+                      tc.name === 'db_execute_query'
+                        ? (isDbMutation(tc.args?.query || '')
+                          ? 'Query modifikasi/penghapusan database memerlukan persetujuan manual'
+                          : 'Pengiriman baris data database ke AI memerlukan persetujuan manual')
+                        : 'Perintah berisiko tinggi memerlukan persetujuan manual',
+                      'warning',
+                      3500
+                    );
+                  }
+                  const approved = await new Promise<boolean>((resolve) => {
+                    pendingMcpResolvers.set(tc.id, resolve);
+                  });
+                  pendingMcpResolvers.delete(tc.id);
+                  if (!approved || myEpoch !== loopEpoch) {
+                    tc.status = 'rejected';
+                    thread.updatedAt = Date.now();
+                    saveState();
+                    return {
+                      ok: false,
+                      content: 'User menolak eksekusi aksi ini. Jangan ulangi perintah yang sama, berikan kesimpulan atau alternatif.',
+                    };
+                  }
+                }
+
+                try {
+                  const result = await executeTool(sid, tc);
+                  const content = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+                  thread.updatedAt = Date.now();
+                  saveState();
+                  return { ok: true, content };
+                } catch (e: any) {
+                  const errMsg = e?.message || String(e);
+                  tc.status = 'failed';
+                  tc.error = errMsg;
+                  thread.updatedAt = Date.now();
+                  saveState();
+                  return { ok: false, content: errMsg };
+                }
+              }
+            : undefined,
+        }
       );
     } catch (err: any) {
       if (err?.name !== 'AbortError' && !errorReported) {

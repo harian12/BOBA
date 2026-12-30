@@ -769,6 +769,14 @@ export interface StreamCallbacks {
 export interface StreamChatOptions {
   disableTools?: boolean;
   threadId?: string;
+  sessionId?: string;
+  onMcpToolCall?: (req: {
+    requestId: string;
+    toolName: string;
+    arguments: Record<string, any>;
+    sessionId: string;
+    threadId?: string | null;
+  }) => Promise<{ ok: boolean; content: string }>;
 }
 
 function getPostToolLanguageReminder(aiLanguage: string): string {
@@ -801,7 +809,7 @@ export async function streamChat(
   const baseUrl = provider.baseUrl.trim().replace(/\/+$/, '');
 
   if (type === 'antigravity') {
-    await streamAntigravity(provider.model, messages, systemPrompt, callbacks, signal, aiLanguage, options);
+    await streamAntigravity(provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
   } else if (type === 'opencode') {
     await streamOpencode(baseUrl, provider.apiKey, provider.model, messages, systemPrompt, callbacks, signal, copilotMode, aiLanguage, options);
   } else if (type === 'anthropic') {
@@ -815,9 +823,10 @@ export async function streamChat(
 }
 
 // -------------------------------------------------------------
-// Adapter: Antigravity Official ACP (`agy acp --stdio`)
-// Safe UI wrapper: no OAuth extraction, no external tool-loop proxy,
-// no local command execution (enforced in Rust with mode=plan & cancel on permission requests).
+// Adapter: Antigravity Official ACP (`agy acp --stdio`) + BOBA Loopback MCP Server
+// Safe UI wrapper: no OAuth extraction, no external fake-JSON tool-loop proxy,
+// no local laptop execution. Remote server tools are exposed natively via the
+// official `boba_server_tools` MCP server and routed through BOBA's `executeTool`.
 // -------------------------------------------------------------
 async function streamAntigravity(
   model: string,
@@ -825,6 +834,7 @@ async function streamAntigravity(
   systemPrompt: string,
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
+  copilotMode: AiCopilotMode = 'build',
   aiLanguage: string = 'id',
   options?: StreamChatOptions
 ): Promise<void> {
@@ -838,16 +848,34 @@ async function streamAntigravity(
     return;
   }
 
+  const useMcpTools = !options?.disableTools && Boolean(options?.onMcpToolCall);
+  const mcpTools = useMcpTools
+    ? getAgentTools(copilotMode, aiLanguage).map(t => ({
+        name: t.function.name,
+        description: t.function.description,
+        inputSchema: t.function.parameters,
+      }))
+    : null;
+
   const isId = aiLanguage === 'id';
-  const acpNote = isId
-    ? `[Mode Wrapper UI ACP — Aman & Read-Only]
-Anda berjalan melalui Antigravity ACP resmi di dalam panel BOBA SSH/DBMS Manager.
-- Jawab pertanyaan, analisis log/konfigurasi, dan berikan rekomendasi perintah/solusi secara jelas dalam Bahasa Indonesia.
-- Jangan mencoba menjalankan perintah lokal atau membaca/menulis file lokal laptop pengguna.`
-    : `[Safe Read-Only ACP UI Wrapper Mode]
-You are running via the official Antigravity ACP server inside the BOBA SSH/DBMS Manager UI.
-- Analyze logs/configurations and provide clear explanations and recommended commands.
-- Do not attempt to run local commands or read/write files on the user's laptop.`;
+  const acpNote = useMcpTools
+    ? isId
+      ? `[Mode Resmi Antigravity ACP + MCP BOBA]
+Anda terhubung langsung ke server remote/database target melalui server MCP resmi \`boba_server_tools\`!
+- WAJIB langsung memanggil tool MCP \`boba_server_tools\` (mis. \`get_system_metrics\`, \`exec_command\`, \`read_file\`, \`list_dir\`, \`inspect_service\`, \`run_security_audit\`, \`check_auth_failures\`, \`db_list_databases\`, \`db_get_schema\`, \`db_execute_query\`) untuk memeriksa kondisi aktual server dan langsung menganalisis hasilnya bagi pengguna.
+- JANGAN hanya memberi perintah suruhan untuk disalin manual jika Anda bisa langsung memanggil tool MCP yang tersedia.
+- DILARANG menjalankan perintah lokal atau membaca/menulis file lokal laptop pengguna.
+- SELURUH penjelasan dan kesimpulan akhir WAJIB dalam Bahasa Indonesia yang jelas.`
+      : `[Official Antigravity ACP + BOBA MCP Mode]
+You are connected directly to the target remote server/database via the official \`boba_server_tools\` MCP server!
+- Directly invoke \`boba_server_tools\` MCP tools (e.g. \`get_system_metrics\`, \`exec_command\`, \`read_file\`, \`list_dir\`, \`inspect_service\`, \`run_security_audit\`, \`check_auth_failures\`, \`db_list_databases\`, \`db_get_schema\`, \`db_execute_query\`) to inspect live server state and present the actual analysis directly.
+- Do NOT ask the user to manually copy/paste commands when an MCP tool can run them directly.
+- NEVER run local commands or access local files on the user's laptop.`
+    : isId
+      ? `[Mode Analisis ACP Tanpa Tool]
+Jawab pertanyaan pengguna secara langsung berdasarkan data yang sudah disediakan dalam Bahasa Indonesia. Jangan menjalankan perintah lokal.`
+      : `[ACP Analysis Mode - No Tools]
+Answer directly based on the provided data. Do not run local commands.`;
 
   const systemContext = systemPrompt
     ? `${acpNote}\n\n${systemPrompt}`
@@ -855,12 +883,17 @@ You are running via the official Antigravity ACP server inside the BOBA SSH/DBMS
 
   return new Promise<void>(async (resolve, reject) => {
     let unlisten: (() => void) | null = null;
+    let unlistenMcp: (() => void) | null = null;
     let finished = false;
 
     const cleanup = () => {
       if (unlisten) {
         unlisten();
         unlisten = null;
+      }
+      if (unlistenMcp) {
+        unlistenMcp();
+        unlistenMcp = null;
       }
       if (signal) {
         signal.removeEventListener('abort', onAbort);
@@ -913,12 +946,37 @@ You are running via the official Antigravity ACP server inside the BOBA SSH/DBMS
         }
       });
 
+      if (useMcpTools && options?.onMcpToolCall) {
+        const mcpHandler = options.onMcpToolCall;
+        unlistenMcp = await tauriBridge.onAiAntigravityMcpTool(async (evt) => {
+          if (evt.stream_id !== streamId) return;
+          try {
+            const res = await mcpHandler({
+              requestId: evt.request_id,
+              toolName: evt.tool_name,
+              arguments: evt.arguments || {},
+              sessionId: evt.session_id,
+              threadId: evt.thread_id,
+            });
+            await tauriBridge.aiAntigravityMcpResult(evt.request_id, res.ok, res.content);
+          } catch (err: any) {
+            await tauriBridge.aiAntigravityMcpResult(
+              evt.request_id,
+              false,
+              err?.message || String(err)
+            ).catch(() => {});
+          }
+        });
+      }
+
       await tauriBridge.aiAntigravityStream(
         streamId,
         model,
         prompt,
         systemContext,
-        options?.threadId || null
+        options?.threadId || null,
+        options?.sessionId || null,
+        mcpTools
       );
     } catch (err: any) {
       if (!finished) {

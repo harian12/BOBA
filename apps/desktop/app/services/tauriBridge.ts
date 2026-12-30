@@ -767,7 +767,9 @@ export const tauriBridge = {
     model: string,
     prompt: string,
     systemContext?: string | null,
-    threadId?: string | null
+    threadId?: string | null,
+    sessionId?: string | null,
+    tools?: Array<{ name: string; description: string; inputSchema: Record<string, any> }> | null
   ): Promise<void> {
     return await invoke('ai_antigravity_stream', {
       streamId,
@@ -775,6 +777,31 @@ export const tauriBridge = {
       prompt,
       systemContext: systemContext || null,
       threadId: threadId || null,
+      sessionId: sessionId || null,
+      tools: tools || null,
+    });
+  },
+
+  async aiAntigravityMcpResult(
+    requestId: string,
+    ok: boolean,
+    content: string
+  ): Promise<void> {
+    return await invoke('ai_antigravity_mcp_result', { requestId, ok, content });
+  },
+
+  onAiAntigravityMcpTool(
+    callback: (payload: {
+      request_id: string;
+      stream_id: string;
+      thread_id?: string | null;
+      session_id: string;
+      tool_name: string;
+      arguments: Record<string, any>;
+    }) => void
+  ): Promise<UnlistenFn> {
+    return listen('ai-antigravity-mcp-tool', (event) => {
+      callback(event.payload as any);
     });
   },
 
