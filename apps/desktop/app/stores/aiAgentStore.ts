@@ -1850,12 +1850,14 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
     // Create assistant placeholder message - pastikan createdAt selalu lebih baru dari pesan sebelumnya
     const lastMsgTime = chatList.length > 0 ? (chatList[chatList.length - 1]?.createdAt || 0) : 0;
     const assistantMsg = reactive<AiChatMessage>({
-      id: `msg_ai_${Date.now()}`,
+      id: `msg_ai_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       role: 'assistant',
       content: '',
       toolCalls: [],
       createdAt: Math.max(Date.now(), lastMsgTime + 1),
     });
+    let activeAssistantMsg: AiChatMessage = assistantMsg;
+    let startNewBubbleOnNextToken = false;
     chatList.push(assistantMsg);
     thread.updatedAt = Date.now();
     saveState();
@@ -1885,15 +1887,34 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
         {
           onToken: (token: string) => {
             if (myEpoch !== loopEpoch) return;
-            assistantMsg.content += token;
+            // After an MCP tool call runs inside the same ACP turn, place follow-up
+            // analysis in a fresh bubble BELOW the tool cards so it is never hidden above them.
+            if (startNewBubbleOnNextToken) {
+              const trimmedLeading = token.replace(/^\s+/, '');
+              if (!trimmedLeading) return;
+              const prevTs = chatList.length > 0 ? (chatList[chatList.length - 1]?.createdAt || 0) : 0;
+              const nextMsg = reactive<AiChatMessage>({
+                id: `msg_ai_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                role: 'assistant',
+                content: trimmedLeading,
+                toolCalls: [],
+                createdAt: Math.max(Date.now(), prevTs + 1),
+              });
+              chatList.push(nextMsg);
+              activeAssistantMsg = nextMsg;
+              startNewBubbleOnNextToken = false;
+              thread.updatedAt = Date.now();
+              return;
+            }
+            activeAssistantMsg.content += token;
             thread.updatedAt = Date.now();
           },
           onToolCalls: (tcs: AiToolCall[]) => {
             if (myEpoch !== loopEpoch) return;
             // Ambil hanya 1 perintah pertama untuk sequential discipline
-            assistantMsg.toolCalls = tcs.slice(0, 1);
-            if (assistantMsg.toolCalls.length > 0) {
-              assistantMsg.content = stripToolCallsFromText(assistantMsg.content);
+            activeAssistantMsg.toolCalls = tcs.slice(0, 1);
+            if (activeAssistantMsg.toolCalls.length > 0) {
+              activeAssistantMsg.content = stripToolCallsFromText(activeAssistantMsg.content);
             }
             thread.updatedAt = Date.now();
             saveState();
@@ -1901,7 +1922,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
           onError: (err: any) => {
             if (!errorReported) {
               errorReported = true;
-              assistantMsg.content += `\n\n⚠️ Error: ${err?.message || String(err)}`;
+              activeAssistantMsg.content += `\n\n⚠️ Error: ${err?.message || String(err)}`;
             }
             isThinking.value = false;
             activeAbortController = null;
@@ -1913,8 +1934,8 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
             isThinking.value = false;
             activeAbortController = null;
 
-            if (assistantMsg.toolCalls && assistantMsg.toolCalls.length > 0) {
-              assistantMsg.content = stripToolCallsFromText(assistantMsg.content);
+            if (activeAssistantMsg.toolCalls && activeAssistantMsg.toolCalls.length > 0) {
+              activeAssistantMsg.content = stripToolCallsFromText(activeAssistantMsg.content);
             }
 
             // A finished turn is the natural commit point.
@@ -1926,10 +1947,10 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
             }
 
             // Cek apakah ada tool calls lanjutan yang dihasilkan
-            if (assistantMsg.toolCalls && assistantMsg.toolCalls.length > 0) {
+            if (activeAssistantMsg.toolCalls && activeAssistantMsg.toolCalls.length > 0) {
               if (executionMode.value === 'auto') {
                 // Eksekusi otomatis jika BUKAN perintah berbahaya
-                const pendingCall = assistantMsg.toolCalls.find(tc => tc.status === 'pending_approval');
+                const pendingCall = activeAssistantMsg.toolCalls.find(tc => tc.status === 'pending_approval');
                 if (pendingCall) {
                   const cmd = (pendingCall.args?.command || pendingCall.args?.cmd || pendingCall.args?.bash || '').trim();
                   if (pendingCall.name === 'exec_command' && isDangerousCommand(cmd)) {
@@ -1995,16 +2016,16 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
               // Jika TIDAK ADA tool calls lanjutan yang dipanggil AI pada giliran ini
               const prevMsg = chatList[chatList.length - 2];
               if (prevMsg && prevMsg.role === 'tool') {
-                if (!assistantMsg.content || assistantMsg.content.trim().length === 0) {
+                if (!activeAssistantMsg.content || activeAssistantMsg.content.trim().length === 0) {
                   const contentStr = typeof prevMsg.content === 'string' ? prevMsg.content : JSON.stringify(prevMsg.content || '');
                   const hasError = /\b(error|failed|fatal|denied|cannot|not found|refused|rejected)\b/i.test(contentStr);
 
                   if (hasError) {
-                    assistantMsg.content = aiLanguage.value === 'id'
+                    activeAssistantMsg.content = aiLanguage.value === 'id'
                       ? `⚠️ Perintah terminal sebelumnya menghasilkan kendala atau error:\n\`\`\`\n${contentStr.slice(0, 400)}\n\`\`\`\nAI belum melanjutkan eksekusi. Silakan klik tombol **✨ Lanjutkan Analisis Masalah** di bawah atau berikan instruksi tambahan.`
                       : `⚠️ The previous terminal command encountered an issue or error:\n\`\`\`\n${contentStr.slice(0, 400)}\n\`\`\`\nPlease click **✨ Continue Analysis** or provide further instructions.`;
                   } else {
-                    assistantMsg.content = aiLanguage.value === 'id'
+                    activeAssistantMsg.content = aiLanguage.value === 'id'
                       ? '✅ Perintah di server telah selesai dieksekusi.'
                       : '✅ Server command execution finished.';
                   }
@@ -2036,10 +2057,11 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
                   args: req.arguments || {},
                   status: 'pending_approval',
                 });
-                if (!assistantMsg.toolCalls) {
-                  assistantMsg.toolCalls = [];
+                if (!activeAssistantMsg.toolCalls) {
+                  activeAssistantMsg.toolCalls = [];
                 }
-                assistantMsg.toolCalls.push(tc);
+                activeAssistantMsg.toolCalls.push(tc);
+                startNewBubbleOnNextToken = true;
                 thread.updatedAt = Date.now();
                 saveState();
 
@@ -2114,7 +2136,7 @@ ${isId ? 'INGAT: Bahasa respon yang dipilih pengguna adalah BAHASA INDONESIA. Se
       if (err?.name !== 'AbortError' && !errorReported) {
         errorReported = true;
         const prefix = aiLanguage.value === 'id' ? '⚠️ Kendala Koneksi' : '⚠️ Connection Error';
-        assistantMsg.content += `\n\n${prefix}: ${err?.message || String(err)}`;
+        activeAssistantMsg.content += `\n\n${prefix}: ${err?.message || String(err)}`;
       }
       isThinking.value = false;
       activeAbortController = null;
