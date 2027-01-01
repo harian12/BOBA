@@ -2,12 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseWireguardStatus,
+  parseIpv4Subnet,
+  parseIpv6Subnet,
+  parseServerSubnets,
+  parseIpv6ToBigInt,
+  bigIntToIpv6,
+  canonicalizeIpHost,
+  buildSudoParts,
   getNextAvailableIp,
+  getNextAvailableIpv6,
+  getNextAvailableClientAddress,
   generateClientConfigFile,
   parseAddPeerOutput,
   buildWireguardStatusCheckCommand,
   buildInstallWireguardScript,
   buildAddPeerCommand,
+  buildResolvePeerConfigCommand,
   buildDeletePeerCommand,
   buildServiceControlCommand,
   buildUninstallWireguardScript,
@@ -16,9 +26,12 @@ import {
   buildEnableDynamicDebugCommand,
   buildWireguardLiveStreamCommand,
   buildPeerLiveStreamCommand,
+  suggestNextInterfaceName,
+  suggestUnusedSubnet,
   extractClientCommentName,
   formatSudoPrefix,
 } from '../app/utils/wireguardManager.ts';
+import { isValidWgInterfaceName } from '../app/utils/shellSafe.ts';
 
 test('formatSudoPrefix returns correct prefix', () => {
   assert.equal(formatSudoPrefix(false), '');
@@ -316,4 +329,390 @@ test('command builders contain expected flags and keywords', () => {
   const livePeerCmd = buildPeerLiveStreamCommand(validPubKey, true, 'pass');
   assert.match(livePeerCmd, /wg show wg0/);
   assert.match(livePeerCmd, new RegExp(validPubKey));
+});
+
+test('parseIpv4Subnet handles /24, dual-stack, non-/24 CIDRs, non-.1 gateways, and legacy base', () => {
+  const s1 = parseIpv4Subnet('10.7.0.1/24');
+  assert.equal(s1.gatewayIp, '10.7.0.1');
+  assert.equal(s1.networkCidr, '10.7.0.0/24');
+  assert.equal(s1.baseSubnet, '10.7.0');
+  assert.equal(s1.exampleClientIp, '10.7.0.2/32');
+
+  const dualStack = parseIpv4Subnet('10.7.0.1/24, fd42:42:42::1/64');
+  assert.equal(dualStack.gatewayIp, '10.7.0.1');
+  assert.equal(dualStack.networkCidr, '10.7.0.0/24');
+
+  const slash25 = parseIpv4Subnet('172.16.5.129/25');
+  assert.equal(slash25.networkCidr, '172.16.5.128/25');
+  assert.equal(slash25.gatewayIp, '172.16.5.129');
+  assert.equal(slash25.exampleClientIp, '172.16.5.130/32');
+
+  const legacy = parseIpv4Subnet('10.99.0');
+  assert.equal(legacy.networkCidr, '10.99.0.0/24');
+  assert.equal(legacy.gatewayIp, '10.99.0.1');
+});
+
+test('getNextAvailableIp derives subnet and skips gateway IP from full server CIDR', () => {
+  const peers = [
+    { name: 'hari', publicKey: 'k1', allowedIps: '10.7.0.2/32' },
+    { name: 'dea', publicKey: 'k2', allowedIps: '10.7.0.4/32' },
+    { name: 'other-net', publicKey: 'k3', allowedIps: '10.99.0.3/32' },
+  ];
+  assert.equal(getNextAvailableIp(peers, '10.7.0.1/24'), '10.7.0.3/32');
+  assert.equal(getNextAvailableIp([], '10.7.0.1/24, fd42::1/64'), '10.7.0.2/32');
+  // Non-.1 gateway should be skipped
+  assert.equal(getNextAvailableIp([], '10.8.0.2/24'), '10.8.0.3/32');
+  // /25 upper half
+  assert.equal(
+    getNextAvailableIp([{ name: 'u1', publicKey: 'k1', allowedIps: '172.16.5.130/32' }], '172.16.5.129/25'),
+    '172.16.5.131/32'
+  );
+});
+
+test('parseAddPeerOutput preserves base64 keys ending in "="', () => {
+  const realPriv = 'mHbEi78oO2/MQAnFsPumxiVjibw14iQL9h8aZGq6BiQ=';
+  const realPub = 'itHpBwvWMyBd3XJOZK2lKj5HZS9UqIPF/4dJrFzSPPQ=';
+  const output = `WG_ADD_PEER_SUCCESS:NAME=laptop_budi|PRIV=${realPriv}|PUB=${realPub}|IP=10.7.0.2/32`;
+  const parsed = parseAddPeerOutput(output);
+  assert.ok(parsed);
+  assert.equal(parsed.clientPrivateKey, realPriv);
+  assert.equal(parsed.clientPublicKey, realPub);
+  assert.equal(parsed.clientIp, '10.7.0.2/32');
+});
+
+test('parseWireguardStatus handles whitespace variations and (none) allowed ips', () => {
+  const output = `
+---WG_CHECK_START---
+INSTALLED=true
+interface: wg0
+  public key: serverPubKey1234567890123456789012345678901=
+  listening port: 51821
+
+peer: peerPubKey123456789012345678901234567890123=
+  allowed ips: (none)
+
+---WG_CONF_START---
+[Interface]
+Address= 10.7.0.1/24
+ListenPort  = 51821
+PrivateKey = serverPriv
+
+### Client: test
+[Peer]
+PublicKey = peerPubKey123456789012345678901234567890123=
+AllowedIPs = 10.7.0.5/32
+---WG_CHECK_END---
+  `;
+  const parsed = parseWireguardStatus(output);
+  assert.equal(parsed.serverAddress, '10.7.0.1/24');
+  assert.equal(parsed.listenPort, 51821);
+  assert.equal(parsed.peers[0]?.allowedIps, '10.7.0.5/32');
+});
+
+test('generateClientConfigFile keeps blank line between [Interface] and [Peer]', () => {
+  const conf = generateClientConfigFile({
+    name: 'client-1',
+    clientPrivateKey: 'PRIV=',
+    clientAddress: '10.7.0.2/32',
+    serverPublicKey: 'PUB=',
+    serverEndpoint: '1.2.3.4:51820',
+    allowedIps: '10.7.0.0/24',
+  });
+  assert.match(conf, /DNS = 1\.1\.1\.1, 8\.8\.8\.8\n\n\[Peer\]/);
+  assert.match(conf, /AllowedIPs = 10\.7\.0\.0\/24/);
+});
+
+test('piped commands do not break pipes when sudo password is provided', () => {
+  const validPubKey = 'A'.repeat(43) + '=';
+  const parts = buildSudoParts(true, 'secret');
+  assert.equal(parts.sudo, 'sudo ');
+  assert.match(parts.auth, /sudo -S -v/);
+
+  const addCmd = buildAddPeerCommand({ name: 'hari', clientIp: '10.7.0.2/32' }, true, 'secret');
+  assert.match(addCmd, /\| sudo tee -a \/etc\/wireguard\/wg0\.conf/);
+  assert.doesNotMatch(addCmd, /\| echo 'secret'/);
+
+  const delCmd = buildDeletePeerCommand(validPubKey, 'hari', true, 'secret');
+  assert.match(delCmd, /\| sudo sh -c/);
+  assert.doesNotMatch(delCmd, /\| echo 'secret'/);
+
+  const dbgCmd = buildEnableDynamicDebugCommand(true, 'secret');
+  assert.match(dbgCmd, /\| sudo tee \/sys\/kernel\/debug\/dynamic_debug\/control/);
+  assert.doesNotMatch(dbgCmd, /\| echo 'secret'/);
+
+  const peerLogsCmd = buildPeerLogsCommand(validPubKey, true, 'secret', 51821);
+  assert.match(peerLogsCmd, /--dport 51821/);
+  assert.match(peerLogsCmd, /grep -F ":51821"/);
+});
+
+test('PresharedKey (PSK) is parsed, generated in add command, and included in client config', () => {
+  const samplePsk = 'pskKey123456789012345678901234567890123456Y=';
+  const samplePub = 'pubKey123456789012345678901234567890123456Y=';
+  const samplePriv = 'privKey12345678901234567890123456789012345Y=';
+
+  const statusOutput = `
+---WG_CHECK_START---
+INSTALLED=true
+interface: wg0
+  public key: serverPubKey1234567890123456789012345678901=
+  listening port: 51820
+
+peer: ${samplePub}
+  preshared key: (hidden)
+  allowed ips: 10.7.0.2/32
+
+---WG_CONF_START---
+[Interface]
+Address = 10.7.0.1/24
+ListenPort = 51820
+
+### Client: hari
+[Peer]
+PublicKey = ${samplePub}
+PresharedKey = ${samplePsk}
+AllowedIPs = 10.7.0.2/32
+---WG_CHECK_END---
+  `;
+  const parsed = parseWireguardStatus(statusOutput);
+  assert.equal(parsed.peers[0]?.presharedKey, samplePsk);
+
+  // Add peer with PSK enabled (default)
+  const addWithPsk = buildAddPeerCommand({ name: 'hari', clientIp: '10.7.0.2/32', usePresharedKey: true }, true, 'secret');
+  assert.match(addWithPsk, /C_PSK=\$\(wg genpsk\)/);
+  assert.match(addWithPsk, /PresharedKey = CLIENT_PSK_PLACEHOLDER/);
+  assert.match(addWithPsk, /preshared-key "\$PSK_TMP"/);
+  assert.match(addWithPsk, /\|PSK=\$C_PSK/);
+
+  // Add peer with PSK explicitly disabled
+  const addWithoutPsk = buildAddPeerCommand({ name: 'hari', clientIp: '10.7.0.2/32', usePresharedKey: false }, false);
+  assert.doesNotMatch(addWithoutPsk, /wg genpsk/);
+  assert.doesNotMatch(addWithoutPsk, /PresharedKey =/);
+
+  // Parse output preserves PSK with trailing '='
+  const addOut = `WG_ADD_PEER_SUCCESS:NAME=hari|PRIV=${samplePriv}|PUB=${samplePub}|PSK=${samplePsk}|IP=10.7.0.2/32`;
+  const parsedAdd = parseAddPeerOutput(addOut);
+  assert.equal(parsedAdd?.presharedKey, samplePsk);
+
+  // Generated config includes PresharedKey when provided
+  const conf = generateClientConfigFile({
+    name: 'hari',
+    clientPrivateKey: samplePriv,
+    clientAddress: '10.7.0.2/32',
+    serverPublicKey: samplePub,
+    presharedKey: samplePsk,
+    serverEndpoint: '1.2.3.4:51820',
+    allowedIps: '10.7.0.0/24',
+  });
+  assert.match(conf, new RegExp(`PresharedKey = ${samplePsk.replace('+', '\\+')}`));
+});
+
+test('Dual-stack IPv6 parsing, allocation, config generation, and install script', () => {
+  const dualAddr = '10.7.0.1/24, fd42:42:42::1/64';
+
+  const v6Big = parseIpv6ToBigInt('FD42:0042:0042:0000:0000:0000:0000:0001');
+  assert.ok(v6Big !== null);
+  assert.equal(bigIntToIpv6(v6Big), 'fd42:42:42::1');
+  assert.equal(canonicalizeIpHost('FD42:0042:0042::0002/128'), 'fd42:42:42::2');
+
+  const ipv6Subnet = parseIpv6Subnet(dualAddr);
+  assert.ok(ipv6Subnet);
+  assert.equal(ipv6Subnet.gatewayIp, 'fd42:42:42::1');
+  assert.equal(ipv6Subnet.networkCidr, 'fd42:42:42::/64');
+  assert.equal(ipv6Subnet.exampleClientIp, 'fd42:42:42::2/128');
+  assert.equal(parseIpv6Subnet('10.7.0.1/24'), null);
+
+  const subnets = parseServerSubnets(dualAddr);
+  assert.equal(subnets.splitAllowedIps, '10.7.0.0/24, fd42:42:42::/64');
+  assert.equal(subnets.fullAllowedIps, '0.0.0.0/0, ::/0');
+
+  const peers = [
+    { name: 'u1', publicKey: 'k1', allowedIps: '10.7.0.2/32, fd42:42:42::2/128' },
+    { name: 'u2', publicKey: 'k2', allowedIps: '10.7.0.4/32, fd42:42:42::3/128' },
+  ];
+  assert.equal(getNextAvailableIpv6(peers, dualAddr), 'fd42:42:42::4/128');
+  assert.equal(getNextAvailableClientAddress(peers, dualAddr), '10.7.0.3/32, fd42:42:42::4/128');
+  assert.equal(getNextAvailableClientAddress(peers, '10.7.0.1/24'), '10.7.0.3/32');
+
+  // wg set command strips spaces around comma for dual-stack AllowedIPs
+  const addDualCmd = buildAddPeerCommand({
+    name: 'dual-user',
+    clientIp: '10.7.0.3/32, fd42:42:42::4/128',
+    usePresharedKey: false,
+  }, false);
+  assert.match(addDualCmd, /AllowedIPs = 10\.7\.0\.3\/32, fd42:42:42::4\/128/);
+  assert.match(addDualCmd, /allowed-ips '10\.7\.0\.3\/32,fd42:42:42::4\/128'/);
+
+  // Client config normalizes bare IPv4 + IPv6
+  const conf = generateClientConfigFile({
+    name: 'dual-user',
+    clientPrivateKey: 'PRIV=',
+    clientAddress: '10.7.0.3, fd42:42:42::4',
+    serverPublicKey: 'PUB=',
+    serverEndpoint: '1.2.3.4:51820',
+    allowedIps: subnets.fullAllowedIps,
+  });
+  assert.match(conf, /Address = 10\.7\.0\.3\/32, fd42:42:42::4\/128/);
+  assert.match(conf, /AllowedIPs = 0\.0\.0\.0\/0, ::\/0/);
+
+  // Install script enables IPv6 forwarding and ip6tables for dual-stack
+  const installDual = buildInstallWireguardScript({
+    publicIpOrDomain: '1.2.3.4',
+    serverAddress: dualAddr,
+  }, false);
+  assert.match(installDual, /net\.ipv6\.conf\.all\.forwarding=1/);
+  assert.match(installDual, /sysctl -w net\.ipv6\.conf\.all\.forwarding=1/);
+  assert.match(installDual, /ip6tables -A FORWARD -i wg0 -j ACCEPT/);
+});
+
+test('status check detects unconfigured server and permission-denied /etc/wireguard', () => {
+  const checkCmd = buildWireguardStatusCheckCommand(false);
+  assert.match(checkCmd, /command -v wg >/);
+  assert.match(checkCmd, /WG_QUICK=true/);
+  assert.match(checkCmd, /HAS_CONFIG=true/);
+  assert.match(checkCmd, /CONFIG_DENIED=true/);
+
+  const sudoCheckCmd = buildWireguardStatusCheckCommand(true, 'pass');
+  assert.match(sudoCheckCmd, /test -d \/etc\/wireguard && ! sudo test -r \/etc\/wireguard/);
+
+  const installedNoConfig = parseWireguardStatus(`
+---WG_CHECK_START---
+INSTALLED=true
+WG_QUICK=true
+HAS_CONFIG=false
+CONFIG_DENIED=false
+WG_DOWN
+---WG_CONF_START---
+---WG_CHECK_END---
+  `);
+  assert.equal(installedNoConfig.isInstalled, true);
+  assert.equal(installedNoConfig.hasConfig, false);
+  assert.equal(installedNoConfig.configAccessDenied, false);
+
+  const denied = parseWireguardStatus(`
+---WG_CHECK_START---
+INSTALLED=true
+WG_QUICK=true
+HAS_CONFIG=false
+CONFIG_DENIED=true
+WG_DOWN
+---WG_CONF_START---
+---WG_CHECK_END---
+  `);
+  assert.equal(denied.configAccessDenied, true);
+});
+
+test('install script skips reinstall when tools exist, supports pacman/zypper, and checks wg post-install', () => {
+  const script = buildInstallWireguardScript({
+    publicIpOrDomain: '1.2.3.4',
+    serverAddress: '10.99.0.1/24',
+  }, true, 'secret');
+
+  assert.match(script, /if ! command -v wg >\/dev\/null 2>&1 \|\| ! command -v wg-quick >\/dev\/null 2>&1; then/);
+  assert.match(script, /sudo env DEBIAN_FRONTEND=noninteractive apt-get install/);
+  assert.match(script, /command -v pacman/);
+  assert.match(script, /command -v zypper/);
+  assert.match(script, /ip -6 route show default/);
+  assert.match(script, /WG_INSTALL_FAILED: wg atau wg-quick belum tersedia/);
+  assert.match(script, /command -v systemctl/);
+});
+
+test('buildResolvePeerConfigCommand iterates all standard config paths without find swallowing errors', () => {
+  const cmd = buildResolvePeerConfigCommand('laptop-budi', true, 'secret');
+  assert.match(cmd, /for f in '\/root\/laptop-budi\.conf' '\/etc\/wireguard\/clients\/laptop-budi\.conf' '\/etc\/wireguard\/laptop-budi\.conf' \/home\/\*\/'laptop-budi\.conf'/);
+  assert.match(cmd, /&& break/);
+  assert.doesNotMatch(cmd, /find \/home/);
+  assert.throws(() => buildResolvePeerConfigCommand('../evil', false));
+});
+
+test('multi-interface helpers, client/server mode detection, and wg1 command builders', () => {
+  // Validator
+  assert.equal(isValidWgInterfaceName('wg0'), true);
+  assert.equal(isValidWgInterfaceName('wg1'), true);
+  assert.equal(isValidWgInterfaceName('wg-server'), true);
+  assert.equal(isValidWgInterfaceName('../wg0'), false);
+  assert.equal(isValidWgInterfaceName('-wg0'), false);
+  assert.equal(isValidWgInterfaceName('wg 0'), false);
+  assert.equal(isValidWgInterfaceName('a'.repeat(16)), false);
+
+  // Suggestions
+  assert.equal(suggestNextInterfaceName([]), 'wg0');
+  assert.equal(suggestNextInterfaceName(['wg0']), 'wg1');
+  assert.equal(suggestNextInterfaceName(['wg0', 'wg1', 'wg3']), 'wg2');
+  assert.equal(suggestUnusedSubnet('10.99.0.1/24'), '10.100.0.1/24');
+  assert.equal(suggestUnusedSubnet('10.7.0.1/24'), '10.99.0.1/24');
+
+  // Status check & parse with client-mode wg0 + availableInterfaces
+  const statusCmd = buildWireguardStatusCheckCommand(true, 'pass', 'wg1');
+  assert.match(statusCmd, /TARGET_IFACE=wg1/);
+  assert.match(statusCmd, /\/etc\/wireguard\/wg1\.conf/);
+  assert.match(statusCmd, /wg show wg1/);
+
+  const clientParsed = parseWireguardStatus(`
+---WG_CHECK_START---
+TARGET_IFACE=wg0
+INSTALLED=true
+WG_QUICK=true
+INTERFACES=wg1 wg0 wg-client
+HAS_CONFIG=true
+CONFIG_DENIED=false
+WG_DOWN
+---WG_CONF_START---
+[Interface]
+Address = 10.7.0.2/32
+PrivateKey = CLIENTPRIVKEY
+
+[Peer]
+PublicKey = REMOTEKEY123
+Endpoint = 1.2.3.4:51820
+AllowedIPs = 10.7.0.0/24
+---WG_CHECK_END---
+  `);
+  assert.equal(clientParsed.mode, 'client');
+  assert.deepEqual(clientParsed.availableInterfaces, ['wg0', 'wg1', 'wg-client']);
+
+  const serverParsed = parseWireguardStatus(`
+---WG_CHECK_START---
+TARGET_IFACE=wg1
+INSTALLED=true
+HAS_CONFIG=true
+WG_DOWN
+---WG_CONF_START---
+[Interface]
+Address = 10.99.0.1/24
+ListenPort = 51821
+PrivateKey = SRVPRIV
+---WG_CHECK_END---
+  `);
+  assert.equal(serverParsed.mode, 'server');
+  assert.equal(serverParsed.interfaceName, 'wg1');
+
+  // All builders respect interfaceName=wg1
+  const validPubKey = 'A'.repeat(43) + '=';
+  assert.match(
+    buildInstallWireguardScript({ interfaceName: 'wg1', publicIpOrDomain: '1.2.3.4', serverAddress: '10.99.0.1/24', listenPort: 51821 }, false),
+    /\/etc\/wireguard\/wg1\.conf/
+  );
+  assert.match(
+    buildAddPeerCommand({ interfaceName: 'wg1', name: 'laptop', clientIp: '10.99.0.2/32' }, false),
+    /wg set wg1 peer/
+  );
+  assert.match(
+    buildDeletePeerCommand(validPubKey, 'laptop', false, undefined, 'wg1'),
+    /\/etc\/wireguard\/wg1\.conf/
+  );
+  assert.match(
+    buildServiceControlCommand('restart', false, undefined, 'wg1'),
+    /wg-quick@wg1/
+  );
+  const uninstallWg1 = buildUninstallWireguardScript(false, undefined, 'wg1');
+  assert.match(uninstallWg1, /rm -f \/etc\/wireguard\/wg1\.conf/);
+  assert.match(uninstallWg1, /find \/etc\/wireguard -maxdepth 1 -type f -name '\*\.conf'/);
+  assert.match(buildWireguardLogsCommand(50, false, undefined, 'wg1'), /wg-quick@wg1/);
+  assert.match(buildPeerLogsCommand(validPubKey, false, undefined, 51821, 'wg1'), /wg show wg1/);
+  assert.match(buildWireguardLiveStreamCommand(false, undefined, 'wg1'), /wg-quick@wg1/);
+  assert.match(buildPeerLiveStreamCommand(validPubKey, false, undefined, 'wg1'), /wg show wg1/);
+
+  // Reject invalid interface names
+  assert.throws(() => buildWireguardStatusCheckCommand(false, undefined, '../evil'));
+  assert.throws(() => buildInstallWireguardScript({ interfaceName: 'wg;rm', publicIpOrDomain: '1.2.3.4' }, false));
 });

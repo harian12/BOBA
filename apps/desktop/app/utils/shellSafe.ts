@@ -147,6 +147,11 @@ export function isValidWgPublicKey(value: string): boolean {
   return /^[A-Za-z0-9+/]{42,43}={0,2}$/.test(v) && v.length === 44;
 }
 
+export function isValidWgInterfaceName(value: string): boolean {
+  const v = value.trim();
+  return /^[a-zA-Z0-9][a-zA-Z0-9_\-]{0,14}$/.test(v);
+}
+
 export function isValidWgCidr(value: string): boolean {
   const parts = value.split(',').map((s) => s.trim()).filter(Boolean);
   if (parts.length === 0) return false;
