@@ -484,7 +484,7 @@ export function buildWireguardStatusCheckCommand(
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   const sudoAuth = auth || (useSudo ? 'sudo -v 2>/dev/null || true' : '');
   const confPath = `/etc/wireguard/${iface}.conf`;
-  const listInterfaces = `((${sudo}wg show interfaces 2>/dev/null || true ; ${sudo}find /etc/wireguard -maxdepth 1 -type f -name '*.conf' 2>/dev/null | sed 's|.*/||; s|\\.conf$||' || true) | tr ' ' '\\n' | grep -E '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$' | sort -u | tr '\\n' ' ')`;
+  const listInterfaces = `{ ${sudo}wg show interfaces 2>/dev/null || true ; ${sudo}find /etc/wireguard -maxdepth 1 -type f -name '*.conf' 2>/dev/null | sed 's|.*/||; s|\\.conf$||' || true ; } | tr ' ' '\\n' | grep -E '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$' | sort -u | tr '\\n' ' '`;
 
   return [
     sudoAuth,
@@ -1455,23 +1455,80 @@ ${sudo}awk -v key=${quotedKey} '
     in_peer = 0
     match_key = 0
   }
+  function flush_disabled(    n, i, line, trimmed, pk) {
+    n = split(dblock, arr, "\\n")
+    pk = ""
+    for (i = 1; i <= n; i++) {
+      if (i == n && arr[i] == "") continue
+      line = arr[i]
+      sub(/^[ \t]*#[ \t]?/, "", line)
+      trimmed = line; sub(/^[ \t]+/, "", trimmed); sub(/[ \t\r]+$/, "", trimmed)
+      if (trimmed ~ /^PublicKey[ \t]*=/) {
+        val = trimmed; sub(/^PublicKey[ \t]*=[ \t]*/, "", val); sub(/[ \t]+$/, "", val)
+        if (val == key) pk = val
+      }
+    }
+    if (pk == key) {
+      pending_comments = ""
+    } else {
+      if (pending_comments != "") printf "%s", pending_comments
+      printf "# WG_DISABLED_BEGIN\\n%s# WG_DISABLED_END\\n", dblock
+      pending_comments = ""
+    }
+    dblock = ""
+    in_disabled = 0
+  }
   {
     trimmed = $0
     sub(/^[ \t]+/, "", trimmed)
     sub(/[ \t\r]+$/, "", trimmed)
-    if (trimmed ~ /^\[Peer\]$/) {
-      flush_block()
-      in_peer = 1
-      block = $0 "\\n"
+    if (trimmed == "# WG_DISABLED_BEGIN") {
+      if (in_peer) {
+        flush_block()
+        pending_comments = next_comments
+        next_comments = ""
+      }
+      in_disabled = 1
+      dblock = ""
       next
     }
-    if (trimmed ~ /^\[Interface\]$/) {
-      flush_block()
-      in_peer = 0
+    if (trimmed == "# WG_DISABLED_END" && in_disabled) {
+      flush_disabled()
+      next
+    }
+    if (in_disabled) {
+      dblock = dblock $0 "\\n"
+      next
+    }
+    if (trimmed ~ /^\\[Peer\\]$/) {
+      if (in_peer) {
+        flush_block()
+        pending_comments = next_comments
+        next_comments = ""
+      }
+      in_peer = 1
       block = $0 "\\n"
+      match_key = 0
+      next
+    }
+    if (trimmed ~ /^\\[Interface\\]$/) {
+      if (in_peer) {
+        flush_block()
+        if (next_comments != "") { printf "%s", next_comments; next_comments = "" }
+      }
+      if (pending_comments != "") { printf "%s", pending_comments; pending_comments = "" }
+      print
       next
     }
     if (in_peer) {
+      if (trimmed ~ /^#/ || trimmed == "") {
+        next_comments = next_comments $0 "\\n"
+        next
+      }
+      if (next_comments != "") {
+        block = block next_comments
+        next_comments = ""
+      }
       block = block $0 "\\n"
       if (trimmed ~ /^PublicKey[ \t]*=/) {
         val = trimmed
@@ -1491,7 +1548,15 @@ ${sudo}awk -v key=${quotedKey} '
     }
     print
   }
-  END { flush_block() }
+  END {
+    if (in_disabled) {
+      flush_disabled()
+    } else if (in_peer) {
+      flush_block()
+      if (next_comments != "") printf "%s", next_comments
+    }
+    if (pending_comments != "") printf "%s", pending_comments
+  }
 ' ${confPath} | ${sudo}sh -c 'umask 077; cat > "$1"' _ "$TMP_CONF"
 
 # Safety guard: only overwrite config if temp file still contains [Interface]
@@ -1745,6 +1810,10 @@ ${sudo}awk -v key=${qKey} '
     } else {
       printf "%s", block
     }
+    if (next_comments != "") {
+      printf "%s", next_comments
+      next_comments = ""
+    }
     block = ""
     in_peer = 0
     match_key = 0
@@ -1776,6 +1845,14 @@ ${sudo}awk -v key=${qKey} '
       next
     }
     if (in_peer) {
+      if (trimmed ~ /^#/ || trimmed == "") {
+        next_comments = next_comments $0 "\\n"
+        next
+      }
+      if (next_comments != "") {
+        block = block next_comments
+        next_comments = ""
+      }
       block = block $0 "\\n"
       if (trimmed ~ /^PublicKey[ \t]*=/) {
         val = trimmed
@@ -2317,7 +2394,7 @@ umask 077
 ${authLine}if ! ${sudo}test -f ${qPath}; then echo "WG_RESTORE_ERROR: file backup tidak ditemukan" >&2; exit 1; fi
 ${sudo}tar -tzf ${qPath} >/dev/null
 if ${sudo}tar -tzf ${qPath} | grep -Eq '(^/|\\.\\./|\\.\\.$)'; then echo "WG_RESTORE_ERROR: arsip tidak aman" >&2; exit 1; fi
-if ${sudo}tar -tzf ${qPath} | grep -qv '^wireguard'; then echo "WG_RESTORE_ERROR: arsip bukan backup /etc/wireguard" >&2; exit 1; fi
+if ${sudo}tar -tzf ${qPath} | grep -qvE '^wireguard(/|$)'; then echo "WG_RESTORE_ERROR: arsip bukan backup /etc/wireguard" >&2; exit 1; fi
 ${sudo}mkdir -p /etc/wireguard/backups
 ${sudo}tar -czf "/etc/wireguard/backups/wg-pre-restore-$(date +'%Y%m%d-%H%M%S').tar.gz" --exclude='wireguard/backups' -C /etc wireguard 2>/dev/null || true
 ${sudo}tar -xzf ${qPath} -C /etc
@@ -2358,7 +2435,7 @@ ${cleanB64}
 B64_EOF
 tar -tzf "$TMP_ARC" >/dev/null
 if tar -tzf "$TMP_ARC" | grep -Eq '(^/|\\.\\./|\\.\\.$)'; then echo "WG_RESTORE_ERROR: arsip tidak aman" >&2; exit 1; fi
-if tar -tzf "$TMP_ARC" | grep -qv '^wireguard'; then echo "WG_RESTORE_ERROR: arsip bukan backup /etc/wireguard" >&2; exit 1; fi
+if tar -tzf "$TMP_ARC" | grep -qvE '^wireguard(/|$)'; then echo "WG_RESTORE_ERROR: arsip bukan backup /etc/wireguard" >&2; exit 1; fi
 ${sudo}mkdir -p /etc/wireguard/backups
 ${sudo}tar -czf "/etc/wireguard/backups/wg-pre-restore-$(date +'%Y%m%d-%H%M%S').tar.gz" --exclude='wireguard/backups' -C /etc wireguard 2>/dev/null || true
 ${sudo}tar -xzf "$TMP_ARC" -C /etc

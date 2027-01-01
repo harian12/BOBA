@@ -106,6 +106,21 @@
             </select>
           </div>
 
+          <!-- Guide Toggle Button -->
+          <button
+            @click="isGuideOpen = !isGuideOpen"
+            :class="[
+              'px-2.5 py-1.5 border rounded-lg text-xs transition flex items-center space-x-1.5 cursor-pointer',
+              isGuideOpen
+                ? 'bg-blue-600/20 border-blue-500/60 text-blue-300'
+                : 'bg-[#1e2333] hover:bg-[#282f45] border-[#2e374d] text-slate-300'
+            ]"
+            title="Panduan penggunaan WireGuard untuk pemula"
+          >
+            <Icon icon="lucide:book-open" class="w-3.5 h-3.5" />
+            <span class="hidden sm:inline">Panduan</span>
+          </button>
+
           <!-- Refresh Button -->
           <button
             @click="refreshStatus()"
@@ -143,6 +158,78 @@
             <span>{{ alertMessage.text }}</span>
           </div>
           <button @click="alertMessage = null" class="text-slate-400 hover:text-white">✕</button>
+        </div>
+
+        <!-- Collapsible Beginner Usage Guide -->
+        <div
+          v-if="isGuideOpen"
+          class="bg-[#141824] border border-blue-500/30 rounded-xl p-4 text-xs space-y-3"
+        >
+          <div class="flex items-start justify-between gap-2 border-b border-[#262c3d] pb-2.5">
+            <div class="flex items-center space-x-2">
+              <div class="p-1.5 rounded-lg bg-blue-950/60 border border-blue-600/40 text-blue-400">
+                <Icon icon="lucide:help-circle" class="w-4 h-4" />
+              </div>
+              <div>
+                <h3 class="text-xs font-bold text-slate-100">Panduan Singkat Penggunaan WireGuard</h3>
+                <p class="text-[11px] text-slate-400">Penjelasan sederhana agar mudah dipahami tanpa perlu menghafal perintah Linux.</p>
+              </div>
+            </div>
+            <button
+              @click="isGuideOpen = false"
+              class="text-slate-400 hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-800 transition cursor-pointer"
+              title="Tutup panduan"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] text-slate-300 leading-relaxed">
+            <div class="bg-[#0d1017] border border-[#262c3d] rounded-lg p-3 space-y-1.5">
+              <p class="font-semibold text-blue-300">1. Langkah Awal (Menambah Perangkat)</p>
+              <ol class="list-decimal list-inside space-y-1 text-slate-400">
+                <li>Pastikan status di atas bertuliskan <span class="text-emerald-300 font-semibold">Aktif</span>. Jika <span class="text-amber-300 font-semibold">Berhenti</span>, klik tombol <strong>Start</strong>.</li>
+                <li>Klik <strong>Tambah User Baru</strong>, lalu isi nama perangkat (misal: <code class="font-mono text-slate-300">hp-budi</code> atau <code class="font-mono text-slate-300">laptop-kerja</code>).</li>
+                <li>Biarkan <strong>IP Client</strong> terisi otomatis supaya tidak bentrok dengan perangkat lain.</li>
+                <li>Setelah tersimpan, klik <strong>Download .conf</strong> (untuk laptop/PC) atau <strong>Scan QR Code</strong> di aplikasi resmi WireGuard (untuk HP Android/iOS).</li>
+              </ol>
+            </div>
+
+            <div class="bg-[#0d1017] border border-[#262c3d] rounded-lg p-3 space-y-1.5">
+              <p class="font-semibold text-blue-300">2. Memilih Mode Rute (Split vs Full Tunnel)</p>
+              <ul class="space-y-1 text-slate-400">
+                <li><strong class="text-slate-200">Split Tunnel (Disarankan):</strong> Hanya koneksi ke jaringan VPN/server yang lewat terowongan. Internet harian tetap cepat &amp; tidak membebani server.</li>
+                <li><strong class="text-slate-200">Full Tunnel:</strong> Seluruh trafik internet perangkat diarahkan lewat IP server VPN. Cocok saat memakai WiFi publik.</li>
+                <li><strong class="text-slate-200">Custom AllowedIPs:</strong> Untuk kebutuhan lanjutan (menentukan daftar IP/subnet tertentu secara manual).</li>
+              </ul>
+            </div>
+
+            <div class="bg-[#0d1017] border border-[#262c3d] rounded-lg p-3 space-y-1.5">
+              <p class="font-semibold text-emerald-300">3. Arti Tombol di Kartu Server</p>
+              <ul class="space-y-1 text-slate-400">
+                <li><strong class="text-slate-200">Start / Stop / Restart:</strong> Menyalakan, mematikan, atau memuat ulang layanan VPN.</li>
+                <li><strong class="text-slate-200">Optimasi:</strong> Menyesuaikan buffer UDP, MTU, TCP MSS clamping, dan BBR agar koneksi stabil dan tidak mudah putus.</li>
+                <li><strong class="text-slate-200">Diagnostik:</strong> Mengecek apakah IP forwarding, firewall port UDP, NAT, dan MTU di server sudah sehat.</li>
+                <li><strong class="text-slate-200">Backup:</strong> Menyimpan atau mengembalikan salinan folder <code class="font-mono text-slate-300">/etc/wireguard</code> (bisa juga diunduh ke komputer).</li>
+              </ul>
+            </div>
+
+            <div class="bg-[#0d1017] border border-[#262c3d] rounded-lg p-3 space-y-1.5">
+              <p class="font-semibold text-violet-300">4. Arti Tombol di Tiap User / Peer</p>
+              <ul class="space-y-1 text-slate-400">
+                <li><strong class="text-slate-200">Edit:</strong> Mengganti nama atau IP/AllowedIPs user tanpa menghapusnya.</li>
+                <li><strong class="text-slate-200">Pause / Play:</strong> Memutus akses user sementara (muncul label <span class="text-amber-300">Nonaktif</span>) tanpa menghapus konfigurasi.</li>
+                <li><strong class="text-slate-200">Rotate Key:</strong> Mengganti kunci keamanan jika perangkat hilang/bocor. Config lama akan berhenti bekerja dan wajib di-scan ulang.</li>
+                <li><strong class="text-slate-200">Multi-Interface:</strong> Jika interface ditandai <span class="text-violet-300">Client</span>, klik <strong>Interface Server Baru</strong> untuk membuat VPN server terpisah tanpa mengganggu koneksi lama.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-400 pt-1 border-t border-[#262c3d]">
+            <span><strong class="text-slate-200">Tips MTU:</strong> <code class="font-mono">1380</code> direkomendasikan untuk koneksi PPPoE, 4G/5G, atau WiFi rumah.</span>
+            <span><strong class="text-slate-200">Keepalive:</strong> <code class="font-mono">25</code> detik menjaga koneksi tetap hidup di balik router/NAT.</span>
+            <span><strong class="text-slate-200">Akses Sudo:</strong> Centang <code class="font-mono">sudo</code> hanya jika Anda login bukan sebagai <code class="font-mono">root</code>.</span>
+          </div>
         </div>
 
         <!-- Permission Denied Banner when /etc/wireguard requires sudo -->
@@ -1744,6 +1831,7 @@ const useSudo = ref(props.initialUseSudo ?? (props.sessionConfig?.username !== '
 const sudoPassword = ref(props.sessionConfig?.password || '');
 
 // Status & UI State
+const isGuideOpen = ref(false);
 const isLoading = ref(false);
 const isActionLoading = ref(false);
 const isInstalling = ref(false);

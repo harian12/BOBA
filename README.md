@@ -127,19 +127,24 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
 - **Analisa Log dengan AI**: Baris log yang mencurigakan dikirim ke AI Copilot untuk dianalisa, termasuk jumlah error dan warning pada log tersebut.
 - **Batas Keamanan Stream**: Maksimal 3 live stream aktif, dan setiap stream memakai channel SSH khusus yang tidak di-*detach*, sehingga otomatis berhenti saat jendela ditutup dan tidak meninggalkan proses `tail` yatim di server.
 
-### 9. WireGuard VPN Manager (v0.2.25)
-- **Instalasi Otomatis WireGuard Server**: Pemasangan paket kernel Linux WireGuard, aktivasi IP forwarding (`net.ipv4.ip_forward=1`), konfigurasi NAT iptables, pembukaan port firewall UDP 51820, dan aktivasi systemd service `wg-quick@wg0`.
-- **Manajemen User / Peer VPN**:
-  - Penambahan user/client baru dengan kalkulasi otomatis IP subnet yang belum terpakai (`10.99.0.x/32`).
-  - Pembuatan pasangan kunci Curve25519 otomatis di server.
-  - Pilihan mode rute trafik: Split Tunnel (`10.99.0.0/24`) atau Full Tunnel (`0.0.0.0/0`).
-  - Pencabutan dan penghapusan peer secara aman dari antarmuka runtime dan file konfigurasi.
-- **Generator & Unduhan Konfigurasi Klien (.conf)**: Pratinjau langsung isi konfigurasi client dalam antarmuka, tombol salin ke clipboard, dan pengunduhan file `.conf` untuk langsung diimpor ke aplikasi WireGuard Windows, macOS, Android, atau iOS.
-- **Inspeksi Status & Statistik Real-Time**: Pemantauan endpoint asal, waktu handshake terakhir, status online/idle, serta akumulasi kuota data transfer (Rx/Tx).
-- **Live Stream Log Real-Time**:
-  - Live streaming log service via `journalctl -fu wg-quick@wg0`.
-  - Live streaming kernel event handshake/packet per-user via `dmesg -w` dengan dukungan aktivasi dynamic debug (`module wireguard +p`).
-  - Opsi membuka live tail langsung di terminal utama.
+### 9. WireGuard VPN Manager (v0.2.25, diperluas di v0.2.76–v0.2.77)
+- **Instalasi & Konfigurasi Otomatis WireGuard Server**: Pemasangan paket WireGuard (`apt`/`dnf`/`yum`/`pacman`/`zypper`/`apk`), aktivasi IP forwarding (`net.ipv4.ip_forward=1`, dan IPv6 jika dual-stack), konfigurasi NAT iptables, pembukaan port firewall UDP, serta aktivasi service `wg-quick@<interface>`.
+- **Dukungan Multi-Interface & Deteksi Mode Client/Server**: Mendeteksi interface yang ada di server (`wg0`, `wg1`, dst.) dan menandai apakah interface bersifat **Server** atau **Client**. Jika server sudah terhubung sebagai client ke VPN lain, pengguna dapat membuat **Interface Server Baru** dengan subnet & port UDP berbeda tanpa mengganggu koneksi lama.
+- **Panduan Penggunaan Pemula di UI**: Tombol **Panduan** di header membuka panduan ringkas berbahasa Indonesia yang menjelaskan cara menambah perangkat, perbedaan Split vs Full Tunnel, fungsi tombol server/peer, rekomendasi MTU/Keepalive, dan penggunaan `sudo`.
+- **Manajemen User / Peer Lengkap**:
+  - Penambahan user/client baru dengan kalkulasi otomatis IP subnet IPv4/IPv6 yang belum terpakai (termasuk PresharedKey/PSK opsional).
+  - Pilihan mode rute trafik: **Split Tunnel**, **Full Tunnel**, atau **Custom AllowedIPs (CIDR)**.
+  - **Edit** nama/AllowedIPs peer secara langsung, **Pause/Resume** peer tanpa menghapus (`# WG_DISABLED_BEGIN` / `# WG_DISABLED_END`), **Rotate Key** (membuat ulang keypair & QR Code/config), serta **Hapus** peer (termasuk peer yang sedang nonaktif).
+- **Generator Config (.conf) & QR Code**: Pratinjau isi konfigurasi client, tombol salin ke clipboard, unduhan file `.conf`, serta tampilan QR Code untuk impor langsung di aplikasi WireGuard Windows, macOS, Android, atau iOS.
+- **Optimasi Kestabilan Jaringan & Isolasi Client**:
+  - Pengaturan **MTU** (`1280`–`1500`, default preset `1380`) dan **PersistentKeepalive** (`0`–`65535`, default `25` detik).
+  - Tuning kernel sysctl (buffer UDP 25 MB, `tcp_mtu_probing=1`, loose `rp_filter=2`, serta BBR+`fq` otomatis jika didukung kernel) dan aturan `TCPMSS --clamp-mss-to-pmtu` idempoten. *(Catatan: pada server yang sudah terpasang sebelumnya, aturan `TCPMSS` lewat tombol **Optimasi** berlaku langsung tetapi tidak otomatis disuntikkan ke blok `PostUp` lama.)*
+  - Opsi **Isolasi antar client** (`FORWARD -i <iface> -o <iface> -j DROP`) untuk memblokir komunikasi langsung antar peer.
+- **Diagnostik Koneksi (Health Check)**: Memeriksa IPv4/IPv6 forwarding, socket UDP listen, status port firewall (UFW/firewalld), NAT MASQUERADE, aturan FORWARD, TCPMSS, MTU aktif, TCP congestion control, `rmem_max`, `tcp_mtu_probing`, dan status isolasi client.
+- **Backup & Restore**: Membuat snapshot `.tar.gz` di `/etc/wireguard/backups`, mengunduh backup ke komputer lokal, menghapus snapshot, serta melakukan restore (dari server maupun unggahan lokal) lengkap dengan validasi path arsip dan snapshot pengaman otomatis sebelum restore.
+- **Monitoring, Sparkline & Live Stream Log**:
+  - Pemantauan endpoint, handshake terakhir, status online/idle/nonaktif, akumulasi transfer Rx/Tx, pilihan **Auto-Refresh** (Off / 5d / 10d), dan grafik sparkline trafik Rx/Tx.
+  - Live streaming log service (`journalctl -fu wg-quick@<interface>`) dan aktivitas handshake/packet per peer dengan opsi aktivasi dynamic debug.
 
 ### 10. Direct Database Migration (Server A → Server B) (v0.2.63)
 - **Streaming Memori Langsung Tanpa File Dump Sementara**: Memigrasikan database antar koneksi same-engine (**MySQL/MariaDB**, **PostgreSQL**, dan **SQLite**) secara langsung dari server sumber ke server target melalui bounded channel di memori.
@@ -157,6 +162,10 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
 - **Mode Resmi Agent Client Protocol (`agy acp --stdio`)**: Terhubung langsung ke runtime resmi Antigravity menggunakan protokol ACP standar per thread chat (tanpa proxy HTTP/OpenAI-compatible dan tanpa loop tool eksternal).
 - **Pembatasan Keamanan Lokal & MCP Server BOBA (v0.2.74)**: Sesi ACP dijalankan di direktori kerja sandbox terisolasi (`boba-antigravity-acp`) dengan kapabilitas `fs` dan `terminal` dinonaktifkan serta setiap izin aksi lokal laptop ditolak otomatis (`cancelled`). Tool server remote/database BOBA (`get_system_metrics`, `exec_command`, `read_file`, `list_dir`, `inspect_service`, `run_security_audit`, `check_auth_failures`, `db_*`, dll.) diekspos lewat server MCP HTTP loopback (`127.0.0.1:0` dengan Bearer token acak) sehingga `agy` dapat menganalisis data server aktual secara langsung sambil tetap melewati guard `Plan/Build`, `Confirm/Auto`, dan kebijakan keamanan BOBA.
 - **Pembatalan & Manajemen Sesi**: Mendukung pembatalan stream (`session/cancel`) termasuk pembatalan sebelum prompt dikirim, penutupan sesi otomatis saat thread dihapus/dibersihkan, penutupan sesi ephemeral di background setelah respon selesai, serta batas cache LRU 20 sesi thread aktif.
+
+### 12. Tampilkan Password SSH dengan Verifikasi Vault (v0.2.76)
+- **Proteksi Reveal Password di Edit Sesi**: Pada modal tambah/edit sesi SSH (`NewSessionModal.vue`), field password dilengkapi tombol lihat/sembunyikan. Saat mengedit sesi yang sudah memiliki password tersimpan, aplikasi meminta verifikasi **Master Password Vault** terlebih dahulu (`Verifikasi Vault`) sebelum menampilkan password asli atau menyalinnya ke clipboard.
+- **Otomatis Disembunyikan Kembali**: Password otomatis kembali tersembunyi saat modal ditutup atau dibuka ulang.
 
 ---
 

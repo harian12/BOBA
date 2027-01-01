@@ -734,6 +734,20 @@ PrivateKey = SRVPRIV
   // Reject invalid interface names
   assert.throws(() => buildWireguardStatusCheckCommand(false, undefined, '../evil'));
   assert.throws(() => buildInstallWireguardScript({ interfaceName: 'wg;rm', publicIpOrDomain: '1.2.3.4' }, false));
+
+  // Regression guard: avoid `$(` followed immediately by `((`, which POSIX shells parse as arithmetic `$((`
+  assert.ok(!buildWireguardStatusCheckCommand(false, undefined, 'wg0').includes('$(('));
+  assert.ok(!buildWireguardStatusCheckCommand(true, 'pass', 'wg0').includes('$(('));
+
+  // Regression guard: awk section matchers must keep escaped brackets and delete supports disabled blocks
+  const delCmd = buildDeletePeerCommand('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 'laptop', false, undefined, 'wg0');
+  assert.match(delCmd, /\^\\\[Peer\\\]\$/);
+  assert.match(delCmd, /\^\\\[Interface\\\]\$/);
+  assert.match(delCmd, /# WG_DISABLED_BEGIN/);
+
+  // Regression guard: backup restore rejects non-wireguard prefix directories (e.g. wireguard-evil/)
+  const restoreCmd = buildRestoreBackupCommand('wg-backup.tar.gz', false, undefined, 'wg0');
+  assert.match(restoreCmd, /\^wireguard\(\/\|\$\)/);
 });
 
 test('MTU, PersistentKeepalive, and network stability optimization scripts', () => {
