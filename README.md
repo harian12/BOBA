@@ -167,6 +167,15 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
 - **Proteksi Reveal Password di Edit Sesi**: Pada modal tambah/edit sesi SSH (`NewSessionModal.vue`), field password dilengkapi tombol lihat/sembunyikan. Saat mengedit sesi yang sudah memiliki password tersimpan, aplikasi meminta verifikasi **Master Password Vault** terlebih dahulu (`Verifikasi Vault`) sebelum menampilkan password asli atau menyalinnya ke clipboard.
 - **Otomatis Disembunyikan Kembali**: Password otomatis kembali tersembunyi saat modal ditutup atau dibuka ulang.
 
+### 13. Fail2ban Manager (v0.2.78)
+- **Modal Khusus di Menu Security & Context Menu Terminal**: Dapat diakses dari dropdown **Security -> Fail2ban Manager** atau klik kanan di terminal SSH (`Fail2banManagerModal.vue`). Mendukung mode `sudo` + password dan **Auto-Refresh** (Off / 5 detik / 10 detik).
+- **Instalasi & Kontrol Service Lintas Distro**: Deteksi otomatis status instalasi, versi, backend log (`systemd` vs `auto`), pilihan `banaction` (`ufw`, `iptables-nft`, `iptables-multiport`, `nftables-multiport`, `firewallcmd-*`), installer 1-klik (`apt`, `dnf`/`yum`, `apk`, `pacman`), serta kontrol `Start`, `Stop`, `Restart`, `Reload`, dan `Uji Config` (`fail2ban-client -t`).
+- **Penyimpanan Hybrid Drop-in Aman & Rollback Otomatis**: Pengaturan `[DEFAULT]` ditulis ke `/etc/fail2ban/jail.local` sambil mempertahankan jail manual di bawahnya, sedangkan jail dari UI ditulis ke `/etc/fail2ban/jail.d/99-boba-<jail>.local`. Setiap penulisan file dikirim lewat base64, diuji dengan `fail2ban-client -t`, dan otomatis di-rollback jika invalid.
+- **Katalog 20 Preset Jail & Builder Custom**: Mencakup **SSH & Sistem** (`sshd`, `recidive`), **Web Server** (`nginx-http-auth`, `nginx-botsearch`, `nginx-limit-req`, `nginx-bad-request`, `nginx-forbidden`, `apache-auth`, `apache-badbots`, `apache-noscript`, `apache-overflows`, `apache-nohome`, `apache-botsearch`), **Database** (`mysqld-auth`, `postgresql`), **Mail** (`postfix`, `postfix-sasl`, `dovecot`), dan **FTP** (`vsftpd`, `proftpd`), lengkap dengan deteksi filter/logpath di server dan template filter untuk preset yang belum tersedia bawaan distro.
+- **Manajemen Banned IPs & Proteksi Anti-Lockout**: Daftar IP ter-ban lintas jail, ban manual, unban 1-klik, unban semua per jail/global, tombol whitelist ke `ignoreip`, serta deteksi IP koneksi SSH saat ini (`$SSH_CLIENT`) dengan tombol 1-klik **Whitelist IP Saya**.
+- **Editor Custom Filter (`filter.d`), Raw Config, Log & Backup**: Editor file `.conf`/`.local` lengkap dengan **Uji Regex Live** (`fail2ban-regex`), editor **Raw Config** untuk `jail.local` dan `jail.d/*`, viewer log Fail2ban, serta backup/restore `tar.gz` (`/var/backups/boba-fail2ban`) dengan path guard ketat.
+- **Panduan Penggunaan Pemula**: Tombol **Panduan** di header membuka panduan berbahasa Indonesia berisi alur kerja Fail2ban, langkah aman anti-lockout, arti parameter (`bantime`, `findtime`, `maxretry`, `ignoreip`, `backend`, `banaction`), rekomendasi preset awal, serta tips uji regex dan troubleshooting.
+
 ---
 
 ## Arsitektur & Teknologi
