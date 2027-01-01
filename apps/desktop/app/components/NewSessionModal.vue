@@ -86,13 +86,38 @@
               </label>
             </div>
 
-            <div v-if="form.auth_type === 'password'">
-              <input
-                v-model="form.password"
-                type="password"
-                placeholder="Enter SSH password"
-                class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent rounded-lg px-3 py-1.5 text-sm text-slate-100 focus:outline-none"
-              />
+            <div v-if="form.auth_type === 'password'" class="space-y-1.5">
+              <div class="relative flex items-center">
+                <input
+                  v-model="form.password"
+                  :type="passwordRevealed ? 'text' : 'password'"
+                  placeholder="Enter SSH password"
+                  class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent rounded-lg pl-3 pr-20 py-1.5 text-sm text-slate-100 focus:outline-none font-mono"
+                />
+                <div class="absolute right-1.5 flex items-center space-x-1">
+                  <button
+                    v-if="passwordRevealed && form.password"
+                    type="button"
+                    @click="copySshPassword"
+                    class="p-1 text-slate-400 hover:text-emerald-400 rounded transition cursor-pointer"
+                    title="Salin password SSH"
+                  >
+                    <Icon icon="lucide:copy" class="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    @click="handleTogglePasswordVisibility"
+                    class="p-1 text-slate-400 hover:text-slate-200 rounded transition cursor-pointer"
+                    :title="passwordRevealed ? 'Sembunyikan password' : (requiresVaultVerifyToReveal ? 'Verifikasi Master Password / PIN Vault untuk menampilkan' : 'Tampilkan password')"
+                  >
+                    <Icon :icon="passwordRevealed ? 'lucide:eye-off' : 'lucide:eye'" class="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <p v-if="requiresVaultVerifyToReveal && !passwordRevealed" class="text-[10px] text-slate-500 flex items-center space-x-1">
+                <Icon icon="lucide:lock" class="w-3 h-3 text-slate-500" />
+                <span>Klik ikon mata untuk verifikasi Master Password / PIN Vault sebelum menampilkan password.</span>
+              </p>
             </div>
 
             <div v-else class="space-y-3 bg-boba-950/40 p-3 rounded-lg border border-boba-800">
@@ -252,11 +277,73 @@
         </button>
       </div>
     </div>
+
+    <!-- Vault Verification Overlay for Revealing SSH Password -->
+    <div
+      v-if="isVerifyModalOpen"
+      class="fixed inset-0 bg-boba-950/85 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+      @click.self="closeVerifyModal"
+    >
+      <form
+        class="bg-boba-900 border border-boba-700 rounded-xl max-w-sm w-full p-5 shadow-2xl space-y-4"
+        @submit.prevent="submitVaultVerify"
+      >
+        <div class="flex items-center justify-between border-b border-boba-800 pb-2.5">
+          <div class="flex items-center space-x-2">
+            <Icon icon="lucide:shield-check" class="w-4 h-4 text-boba-accent" />
+            <h4 class="text-sm font-bold text-slate-100">Verifikasi Vault</h4>
+          </div>
+          <button type="button" @click="closeVerifyModal" class="text-slate-400 hover:text-slate-200 text-xs">✕</button>
+        </div>
+
+        <p class="text-xs text-slate-400">
+          Masukkan Master Password / PIN Vault Anda untuk menampilkan password SSH sesi <span class="text-slate-200 font-semibold">{{ form.name || form.host }}</span>.
+        </p>
+
+        <div>
+          <label class="block text-[11px] font-semibold text-slate-300 mb-1">Master Password / PIN Vault</label>
+          <input
+            ref="verifyInputRef"
+            v-model="verifyPinInput"
+            type="password"
+            placeholder="Ketik Master Password / PIN Vault..."
+            autocomplete="current-password"
+            class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent rounded-lg px-3 py-1.5 text-sm text-slate-100 focus:outline-none"
+            @keydown.escape.stop.prevent="closeVerifyModal"
+          />
+        </div>
+
+        <div
+          v-if="verifyError"
+          class="text-xs text-rose-400 bg-rose-950/40 border border-rose-900/50 rounded-lg px-2.5 py-2 flex items-center space-x-1.5"
+        >
+          <Icon icon="lucide:alert-circle" class="w-3.5 h-3.5 shrink-0" />
+          <span>{{ verifyError }}</span>
+        </div>
+
+        <div class="flex justify-end space-x-2 pt-2 border-t border-boba-800">
+          <button
+            type="button"
+            @click="closeVerifyModal"
+            class="px-3 py-1.5 border border-boba-700 hover:bg-boba-800 rounded-lg text-xs text-slate-300 transition cursor-pointer"
+          >
+            Batal
+          </button>
+          <button
+            type="submit"
+            class="px-3.5 py-1.5 bg-boba-accent hover:bg-boba-accent-hover text-white rounded-lg text-xs font-semibold transition cursor-pointer flex items-center space-x-1.5"
+          >
+            <Icon icon="lucide:eye" class="w-3.5 h-3.5" />
+            <span>Tampilkan Password</span>
+          </button>
+        </div>
+      </form>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue';
+import { ref, watch, computed, nextTick } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useVaultStore } from '../stores/vaultStore.js';
 import { useDialogStore } from '../stores/dialogStore.js';
@@ -274,6 +361,15 @@ const dialogStore = useDialogStore();
 
 const activeTab = ref<'general' | 'commands'>('general');
 const isEditing = computed(() => !!props.sessionToEdit);
+const requiresVaultVerifyToReveal = computed(
+  () => isEditing.value && Boolean(props.sessionToEdit?.password)
+);
+
+const passwordRevealed = ref(false);
+const isVerifyModalOpen = ref(false);
+const verifyPinInput = ref('');
+const verifyError = ref('');
+const verifyInputRef = ref<HTMLInputElement | null>(null);
 
 const rawKeyInput = ref('');
 const keyPassphrase = ref('');
@@ -297,6 +393,10 @@ const form = ref<SshSessionConfig>({
 watch(
   () => props.isOpen,
   (val) => {
+    passwordRevealed.value = false;
+    isVerifyModalOpen.value = false;
+    verifyPinInput.value = '';
+    verifyError.value = '';
     if (val) {
       activeTab.value = 'general';
       if (props.sessionToEdit) {
@@ -340,6 +440,58 @@ watch(
   },
   { immediate: true }
 );
+
+function handleTogglePasswordVisibility() {
+  if (passwordRevealed.value) {
+    passwordRevealed.value = false;
+    return;
+  }
+  if (!requiresVaultVerifyToReveal.value) {
+    passwordRevealed.value = true;
+    return;
+  }
+  verifyPinInput.value = '';
+  verifyError.value = '';
+  isVerifyModalOpen.value = true;
+  nextTick(() => {
+    verifyInputRef.value?.focus();
+  });
+}
+
+function closeVerifyModal() {
+  isVerifyModalOpen.value = false;
+  verifyPinInput.value = '';
+  verifyError.value = '';
+}
+
+function submitVaultVerify() {
+  verifyError.value = '';
+  if (!vaultStore.isUnlocked) {
+    verifyError.value = 'Vault sedang terkunci.';
+    return;
+  }
+  if (!verifyPinInput.value) {
+    verifyError.value = 'Masukkan Master Password / PIN Vault terlebih dahulu.';
+    return;
+  }
+  if (!vaultStore.verifyMasterPassword(verifyPinInput.value)) {
+    verifyError.value = 'Master Password / PIN Vault salah.';
+    verifyInputRef.value?.select();
+    return;
+  }
+  passwordRevealed.value = true;
+  closeVerifyModal();
+}
+
+async function copySshPassword() {
+  if (!passwordRevealed.value || !form.value.password) return;
+  try {
+    await navigator.clipboard.writeText(form.value.password);
+    dialogStore.showToast('Password SSH disalin ke clipboard', 'success');
+  } catch {
+    dialogStore.showToast('Gagal menyalin password SSH', 'error');
+  }
+}
 
 function addSnippet() {
   if (!form.value.snippets) form.value.snippets = [];

@@ -99,6 +99,17 @@ export const useVaultStore = defineStore('vault', () => {
     }
   }
 
+  function verifyMasterPassword(input: string): boolean {
+    if (!isUnlocked.value || !masterPassword.value) return false;
+    const expected = masterPassword.value;
+    if (input.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < expected.length; i++) {
+      diff |= input.charCodeAt(i) ^ expected.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+
   async function changeMasterPassword(oldPassword: string, newPassword: string): Promise<boolean> {
     if (!isUnlocked.value) {
       throw new Error('Vault belum terbuka.');
@@ -296,6 +307,7 @@ export const useVaultStore = defineStore('vault', () => {
     unlock,
     lock,
     resetLocal,
+    verifyMasterPassword,
     changeMasterPassword,
     persist,
     addFolder,

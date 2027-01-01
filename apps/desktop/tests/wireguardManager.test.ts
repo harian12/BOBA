@@ -16,7 +16,26 @@ import {
   parseAddPeerOutput,
   buildWireguardStatusCheckCommand,
   buildInstallWireguardScript,
+  buildOptimizeWireguardNetworkScript,
+  normalizeMtu,
+  normalizeKeepalive,
   buildAddPeerCommand,
+  buildTogglePeerEnabledCommand,
+  buildUpdatePeerCommand,
+  buildRotatePeerKeyCommand,
+  parseRotatePeerOutput,
+  buildListBackupsCommand,
+  parseBackupList,
+  buildCreateBackupCommand,
+  buildDownloadBackupCommand,
+  parseBackupBase64,
+  buildDeleteBackupCommand,
+  buildRestoreBackupCommand,
+  buildRestoreFromBase64Command,
+  buildHealthCheckCommand,
+  parseHealthCheckOutput,
+  parseTransferBytes,
+  formatBytes,
   buildResolvePeerConfigCommand,
   buildDeletePeerCommand,
   buildServiceControlCommand,
@@ -715,4 +734,275 @@ PrivateKey = SRVPRIV
   // Reject invalid interface names
   assert.throws(() => buildWireguardStatusCheckCommand(false, undefined, '../evil'));
   assert.throws(() => buildInstallWireguardScript({ interfaceName: 'wg;rm', publicIpOrDomain: '1.2.3.4' }, false));
+});
+
+test('MTU, PersistentKeepalive, and network stability optimization scripts', () => {
+  // Validators
+  assert.equal(normalizeMtu(undefined), undefined);
+  assert.equal(normalizeMtu(''), undefined);
+  assert.equal(normalizeMtu(1380), 1380);
+  assert.equal(normalizeMtu('1420'), 1420);
+  assert.throws(() => normalizeMtu(1200));
+  assert.throws(() => normalizeMtu(1600));
+  assert.throws(() => normalizeMtu(1380.5));
+
+  assert.equal(normalizeKeepalive(undefined), 25);
+  assert.equal(normalizeKeepalive(15), 15);
+  assert.equal(normalizeKeepalive(0), 0);
+  assert.throws(() => normalizeKeepalive(-1));
+  assert.throws(() => normalizeKeepalive(70000));
+
+  // Status parser reads MTU from [Interface]
+  const parsed = parseWireguardStatus(`
+---WG_CHECK_START---
+TARGET_IFACE=wg0
+INSTALLED=true
+HAS_CONFIG=true
+WG_DOWN
+---WG_CONF_START---
+[Interface]
+Address = 10.7.0.1/24
+ListenPort = 51820
+MTU = 1380
+PrivateKey = SRVPRIV
+---WG_CHECK_END---
+  `);
+  assert.equal(parsed.mtu, 1380);
+
+  // Client config emits MTU and custom keepalive; omits keepalive when 0
+  const clientConf = generateClientConfigFile({
+    name: 'hp-4g',
+    clientPrivateKey: 'PRIV=',
+    clientAddress: '10.7.0.2/32',
+    serverPublicKey: 'PUB=',
+    serverEndpoint: '1.2.3.4:51820',
+    allowedIps: '10.7.0.0/24',
+    mtu: 1380,
+    persistentKeepalive: 15,
+  });
+  assert.match(clientConf, /MTU = 1380/);
+  assert.match(clientConf, /PersistentKeepalive = 15/);
+
+  const noKeepaliveConf = generateClientConfigFile({
+    name: 'lan-only',
+    clientPrivateKey: 'PRIV=',
+    clientAddress: '10.7.0.3/32',
+    serverPublicKey: 'PUB=',
+    serverEndpoint: '1.2.3.4:51820',
+    allowedIps: '10.7.0.0/24',
+    persistentKeepalive: 0,
+  });
+  assert.doesNotMatch(noKeepaliveConf, /MTU =/);
+  assert.doesNotMatch(noKeepaliveConf, /PersistentKeepalive/);
+
+  // Install script enables sysctl tuning, BBR check, TCPMSS clamping, and MTU by default
+  const installOpt = buildInstallWireguardScript({
+    interfaceName: 'wg0',
+    publicIpOrDomain: '1.2.3.4',
+    serverAddress: '10.7.0.1/24, fd42::1/64',
+    mtu: 1380,
+  }, true, 'secret');
+  assert.match(installOpt, /MTU = 1380/);
+  assert.match(installOpt, /net\.core\.rmem_max=26214400/);
+  assert.match(installOpt, /net\.ipv4\.tcp_mtu_probing=1/);
+  assert.match(installOpt, /net\.ipv4\.conf\.all\.rp_filter=2/);
+  assert.match(installOpt, /tcp_bbr/);
+  assert.match(installOpt, /TCPMSS --clamp-mss-to-pmtu/);
+  assert.match(installOpt, /ip6tables -t mangle -A FORWARD -i wg0/);
+  assert.match(installOpt, /sysctl -e -p \/etc\/sysctl\.d\/99-wireguard\.conf/);
+
+  // Install script omits tuning when optimizeNetwork=false
+  const installPlain = buildInstallWireguardScript({
+    interfaceName: 'wg0',
+    publicIpOrDomain: '1.2.3.4',
+    serverAddress: '10.7.0.1/24',
+    optimizeNetwork: false,
+  }, false);
+  assert.doesNotMatch(installPlain, /rmem_max/);
+  assert.doesNotMatch(installPlain, /TCPMSS/);
+
+  // Existing-server optimizer script is idempotent, dual-stack aware, and safe with sudo pipes
+  const optScript = buildOptimizeWireguardNetworkScript({
+    interfaceName: 'wg1',
+    mtu: 1360,
+    hasIpv6: true,
+    applySysctl: true,
+    applyMssClamping: true,
+  }, true, 'secret');
+  assert.match(optScript, /cat << 'SYSCTL_EOF' \| sudo tee \/etc\/sysctl\.d\/99-wireguard\.conf/);
+  assert.match(optScript, /net\.ipv6\.conf\.all\.forwarding=1/);
+  assert.match(optScript, /iptables -t mangle -C FORWARD -i wg1/);
+  assert.match(optScript, /ip6tables -t mangle -C FORWARD -o wg1/);
+  assert.match(optScript, /awk -v mtu="1360"/);
+  assert.match(optScript, /ip link set dev wg1 mtu 1360/);
+  assert.match(optScript, /WG_OPTIMIZE_SUCCESS:IFACE=wg1\|MTU=1360/);
+  assert.doesNotMatch(optScript, /\| echo 'secret'/);
+  assert.throws(() => buildOptimizeWireguardNetworkScript({ interfaceName: 'wg0', mtu: 900 }, false));
+});
+
+test('disabled peer parsing, toggle, edit, and rotate key commands', () => {
+  const pub1 = 'B'.repeat(43) + '=';
+  const pub2 = 'C'.repeat(43) + '=';
+  const psk1 = 'D'.repeat(43) + '=';
+
+  const parsed = parseWireguardStatus(`
+---WG_CHECK_START---
+TARGET_IFACE=wg0
+INSTALLED=true
+HAS_CONFIG=true
+WG_DOWN
+---WG_CONF_START---
+[Interface]
+Address = 10.7.0.1/24
+ListenPort = 51820
+
+### Client: aktif-user
+[Peer]
+PublicKey = ${pub1}
+AllowedIPs = 10.7.0.2/32
+
+### Client: paused-user
+# WG_DISABLED_BEGIN
+# [Peer]
+# PublicKey = ${pub2}
+# PresharedKey = ${psk1}
+# AllowedIPs = 10.7.0.3/32, 192.168.10.0/24
+# WG_DISABLED_END
+---WG_CHECK_END---
+  `);
+  assert.equal(parsed.peers.length, 2);
+  const paused = parsed.peers.find(p => p.publicKey === pub2);
+  assert.ok(paused);
+  assert.equal(paused.name, 'paused-user');
+  assert.equal(paused.isDisabled, true);
+  assert.equal(paused.isActive, false);
+  assert.equal(paused.presharedKey, psk1);
+  assert.equal(paused.allowedIps, '10.7.0.3/32, 192.168.10.0/24');
+
+  const disableCmd = buildTogglePeerEnabledCommand(pub1, false, true, 'secret', 'wg1');
+  assert.match(disableCmd, /wg set wg1 peer/);
+  assert.match(disableCmd, /# WG_DISABLED_BEGIN/);
+  assert.match(disableCmd, /WG_PEER_DISABLED/);
+
+  const enableCmd = buildTogglePeerEnabledCommand(pub2, true, true, 'secret', 'wg1');
+  assert.match(enableCmd, /WG_PEER_ENABLED/);
+  assert.match(enableCmd, /preshared-key "\$PSK_TMP"/);
+
+  const editCmd = buildUpdatePeerCommand({
+    interfaceName: 'wg0',
+    publicKey: pub1,
+    name: 'laptop-baru',
+    allowedIps: '10.7.0.2/32, 192.168.50.0/24',
+  }, true, 'secret');
+  assert.match(editCmd, /WG_UPDATE_PEER_SUCCESS:NAME=laptop-baru\|IP=10\.7\.0\.2\/32, 192\.168\.50\.0\/24/);
+  assert.match(editCmd, /allowed-ips '10\.7\.0\.2\/32,192\.168\.50\.0\/24'/);
+  assert.throws(() => buildUpdatePeerCommand({ publicKey: pub1, name: 'x', allowedIps: 'invalid' }));
+
+  const rotateCmd = buildRotatePeerKeyCommand({
+    interfaceName: 'wg0',
+    publicKey: pub1,
+    name: 'aktif-user',
+    allowedIps: '10.7.0.2/32',
+    usePresharedKey: true,
+  }, true, 'secret');
+  assert.match(rotateCmd, /C_PSK=\$\(wg genpsk\)/);
+  assert.match(rotateCmd, /WG_ROTATE_PEER_SUCCESS/);
+
+  const rotated = parseRotatePeerOutput(
+    `WG_ROTATE_PEER_SUCCESS:NAME=aktif-user|OLD_PUB=${pub1}|PRIV=${psk1}|PUB=${pub2}|PSK=${psk1}|IP=10.7.0.2/32`
+  );
+  assert.ok(rotated);
+  assert.equal(rotated.oldPublicKey, pub1);
+  assert.equal(rotated.clientPrivateKey, psk1);
+  assert.equal(rotated.clientPublicKey, pub2);
+  assert.equal(rotated.presharedKey, psk1);
+});
+
+test('client isolation rules in install and optimize scripts', () => {
+  const installIso = buildInstallWireguardScript({
+    interfaceName: 'wg0',
+    publicIpOrDomain: '1.2.3.4',
+    isolateClients: true,
+  }, false);
+  assert.match(installIso, /iptables -I FORWARD 1 -i wg0 -o wg0 -j DROP/);
+  assert.match(installIso, /iptables -D FORWARD -i wg0 -o wg0 -j DROP/);
+
+  const optIsoOn = buildOptimizeWireguardNetworkScript({
+    interfaceName: 'wg0',
+    applySysctl: false,
+    applyMssClamping: false,
+    isolateClients: true,
+    hasIpv6: true,
+  }, false);
+  assert.match(optIsoOn, /iptables -C FORWARD -i wg0 -o wg0 -j DROP/);
+  assert.match(optIsoOn, /ip6tables -I FORWARD 1 -i wg0 -o wg0 -j DROP/);
+
+  const optIsoOff = buildOptimizeWireguardNetworkScript({
+    interfaceName: 'wg0',
+    applySysctl: false,
+    applyMssClamping: false,
+    isolateClients: false,
+  }, false);
+  assert.match(optIsoOff, /while iptables -C FORWARD -i wg0 -o wg0 -j DROP/);
+});
+
+test('backup/restore builders, parsers, and path-safety guards', () => {
+  assert.match(buildListBackupsCommand(true, 'secret'), /---WG_BACKUPS_START---/);
+  const list = parseBackupList(`
+---WG_BACKUPS_START---
+/etc/wireguard/backups/wg-backup-20270101-120000.tar.gz|2048|1798804800
+/etc/wireguard/backups/wg-backup-20270102-120000.tar.gz|4096|1798891200
+---WG_BACKUPS_END---
+  `);
+  assert.equal(list.length, 2);
+  assert.equal(list[0]?.filename, 'wg-backup-20270102-120000.tar.gz');
+  assert.equal(list[0]?.sizeBytes, 4096);
+
+  assert.match(buildCreateBackupCommand(true, 'secret', 'sebelum-update'), /WG_BACKUP_CREATED:/);
+  assert.match(buildDownloadBackupCommand('wg-backup-1.tar.gz', false), /base64/);
+  assert.equal(parseBackupBase64('---WG_BACKUP_B64_START---\nH4sI\nAA==\n---WG_BACKUP_B64_END---'), 'H4sIAA==');
+  assert.match(buildDeleteBackupCommand('wg-backup-1.tar.gz', false), /WG_BACKUP_DELETED/);
+  assert.match(buildRestoreBackupCommand('wg-backup-1.tar.gz', true, 'secret', 'wg0'), /wg-pre-restore-/);
+  assert.match(buildRestoreFromBase64Command('H4sIAA==', false, undefined, 'wg0'), /WG_RESTORE_SUCCESS:upload/);
+
+  assert.throws(() => buildDownloadBackupCommand('../evil.tar.gz', false));
+  assert.throws(() => buildRestoreBackupCommand('not-an-archive.zip', false));
+  assert.throws(() => buildRestoreFromBase64Command('not valid base64!!!', false));
+});
+
+test('health check parser and traffic byte helpers', () => {
+  const cmd = buildHealthCheckCommand(true, 'secret', 'wg0', 51820, true);
+  assert.match(cmd, /---WG_HEALTH_START---/);
+  assert.match(cmd, /IP_FORWARD_V6=/);
+  assert.match(cmd, /CLIENT_ISOLATION=/);
+
+  const result = parseHealthCheckOutput(`
+---WG_HEALTH_START---
+IP_FORWARD_V4=1
+IP_FORWARD_V6=1
+MTU_ACTIVE=1380
+TCP_CC=bbr
+RMEM_MAX=26214400
+MTU_PROBING=1
+RP_FILTER=2
+LISTEN_SOCKET=yes
+NAT_MASQ=yes
+FWD_ACCEPT=yes
+TCPMSS_RULE=no
+CLIENT_ISOLATION=yes
+FIREWALL_PORT=ufw_open
+---WG_HEALTH_END---
+  `);
+  assert.equal(result.clientIsolationActive, true);
+  assert.equal(result.summary.fail, 0);
+  assert.equal(result.summary.warn, 1);
+  assert.equal(result.items.find(i => i.id === 'tcpmss')?.status, 'warn');
+  assert.equal(result.items.find(i => i.id === 'tcp_cc')?.status, 'ok');
+
+  assert.equal(parseTransferBytes('2.00 KiB received'), 2048);
+  assert.equal(parseTransferBytes('1.5 MiB sent'), Math.round(1.5 * 1024 * 1024));
+  assert.equal(parseTransferBytes('100 B received'), 100);
+  assert.equal(parseTransferBytes(undefined), 0);
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(2048), '2.00 KiB');
 });
