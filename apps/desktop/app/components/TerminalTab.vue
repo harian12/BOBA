@@ -221,6 +221,13 @@
               <span>Firewall & Ports</span>
             </button>
             <button
+              @click="isFail2banModalOpen = true; activeToolMenu = null"
+              class="w-full px-3 py-1.5 hover:bg-[#1e2436] flex items-center space-x-2.5 text-emerald-300 text-left cursor-pointer"
+            >
+              <Icon icon="lucide:shield-ban" class="w-3.5 h-3.5 text-emerald-400" />
+              <span>Fail2ban Manager</span>
+            </button>
+            <button
               @click="isSecurityModalOpen = true; activeToolMenu = null"
               class="w-full px-3 py-1.5 hover:bg-[#1e2436] flex items-center space-x-2.5 text-rose-300 text-left cursor-pointer"
             >
@@ -543,6 +550,17 @@
         </div>
       </button>
 
+      <!-- Open Fail2ban Manager Context Menu -->
+      <button
+        @click="closeContextMenu(); isFail2banModalOpen = true"
+        class="w-full flex items-center justify-between px-2.5 py-1.5 rounded hover:bg-emerald-600 hover:text-white transition"
+      >
+        <div class="flex items-center space-x-2">
+          <span class="text-xs">🚫</span>
+          <span>Fail2ban Manager</span>
+        </div>
+      </button>
+
       <!-- Open Security Auditor Context Menu -->
       <button
         @click="closeContextMenu(); isSecurityModalOpen = true"
@@ -789,6 +807,16 @@
         @close="isNetworkModalOpen = false"
       />
 
+      <!-- Fail2ban Manager Modal -->
+      <Fail2banManagerModal
+        v-if="isFail2banModalOpen"
+        :isOpen="isFail2banModalOpen"
+        :sessionId="tab.id"
+        :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
+        :initialUseSudo="tab.sessionConfig.username !== 'root'"
+        @close="isFail2banModalOpen = false"
+      />
+
       <!-- Security & Hardening Auditor Modal -->
       <SecurityAuditorModal
         v-if="isSecurityModalOpen"
@@ -830,6 +858,7 @@ import TunnelManagerModal from './TunnelManagerModal.vue';
 import WireguardManagerModal from './WireguardManagerModal.vue';
 import CronManagerModal from './CronManagerModal.vue';
 import FirewallPortsModal from './FirewallPortsModal.vue';
+import Fail2banManagerModal from './Fail2banManagerModal.vue';
 import NetworkSslModal from './NetworkSslModal.vue';
 import SecurityAuditorModal from './SecurityAuditorModal.vue';
 import ServerInstallerModal from './ServerInstallerModal.vue';
@@ -873,6 +902,9 @@ const isCronModalOpen = ref(false);
 // Firewall & Ports State
 const isFirewallModalOpen = ref(false);
 
+// Fail2ban Manager State
+const isFail2banModalOpen = ref(false);
+
 // Network & SSL Inspector State
 const isNetworkModalOpen = ref(false);
 
@@ -893,6 +925,7 @@ const isAnyModalOpen = computed(() =>
   isWireguardModalOpen.value ||
   isCronModalOpen.value ||
   isFirewallModalOpen.value ||
+  isFail2banModalOpen.value ||
   isNetworkModalOpen.value ||
   isSecurityModalOpen.value ||
   isInstallerModalOpen.value
