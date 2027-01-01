@@ -738,6 +738,29 @@ PrivateKey = SRVPRIV
   // Regression guard: avoid `$(` followed immediately by `((`, which POSIX shells parse as arithmetic `$((`
   assert.ok(!buildWireguardStatusCheckCommand(false, undefined, 'wg0').includes('$(('));
   assert.ok(!buildWireguardStatusCheckCommand(true, 'pass', 'wg0').includes('$(('));
+  assert.match(buildWireguardStatusCheckCommand(false, undefined, 'wg0'), /printf 'INTERFACES='/);
+
+  // Regression guard: when INTERFACES= is empty but wg0 is active/configured, keep wg0 in availableInterfaces so next suggestion is wg1
+  const emptyIfaceParsed = parseWireguardStatus(`---WG_CHECK_START---
+TARGET_IFACE=wg0
+INSTALLED=true
+WG_QUICK=true
+INTERFACES=
+HAS_CONFIG=true
+CONFIG_DENIED=false
+interface: wg0
+  public key: 1kG27/rN/B2MJ7vD/QdHdKJZcBKPA0n6NNQgFKgxrGA=
+  listening port: 44246
+---WG_CONF_START---
+[Interface]
+Address = 10.7.0.4/24
+[Peer]
+PublicKey = zgez1gxQND/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Endpoint = 191.222.38.217:51820
+AllowedIPs = 10.7.0.0/24
+---WG_CHECK_END---`);
+  assert.deepEqual(emptyIfaceParsed.availableInterfaces, ['wg0']);
+  assert.equal(suggestNextInterfaceName(emptyIfaceParsed.availableInterfaces), 'wg1');
 
   // Regression guard: awk section matchers must keep escaped brackets and delete supports disabled blocks
   const delCmd = buildDeletePeerCommand('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 'laptop', false, undefined, 'wg0');

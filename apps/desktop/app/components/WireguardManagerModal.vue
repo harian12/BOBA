@@ -5,141 +5,147 @@
     @click.self="$emit('close')"
   >
     <div
-      class="bg-[#12151e] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-4xl flex flex-col max-h-[92vh] overflow-hidden text-slate-200 select-none"
+      class="bg-[#12151e] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-5xl flex flex-col max-h-[92vh] overflow-hidden text-slate-200 select-none"
     >
       <!-- Modal Header -->
-      <header
-        class="h-14 bg-[#141824] border-b border-[#262c3d] flex items-center justify-between px-4 sm:px-5 shrink-0"
-      >
-        <div class="flex items-center space-x-3">
-          <div class="p-1.5 rounded-lg bg-blue-950/60 border border-blue-600/40 text-blue-400">
-            <Icon icon="lucide:shield-check" class="w-5 h-5" />
-          </div>
-          <div>
-            <div class="flex items-center space-x-2">
-              <h2 class="text-sm font-bold text-slate-100">WireGuard VPN Manager</h2>
-              <!-- Status Badge -->
-              <span
-                v-if="!serverStatus.isInstalled"
-                class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-950/70 text-rose-300 border border-rose-700/50"
-              >
-                Belum Terpasang
-              </span>
-              <span
-                v-else-if="serverStatus.configAccessDenied"
-                class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950/70 text-amber-300 border border-amber-700/50"
-              >
-                Butuh Sudo
-              </span>
-              <span
-                v-else-if="serverStatus.hasConfig === false"
-                class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950/70 text-amber-300 border border-amber-700/50"
-              >
-                Belum Dikonfigurasi
-              </span>
-              <span
-                v-else-if="serverStatus.isActive"
-                class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950/70 text-emerald-300 border border-emerald-700/50 flex items-center space-x-1"
-              >
-                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                <span>Aktif ({{ serverStatus.interfaceName }})</span>
-              </span>
-              <span
-                v-else
-                class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950/70 text-amber-300 border border-amber-700/50"
-              >
-                Berhenti ({{ activeInterface }})
-              </span>
-              <span
-                v-if="serverStatus.isInstalled && !needsSetup && !serverStatus.configAccessDenied && serverStatus.mode === 'client'"
-                class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-violet-950/70 text-violet-300 border border-violet-700/50"
-                title="Interface ini terdeteksi sebagai WireGuard client (terhubung ke server VPN lain)"
-              >
-                Client
-              </span>
-              <span
-                v-else-if="serverStatus.isInstalled && !needsSetup && !serverStatus.configAccessDenied && serverStatus.mode === 'server'"
-                class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-950/70 text-blue-300 border border-blue-700/50"
-                title="Interface ini aktif sebagai WireGuard server"
-              >
-                Server
-              </span>
+      <header class="bg-[#141824] border-b border-[#262c3d] shrink-0">
+        <!-- Row 1: Title, status pills, and utility actions -->
+        <div class="flex items-center justify-between gap-3 px-4 sm:px-5 py-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-9 h-9 rounded-lg bg-blue-950/60 border border-blue-600/40 text-blue-400 flex items-center justify-center shrink-0">
+              <Icon icon="lucide:shield-check" class="w-5 h-5" />
             </div>
-            <p class="text-[11px] text-slate-400 font-mono">
-              {{ hostTitle }}
-            </p>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h2 class="text-sm font-bold text-slate-100 whitespace-nowrap leading-tight">WireGuard VPN Manager</h2>
+                <!-- Status Badge -->
+                <span
+                  v-if="!serverStatus.isInstalled"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 bg-rose-950/70 text-rose-300 border border-rose-700/50"
+                >
+                  Belum Terpasang
+                </span>
+                <span
+                  v-else-if="serverStatus.configAccessDenied"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 bg-amber-950/70 text-amber-300 border border-amber-700/50"
+                >
+                  Butuh Sudo
+                </span>
+                <span
+                  v-else-if="serverStatus.hasConfig === false"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 bg-amber-950/70 text-amber-300 border border-amber-700/50"
+                >
+                  Belum Dikonfigurasi
+                </span>
+                <span
+                  v-else-if="serverStatus.isActive"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 bg-emerald-950/70 text-emerald-300 border border-emerald-700/50 inline-flex items-center gap-1.5"
+                >
+                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  <span>Aktif ({{ serverStatus.interfaceName }})</span>
+                </span>
+                <span
+                  v-else
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 bg-amber-950/70 text-amber-300 border border-amber-700/50"
+                >
+                  Berhenti ({{ activeInterface }})
+                </span>
+                <span
+                  v-if="serverStatus.isInstalled && !needsSetup && !serverStatus.configAccessDenied && serverStatus.mode === 'client'"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 bg-violet-950/70 text-violet-300 border border-violet-700/50"
+                  title="Interface ini terdeteksi sebagai WireGuard client (terhubung ke server VPN lain)"
+                >
+                  Client
+                </span>
+                <span
+                  v-else-if="serverStatus.isInstalled && !needsSetup && !serverStatus.configAccessDenied && serverStatus.mode === 'server'"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap shrink-0 bg-blue-950/70 text-blue-300 border border-blue-700/50"
+                  title="Interface ini aktif sebagai WireGuard server"
+                >
+                  Server
+                </span>
+              </div>
+              <p class="text-[11px] text-slate-400 font-mono truncate mt-0.5">
+                {{ hostTitle }}
+              </p>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <!-- Guide Toggle Button -->
+            <button
+              @click="isGuideOpen = !isGuideOpen"
+              :class="[
+                'h-8 px-2.5 border rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer',
+                isGuideOpen
+                  ? 'bg-blue-600/20 border-blue-500/60 text-blue-300'
+                  : 'bg-[#1e2333] hover:bg-[#282f45] border-[#2e374d] text-slate-300'
+              ]"
+              title="Panduan penggunaan WireGuard untuk pemula"
+            >
+              <Icon icon="lucide:book-open" class="w-3.5 h-3.5" />
+              <span class="hidden sm:inline">Panduan</span>
+            </button>
+
+            <!-- Refresh Button -->
+            <button
+              @click="refreshStatus()"
+              :disabled="isLoading"
+              class="h-8 px-2.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              title="Segarkan data"
+            >
+              <Icon icon="lucide:refresh-cw" :class="['w-3.5 h-3.5', isLoading ? 'animate-spin text-blue-400' : '']" />
+              <span class="hidden sm:inline">Refresh</span>
+            </button>
+
+            <!-- Close Button -->
+            <button
+              @click="$emit('close')"
+              class="w-8 h-8 flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition cursor-pointer"
+              title="Tutup (Esc)"
+            >
+              <Icon icon="lucide:x" class="w-4 h-4" />
+            </button>
           </div>
         </div>
 
-        <div class="flex items-center space-x-2">
+        <!-- Row 2: Compact Control Strip (sudo & auto-refresh) -->
+        <div class="flex flex-wrap items-center justify-between gap-2 bg-[#10131d] border-t border-[#1e2433] px-4 sm:px-5 py-2 text-xs">
           <!-- Sudo Controls -->
-          <div class="flex items-center space-x-1.5 sm:space-x-2 bg-[#0d1017] border border-[#262c3d] rounded-lg px-2 sm:px-2.5 py-1 text-xs">
-            <label class="flex items-center space-x-1.5 text-slate-300 cursor-pointer">
+          <div class="flex items-center gap-2 bg-[#0b0e15] border border-[#262c3d] rounded-lg px-2.5 h-7 focus-within:border-blue-500/50 transition">
+            <label class="flex items-center gap-1.5 text-slate-300 cursor-pointer whitespace-nowrap text-[11px] font-medium">
               <input type="checkbox" v-model="useSudo" class="rounded bg-slate-800 border-slate-700 text-blue-500" />
               <span>sudo</span>
             </label>
-            <input
-              v-if="useSudo"
-              v-model="sudoPassword"
-              type="password"
-              placeholder="Pass sudo (opsional)"
-              class="w-20 sm:w-32 bg-transparent text-slate-200 border-none focus:outline-none text-[11px] placeholder:text-slate-500"
-            />
+            <template v-if="useSudo">
+              <span class="w-px h-3.5 bg-[#262c3d]"></span>
+              <input
+                v-model="sudoPassword"
+                type="password"
+                placeholder="Password sudo (opsional)"
+                class="w-36 sm:w-44 bg-transparent text-slate-200 border-none focus:outline-none text-[11px] placeholder:text-slate-500"
+              />
+            </template>
           </div>
 
           <!-- Auto-Refresh Selector -->
           <div
             v-if="serverStatus.isInstalled && !needsSetup && !serverStatus.configAccessDenied"
-            class="hidden md:flex items-center space-x-1 bg-[#0d1017] border border-[#262c3d] rounded-lg px-2 py-1 text-[11px]"
+            class="flex items-center gap-1.5 bg-[#0b0e15] border border-[#262c3d] rounded-lg px-2.5 h-7 text-[11px]"
             title="Auto-refresh status & trafik peer"
           >
             <span
-              :class="['w-1.5 h-1.5 rounded-full', autoRefreshSec > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600']"
+              :class="['w-1.5 h-1.5 rounded-full shrink-0', autoRefreshSec > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600']"
             ></span>
             <select
               v-model.number="autoRefreshSec"
               class="bg-transparent text-slate-300 focus:outline-none cursor-pointer"
             >
-              <option :value="0" class="bg-[#141824]">Auto: Off</option>
-              <option :value="5" class="bg-[#141824]">Auto: 5d</option>
-              <option :value="10" class="bg-[#141824]">Auto: 10d</option>
+              <option :value="0" class="bg-[#141824]">Auto-Refresh: Off</option>
+              <option :value="5" class="bg-[#141824]">Auto-Refresh: 5 detik</option>
+              <option :value="10" class="bg-[#141824]">Auto-Refresh: 10 detik</option>
             </select>
           </div>
-
-          <!-- Guide Toggle Button -->
-          <button
-            @click="isGuideOpen = !isGuideOpen"
-            :class="[
-              'px-2.5 py-1.5 border rounded-lg text-xs transition flex items-center space-x-1.5 cursor-pointer',
-              isGuideOpen
-                ? 'bg-blue-600/20 border-blue-500/60 text-blue-300'
-                : 'bg-[#1e2333] hover:bg-[#282f45] border-[#2e374d] text-slate-300'
-            ]"
-            title="Panduan penggunaan WireGuard untuk pemula"
-          >
-            <Icon icon="lucide:book-open" class="w-3.5 h-3.5" />
-            <span class="hidden sm:inline">Panduan</span>
-          </button>
-
-          <!-- Refresh Button -->
-          <button
-            @click="refreshStatus()"
-            :disabled="isLoading"
-            class="px-2.5 py-1.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded-lg text-xs transition flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
-            title="Segarkan data"
-          >
-            <Icon icon="lucide:refresh-cw" :class="['w-3.5 h-3.5', isLoading ? 'animate-spin text-blue-400' : '']" />
-            <span class="hidden sm:inline">Refresh</span>
-          </button>
-
-          <!-- Close Button -->
-          <button
-            @click="$emit('close')"
-            class="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition"
-            title="Tutup (Esc)"
-          >
-            <Icon icon="lucide:x" class="w-4 h-4" />
-          </button>
         </div>
       </header>
 
@@ -249,10 +255,10 @@
         <!-- Interface Switcher Bar -->
         <div
           v-if="serverStatus.isInstalled && !serverStatus.configAccessDenied && (availableInterfaces.length > 0 || isCreatingInterface)"
-          class="flex flex-wrap items-center justify-between gap-2 bg-[#141824] border border-[#262c3d] rounded-xl px-3.5 py-2.5 text-xs"
+          class="flex flex-wrap items-center justify-between gap-2 bg-[#141824] border border-[#262c3d] rounded-xl px-4 py-2 text-xs"
         >
           <div class="flex flex-wrap items-center gap-1.5">
-            <span class="text-[11px] text-slate-400 mr-1 flex items-center space-x-1">
+            <span class="text-[11px] text-slate-400 mr-1 inline-flex items-center gap-1.5">
               <Icon icon="lucide:network" class="w-3.5 h-3.5 text-blue-400" />
               <span>Interface:</span>
             </span>
@@ -261,7 +267,7 @@
               :key="iface"
               @click="selectInterface(iface)"
               :class="[
-                'px-2.5 py-1 rounded-lg font-mono text-[11px] font-medium transition cursor-pointer border',
+                'h-7 px-2.5 rounded-lg font-mono text-[11px] font-medium transition cursor-pointer border',
                 !isCreatingInterface && activeInterface === iface
                   ? 'bg-blue-600/20 text-blue-300 border-blue-500/60'
                   : 'bg-[#0d1017] text-slate-400 border-[#262c3d] hover:text-slate-200 hover:border-[#34405c]'
@@ -273,7 +279,7 @@
           <button
             v-if="!isCreatingInterface"
             @click="openCreateInterfaceForm"
-            class="px-2.5 py-1 bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/50 text-blue-300 rounded-lg text-[11px] font-semibold transition flex items-center space-x-1 cursor-pointer"
+            class="h-7 px-2.5 bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/50 text-blue-300 rounded-lg text-[11px] font-semibold transition inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
           >
             <Icon icon="lucide:plus" class="w-3.5 h-3.5" />
             <span>Interface Server Baru</span>
@@ -281,7 +287,7 @@
           <button
             v-else
             @click="cancelCreateInterface"
-            class="px-2.5 py-1 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded-lg text-[11px] transition cursor-pointer"
+            class="h-7 px-2.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded-lg text-[11px] transition whitespace-nowrap cursor-pointer"
           >
             Kembali ke {{ activeInterface }}
           </button>
@@ -290,22 +296,22 @@
         <!-- Client Mode Info Banner -->
         <div
           v-if="serverStatus.isInstalled && !needsSetup && !isCreatingInterface && !serverStatus.configAccessDenied && serverStatus.mode === 'client'"
-          class="px-3.5 py-3 rounded-lg border border-violet-600/40 bg-violet-950/30 text-violet-200 text-xs flex flex-wrap items-center justify-between gap-2.5"
+          class="px-4 py-3 rounded-xl border border-violet-500/35 bg-violet-950/25 text-violet-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3"
         >
-          <div class="flex items-start space-x-2.5 min-w-0 flex-1">
+          <div class="flex items-start gap-2.5 min-w-0 flex-1">
             <Icon icon="lucide:info" class="w-4 h-4 shrink-0 mt-0.5 text-violet-400" />
             <div class="space-y-0.5">
-              <p class="font-semibold">
+              <p class="font-semibold leading-snug">
                 Interface <code class="font-mono text-violet-300">{{ activeInterface }}</code> terdeteksi sebagai WireGuard Client
               </p>
-              <p class="text-[11px] text-violet-200/80">
+              <p class="text-[11px] text-violet-200/75 leading-relaxed">
                 Config ini memiliki <code class="font-mono">Endpoint</code> tanpa <code class="font-mono">ListenPort</code>. Untuk menjadikan server ini juga sebagai WireGuard Server agar bisa menambah client baru tanpa mengganggu koneksi lama, buat interface terpisah dengan subnet &amp; port UDP berbeda.
               </p>
             </div>
           </div>
           <button
             @click="openCreateInterfaceForm"
-            class="px-3 py-1.5 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-[11px] font-semibold transition flex items-center space-x-1.5 shrink-0 cursor-pointer"
+            class="h-8 px-3 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-xs font-semibold transition inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-center cursor-pointer"
           >
             <Icon icon="lucide:plus" class="w-3.5 h-3.5" />
             <span>Buat Server ({{ nextSuggestedInterface }})</span>
@@ -494,34 +500,41 @@
         <!-- 2. State: WireGuard Sudah Terpasang -->
         <template v-else-if="!serverStatus.configAccessDenied">
           <!-- Server Overview Card -->
-          <div class="bg-[#141824] border border-[#262c3d] rounded-xl p-4 text-xs space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#262c3d] pb-3">
-              <div class="flex items-center space-x-4">
-                <div>
-                  <span class="text-slate-500 block text-[10px]">Endpoint Server</span>
-                  <span class="font-mono text-slate-200 font-semibold">{{ currentEndpoint }}</span>
-                </div>
-                <div>
-                  <span class="text-slate-500 block text-[10px]">Subnet Server</span>
-                  <span class="font-mono text-slate-200 font-semibold">{{ serverStatus.serverAddress }}</span>
-                </div>
-                <div>
-                  <span class="text-slate-500 block text-[10px]">Port UDP</span>
-                  <span class="font-mono text-slate-200 font-semibold">{{ serverStatus.listenPort }}</span>
-                </div>
-                <div>
-                  <span class="text-slate-500 block text-[10px]">MTU</span>
-                  <span class="font-mono text-slate-200 font-semibold">{{ serverStatus.mtu || 'Auto' }}</span>
-                </div>
+          <div class="bg-[#141824] border border-[#262c3d] rounded-xl overflow-hidden text-xs">
+            <!-- Metrics Grid -->
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 px-4 py-3.5 border-b border-[#222838]">
+              <div class="min-w-0">
+                <span class="text-slate-500 block text-[10px] uppercase tracking-wider font-medium mb-1">
+                  {{ serverStatus.mode === 'client' ? 'Alamat Lokal' : 'Endpoint Server' }}
+                </span>
+                <span class="font-mono text-slate-100 text-[13px] font-semibold tabular-nums truncate block">{{ currentEndpoint }}</span>
               </div>
+              <div class="min-w-0">
+                <span class="text-slate-500 block text-[10px] uppercase tracking-wider font-medium mb-1">
+                  {{ serverStatus.mode === 'client' ? 'Subnet Interface' : 'Subnet Server' }}
+                </span>
+                <span class="font-mono text-slate-100 text-[13px] font-semibold tabular-nums truncate block">{{ serverStatus.serverAddress }}</span>
+              </div>
+              <div class="min-w-0">
+                <span class="text-slate-500 block text-[10px] uppercase tracking-wider font-medium mb-1">
+                  {{ serverStatus.mode === 'client' ? 'Port Lokal (UDP)' : 'Port UDP' }}
+                </span>
+                <span class="font-mono text-slate-100 text-[13px] font-semibold tabular-nums block">{{ serverStatus.listenPort }}</span>
+              </div>
+              <div class="min-w-0">
+                <span class="text-slate-500 block text-[10px] uppercase tracking-wider font-medium mb-1">MTU</span>
+                <span class="font-mono text-slate-100 text-[13px] font-semibold tabular-nums block">{{ serverStatus.mtu || 'Auto' }}</span>
+              </div>
+            </div>
 
-              <!-- Service Controls -->
-              <div class="flex flex-wrap items-center gap-2">
+            <!-- Action Toolbar (Grouped: Lifecycle left, Tools & Delete right) -->
+            <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#121622] border-b border-[#222838]">
+              <div class="flex items-center gap-2">
                 <button
                   v-if="serverStatus.isActive"
                   @click="toggleService('stop')"
                   :disabled="isActionLoading"
-                  class="px-2.5 py-1 bg-amber-950/40 hover:bg-amber-900/60 text-amber-300 border border-amber-600/40 rounded text-xs transition flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                  class="h-8 px-3 bg-amber-950/40 hover:bg-amber-900/60 text-amber-300 border border-amber-600/40 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   title="Hentikan service WireGuard"
                 >
                   <Icon icon="lucide:square" class="w-3 h-3 text-amber-400" />
@@ -531,7 +544,7 @@
                   v-else
                   @click="toggleService('start')"
                   :disabled="isActionLoading"
-                  class="px-2.5 py-1 bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-300 border border-emerald-600/40 rounded text-xs transition flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                  class="h-8 px-3 bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-300 border border-emerald-600/40 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   title="Jalankan service WireGuard"
                 >
                   <Icon icon="lucide:play" class="w-3 h-3 text-emerald-400" />
@@ -540,112 +553,123 @@
                 <button
                   @click="toggleService('restart')"
                   :disabled="isActionLoading"
-                  class="px-2.5 py-1 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded text-xs transition flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                  class="h-8 px-3 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-200 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   title="Muat ulang service WireGuard"
                 >
-                  <Icon icon="lucide:rotate-cw" class="w-3 h-3 text-blue-400" />
+                  <Icon icon="lucide:rotate-cw" class="w-3.5 h-3.5 text-blue-400" />
                   <span>Restart</span>
                 </button>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
                 <button
                   @click="openOptimizeModal"
                   :disabled="isActionLoading || isOptimizing"
-                  class="px-2.5 py-1 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-emerald-300 rounded text-xs transition flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                  class="h-8 px-2.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-emerald-300 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   title="Terapkan optimasi jaringan (MTU, UDP buffer, TCP MSS clamping, BBR, isolasi client)"
                 >
-                  <Icon icon="lucide:zap" class="w-3 h-3 text-emerald-400" />
+                  <Icon icon="lucide:zap" class="w-3.5 h-3.5 text-emerald-400" />
                   <span>Optimasi</span>
                 </button>
                 <button
                   @click="openHealthCheckModal"
                   :disabled="isCheckingHealth"
-                  class="px-2.5 py-1 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-sky-300 rounded text-xs transition flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                  class="h-8 px-2.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-sky-300 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   title="Diagnostik cepat: forwarding, firewall, NAT, TCPMSS, MTU, BBR"
                 >
-                  <Icon icon="lucide:stethoscope" class="w-3 h-3 text-sky-400" />
+                  <Icon icon="lucide:stethoscope" class="w-3.5 h-3.5 text-sky-400" />
                   <span>Diagnostik</span>
                 </button>
                 <button
                   @click="openBackupModal"
-                  class="px-2.5 py-1 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-amber-300 rounded text-xs transition flex items-center space-x-1 cursor-pointer"
+                  class="h-8 px-2.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-amber-300 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer"
                   title="Backup & Restore konfigurasi /etc/wireguard/"
                 >
-                  <Icon icon="lucide:archive" class="w-3 h-3 text-amber-400" />
+                  <Icon icon="lucide:archive" class="w-3.5 h-3.5 text-amber-400" />
                   <span>Backup</span>
                 </button>
                 <button
                   @click="openLogsModal"
                   :disabled="isLoadingLogs"
-                  class="px-2.5 py-1 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-cyan-300 rounded text-xs transition flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                  class="h-8 px-2.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-cyan-300 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   title="Lihat log service WireGuard (journalctl, dmesg, wg show)"
                 >
-                  <Icon icon="lucide:file-text" class="w-3 h-3 text-cyan-400" />
+                  <Icon icon="lucide:file-text" class="w-3.5 h-3.5 text-cyan-400" />
                   <span>Log Service</span>
                 </button>
+                <span class="hidden sm:block w-px h-5 bg-[#262c3d] mx-0.5"></span>
                 <button
                   @click="uninstallWireguard"
                   :disabled="isActionLoading"
-                  class="px-2 py-1 bg-rose-950/30 hover:bg-rose-900/50 text-rose-400 border border-rose-800/40 rounded text-xs transition cursor-pointer disabled:opacity-50"
+                  class="w-8 h-8 flex items-center justify-center bg-rose-950/30 hover:bg-rose-900/50 text-rose-400 border border-rose-800/40 rounded-lg transition cursor-pointer disabled:opacity-50"
                   title="Hapus konfigurasi WireGuard dari server"
                 >
-                  <Icon icon="lucide:trash-2" class="w-3 h-3" />
+                  <Icon icon="lucide:trash-2" class="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
 
-            <!-- Server Public Key -->
-            <div class="flex items-center justify-between bg-[#0d1017] px-3 py-2 rounded-lg border border-[#262c3d]">
-              <div class="flex items-center space-x-2 truncate">
-                <Icon icon="lucide:key" class="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                <span class="text-slate-400 text-[11px] shrink-0">Server Public Key:</span>
-                <span class="font-mono text-slate-200 text-[11px] truncate select-all">
-                  {{ serverStatus.serverPublicKey || 'Belum terbaca (wg show)' }}
-                </span>
+            <!-- Public Key & Traffic Unified Strip -->
+            <div class="bg-[#0d1017] divide-y divide-[#1d2332]">
+              <div class="flex items-center justify-between gap-3 px-4 py-2.5">
+                <div class="flex items-center gap-2 min-w-0">
+                  <Icon icon="lucide:key" class="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                  <span class="text-slate-400 text-[11px] shrink-0">
+                    {{ serverStatus.mode === 'client' ? 'Public Key:' : 'Server Public Key:' }}
+                  </span>
+                  <span class="font-mono text-slate-200 text-[11px] truncate select-all">
+                    {{ serverStatus.serverPublicKey || 'Belum terbaca (wg show)' }}
+                  </span>
+                </div>
+                <button
+                  v-if="serverStatus.serverPublicKey"
+                  @click="copyText(serverStatus.serverPublicKey, 'Public Key disalin')"
+                  class="text-[11px] text-blue-400 hover:text-blue-300 transition inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Icon icon="lucide:copy" class="w-3 h-3" />
+                  <span>Salin</span>
+                </button>
               </div>
-              <button
-                v-if="serverStatus.serverPublicKey"
-                @click="copyText(serverStatus.serverPublicKey, 'Server Public Key disalin')"
-                class="text-[11px] text-blue-400 hover:text-blue-300 transition flex items-center space-x-1 shrink-0 ml-2"
-              >
-                <Icon icon="lucide:copy" class="w-3 h-3" />
-                <span>Salin</span>
-              </button>
-            </div>
 
-            <!-- Lightweight Total Tunnel Throughput Sparkline -->
-            <div
-              v-if="serverStatus.isActive && (totalTrafficSummary.rx > 0 || totalTrafficSummary.tx > 0 || trafficHistory.length >= 2)"
-              class="flex flex-wrap items-center justify-between gap-3 bg-[#0d1017] px-3 py-2 rounded-lg border border-[#262c3d] text-[11px]"
-            >
-              <div class="flex items-center space-x-3 font-mono">
-                <span class="text-slate-400 font-sans">Total Trafik:</span>
-                <span class="text-emerald-300">↓ {{ formatBytes(totalTrafficSummary.rx) }}</span>
-                <span class="text-sky-300">↑ {{ formatBytes(totalTrafficSummary.tx) }}</span>
-                <span v-if="latestRates" class="text-slate-400 text-[10px]">
-                  ({{ formatBytes(latestRates.rxBps) }}/s · {{ formatBytes(latestRates.txBps) }}/s)
-                </span>
+              <!-- Lightweight Total Tunnel Throughput Sparkline -->
+              <div
+                v-if="serverStatus.isActive && (totalTrafficSummary.rx > 0 || totalTrafficSummary.tx > 0 || trafficHistory.length >= 2)"
+                class="flex flex-wrap items-center justify-between gap-3 px-4 py-2 text-[11px]"
+              >
+                <div class="flex items-center gap-3 font-mono tabular-nums">
+                  <span class="text-slate-400 font-sans inline-flex items-center gap-1.5">
+                    <Icon icon="lucide:arrow-down-up" class="w-3.5 h-3.5 text-slate-500" />
+                    <span>Total Trafik:</span>
+                  </span>
+                  <span class="text-emerald-300">↓ {{ formatBytes(totalTrafficSummary.rx) }}</span>
+                  <span class="text-sky-300">↑ {{ formatBytes(totalTrafficSummary.tx) }}</span>
+                  <span v-if="latestRates" class="text-slate-400 text-[10px]">
+                    ({{ formatBytes(latestRates.rxBps) }}/s · {{ formatBytes(latestRates.txBps) }}/s)
+                  </span>
+                </div>
+                <div v-if="sparklinePaths" class="flex items-center gap-2">
+                  <svg viewBox="0 0 140 26" class="w-36 h-6 overflow-visible">
+                    <polyline
+                      :points="sparklinePaths.rx"
+                      fill="none"
+                      stroke="#34d399"
+                      stroke-width="1.5"
+                      stroke-linejoin="round"
+                      stroke-linecap="round"
+                    />
+                    <polyline
+                      :points="sparklinePaths.tx"
+                      fill="none"
+                      stroke="#38bdf8"
+                      stroke-width="1.5"
+                      stroke-linejoin="round"
+                      stroke-linecap="round"
+                    />
+                  </svg>
+                  <span class="text-[10px] text-slate-500">{{ trafficHistory.length }} sampel</span>
+                </div>
+                <span v-else class="text-[10px] text-slate-500">Aktifkan Auto-Refresh untuk grafik laju</span>
               </div>
-              <div v-if="sparklinePaths" class="flex items-center space-x-2">
-                <svg viewBox="0 0 140 26" class="w-36 h-6 overflow-visible">
-                  <polyline
-                    :points="sparklinePaths.rx"
-                    fill="none"
-                    stroke="#34d399"
-                    stroke-width="1.5"
-                    stroke-linejoin="round"
-                    stroke-linecap="round"
-                  />
-                  <polyline
-                    :points="sparklinePaths.tx"
-                    fill="none"
-                    stroke="#38bdf8"
-                    stroke-width="1.5"
-                    stroke-linejoin="round"
-                    stroke-linecap="round"
-                  />
-                </svg>
-                <span class="text-[10px] text-slate-500">{{ trafficHistory.length }} sampel</span>
-              </div>
-              <span v-else class="text-[10px] text-slate-500">Aktifkan Auto-Refresh untuk grafik laju</span>
             </div>
           </div>
 
@@ -660,22 +684,22 @@
                 </span>
               </div>
 
-              <div class="flex items-center space-x-2">
+              <div class="flex items-center gap-2">
                 <!-- Search Filter -->
                 <div class="relative">
-                  <Icon icon="lucide:search" class="w-3 h-3 text-slate-500 absolute left-2.5 top-2.5" />
+                  <Icon icon="lucide:search" class="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     v-model="searchFilter"
                     type="text"
                     placeholder="Cari user atau IP..."
-                    class="pl-7 pr-3 py-1 bg-[#141824] border border-[#262c3d] rounded-lg text-slate-200 text-xs w-44 focus:border-blue-500 focus:outline-none"
+                    class="h-8 pl-8 pr-3 bg-[#141824] border border-[#262c3d] rounded-lg text-slate-200 text-xs w-44 sm:w-52 focus:border-blue-500 focus:outline-none"
                   />
                 </div>
 
                 <!-- Tambah User Button -->
                 <button
                   @click="openAddUserModal"
-                  class="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold transition flex items-center space-x-1.5 cursor-pointer shadow-md shadow-blue-600/20"
+                  class="h-8 px-3 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-md shadow-blue-600/20"
                 >
                   <Icon icon="lucide:user-plus" class="w-3.5 h-3.5" />
                   <span>Tambah User Baru</span>
@@ -755,23 +779,29 @@
                       </span>
                     </div>
 
-                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[11px] text-slate-400">
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1 text-[11px] text-slate-400 tabular-nums">
                       <!-- Public Key -->
                       <span class="font-mono text-slate-500 truncate" :title="peer.publicKey">
                         Key: {{ peer.publicKey.substring(0, 10) }}...{{ peer.publicKey.substring(peer.publicKey.length - 6) }}
                       </span>
+                      <span class="text-slate-600">·</span>
                       <!-- Handshake -->
-                      <span v-if="peer.latestHandshake" class="flex items-center space-x-1 text-slate-400">
+                      <span v-if="peer.latestHandshake" class="inline-flex items-center gap-1 text-slate-400">
                         <Icon icon="lucide:activity" class="w-3 h-3 text-slate-500" />
                         <span>{{ peer.latestHandshake }}</span>
                       </span>
                       <span v-else class="text-slate-500">{{ peer.isDisabled ? 'Di-pause sementara' : 'Belum pernah konek' }}</span>
 
                       <!-- Data Transfer -->
-                      <span v-if="peer.transferRx || peer.transferTx" class="flex items-center space-x-1 text-slate-400 font-mono text-[10px]">
-                        <Icon icon="lucide:arrow-down-up" class="w-3 h-3 text-teal-400" />
-                        <span>↓ {{ peer.transferRx || '0 B' }} / ↑ {{ peer.transferTx || '0 B' }}</span>
-                      </span>
+                      <template v-if="peer.transferRx || peer.transferTx">
+                        <span class="text-slate-600">·</span>
+                        <span class="inline-flex items-center gap-1 font-mono text-[10px]">
+                          <Icon icon="lucide:arrow-down-up" class="w-3 h-3 text-teal-400" />
+                          <span class="text-emerald-300/90">↓ {{ (peer.transferRx || '0 B').replace(/\s+received$/i, '') }}</span>
+                          <span class="text-slate-600">/</span>
+                          <span class="text-sky-300/90">↑ {{ (peer.transferTx || '0 B').replace(/\s+sent$/i, '') }}</span>
+                        </span>
+                      </template>
                     </div>
                   </div>
                 </div>
@@ -780,34 +810,36 @@
                 <div class="flex flex-wrap items-center gap-1.5 shrink-0 self-end sm:self-center">
                   <button
                     @click="openPeerLogsModal(peer)"
-                    class="px-2 py-1 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-cyan-300 rounded text-[11px] transition flex items-center space-x-1 cursor-pointer"
+                    class="h-8 px-2.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-cyan-300 rounded-lg text-[11px] font-medium transition inline-flex items-center gap-1 cursor-pointer"
                     title="Lihat riwayat handshake, endpoint, dan log aktivitas user ini"
                   >
-                    <Icon icon="lucide:activity" class="w-3 h-3 text-cyan-400" />
+                    <Icon icon="lucide:activity" class="w-3.5 h-3.5 text-cyan-400" />
                     <span class="hidden md:inline">Log</span>
                   </button>
 
                   <button
                     @click="viewPeerConfig(peer)"
-                    class="px-2 py-1 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded text-[11px] transition flex items-center space-x-1 cursor-pointer"
+                    class="h-8 px-2.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded-lg text-[11px] font-medium transition inline-flex items-center gap-1 cursor-pointer"
                     title="Lihat atau salin file konfigurasi .conf / QR Code"
                   >
-                    <Icon icon="lucide:file-code" class="w-3 h-3 text-blue-400" />
+                    <Icon icon="lucide:file-code" class="w-3.5 h-3.5 text-blue-400" />
                     <span class="hidden md:inline">Config</span>
                   </button>
 
                   <button
                     @click="downloadPeerConfig(peer)"
-                    class="p-1.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-emerald-400 rounded transition cursor-pointer"
+                    class="w-8 h-8 flex items-center justify-center bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-emerald-400 rounded-lg transition cursor-pointer"
                     title="Download file .conf ke komputer"
                   >
                     <Icon icon="lucide:download" class="w-3.5 h-3.5" />
                   </button>
 
+                  <span class="hidden sm:block w-px h-5 bg-[#262c3d] mx-0.5"></span>
+
                   <button
                     @click="openEditPeerModal(peer)"
                     :disabled="isActionLoading"
-                    class="p-1.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded transition cursor-pointer disabled:opacity-50"
+                    class="w-8 h-8 flex items-center justify-center bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded-lg transition cursor-pointer disabled:opacity-50"
                     title="Edit nama atau AllowedIPs peer ini"
                   >
                     <Icon icon="lucide:pencil" class="w-3.5 h-3.5" />
@@ -817,7 +849,7 @@
                     @click="togglePeerEnabled(peer)"
                     :disabled="isActionLoading"
                     :class="[
-                      'p-1.5 rounded border transition cursor-pointer disabled:opacity-50',
+                      'w-8 h-8 flex items-center justify-center rounded-lg border transition cursor-pointer disabled:opacity-50',
                       peer.isDisabled
                         ? 'bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-300 border-emerald-700/40'
                         : 'bg-amber-950/30 hover:bg-amber-900/50 text-amber-300 border-amber-700/40'
@@ -830,7 +862,7 @@
                   <button
                     @click="rotatePeerKey(peer)"
                     :disabled="isActionLoading"
-                    class="p-1.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-violet-300 rounded transition cursor-pointer disabled:opacity-50"
+                    class="w-8 h-8 flex items-center justify-center bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-violet-300 rounded-lg transition cursor-pointer disabled:opacity-50"
                     title="Rotate kunci (buat keypair & QR baru tanpa hapus user)"
                   >
                     <Icon icon="lucide:refresh-ccw" class="w-3.5 h-3.5" />
@@ -839,7 +871,7 @@
                   <button
                     @click="confirmDeletePeer(peer)"
                     :disabled="isActionLoading"
-                    class="p-1.5 bg-rose-950/30 hover:bg-rose-900/50 text-rose-400 border border-rose-800/40 rounded transition cursor-pointer disabled:opacity-50"
+                    class="w-8 h-8 flex items-center justify-center bg-rose-950/30 hover:bg-rose-900/50 text-rose-400 border border-rose-800/40 rounded-lg transition cursor-pointer disabled:opacity-50"
                     title="Hapus user ini"
                   >
                     <Icon icon="lucide:trash-2" class="w-3.5 h-3.5" />

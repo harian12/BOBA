@@ -492,7 +492,7 @@ export function buildWireguardStatusCheckCommand(
     `echo "TARGET_IFACE=${iface}"`,
     'command -v wg >/dev/null 2>&1 && echo "INSTALLED=true" || echo "INSTALLED=false"',
     'command -v wg-quick >/dev/null 2>&1 && echo "WG_QUICK=true" || echo "WG_QUICK=false"',
-    `echo "INTERFACES=$(${listInterfaces})"`,
+    `printf 'INTERFACES=' ; ${listInterfaces} ; echo ''`,
     `${sudo}test -f ${confPath} 2>/dev/null && echo "HAS_CONFIG=true" || echo "HAS_CONFIG=false"`,
     `test -d /etc/wireguard && ! ${sudo}test -r /etc/wireguard 2>/dev/null && echo "CONFIG_DENIED=true" || echo "CONFIG_DENIED=false"`,
     `${sudo}wg show ${iface} 2>/dev/null || wg show ${iface} 2>/dev/null || echo "WG_DOWN"`,
@@ -516,23 +516,25 @@ export function parseWireguardStatus(rawOutput: string): WireguardServerStatus {
   const configDeniedFlag = rawOutput.includes('CONFIG_DENIED=true');
   const targetIfaceMatch = rawOutput.match(/^TARGET_IFACE=([a-zA-Z0-9][a-zA-Z0-9_\-]{0,14})$/m);
   const interfacesMatch = rawOutput.match(/^INTERFACES=(.*)$/m);
-  const availableInterfaces = interfacesMatch?.[1]
+  const sortWgInterfaces = (list: string[]): string[] =>
+    list.sort((a, b) => {
+      if (a === 'wg0') return -1;
+      if (b === 'wg0') return 1;
+      const aWg = /^wg(\d+)$/.exec(a);
+      const bWg = /^wg(\d+)$/.exec(b);
+      if (aWg && bWg) return Number(aWg[1]) - Number(bWg[1]);
+      if (aWg) return -1;
+      if (bWg) return 1;
+      return a.localeCompare(b, undefined, { numeric: true });
+    });
+  const parsedInterfaces = interfacesMatch?.[1]
     ? Array.from(new Set(
         interfacesMatch[1]
           .trim()
           .split(/\s+/)
           .filter(name => isValidWgInterfaceName(name))
-      )).sort((a, b) => {
-        if (a === 'wg0') return -1;
-        if (b === 'wg0') return 1;
-        const aWg = /^wg(\d+)$/.exec(a);
-        const bWg = /^wg(\d+)$/.exec(b);
-        if (aWg && bWg) return Number(aWg[1]) - Number(bWg[1]);
-        if (aWg) return -1;
-        if (bWg) return 1;
-        return a.localeCompare(b, undefined, { numeric: true });
-      })
-    : undefined;
+      ))
+    : [];
 
   let isActive = false;
   let sawInterfaceSection = false;
@@ -779,6 +781,14 @@ export function parseWireguardStatus(rawOutput: string): WireguardServerStatus {
     : hasConfPeerEndpoint
       ? 'client'
       : 'unknown';
+
+  const finalInterfaces = new Set(parsedInterfaces);
+  if ((isActive || hasConfigFlag === true || sawInterfaceSection) && isValidWgInterfaceName(interfaceName)) {
+    finalInterfaces.add(interfaceName);
+  }
+  const availableInterfaces = finalInterfaces.size > 0
+    ? sortWgInterfaces(Array.from(finalInterfaces))
+    : undefined;
 
   return {
     isInstalled,
