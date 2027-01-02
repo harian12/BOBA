@@ -20,6 +20,7 @@ import {
   isSafeBackupArchiveEntry,
   isIpCoveredByIgnoreList,
   parseIniSections,
+  parseFail2banFilterPreview,
   serializeDefaultConfigToJailLocal,
   serializeJailDropIn,
   buildFail2banStatusCommand,
@@ -438,4 +439,35 @@ Matched lines:
   assert.ok(restoreCmd.includes('tar -tvzf'));
   assert.ok(restoreCmd.includes('.boba-pre-restore-'));
   assert.ok(restoreCmd.includes('BACKUP_RESTORED_OK'));
+});
+
+test('parseFail2banFilterPreview parses multi-line regexes without stripping inline # or ;', () => {
+  const sample = `[INCLUDES]
+before = common.conf
+after = nginx-extra.local
+
+[Definition]
+# Comment line should be ignored
+; Semicolon comment line should be ignored
+prefregex = ^<HOST> .* "(?:GET|POST) <F-CONTENT>.*</F-CONTENT>
+failregex =
+    ^<HOST> -.*"(?:GET|POST) /\\.env(?:[/?#\\s]|$).*$
+    ^<HOST> -.*"(?:GET|POST) /\\.git(?:[/?#\\s]|$).*$
+    ^<HOST> -.*php://filter.*$
+    ^<HOST> -.*\\.(?:\\.|%2e)/(?:\\.|%2e).*$ ;keep-me #keep-hash
+ignoreregex = ^<HOST> -.*"/healthz".*$
+datepattern = {^LN-BEG}%%d/%%b/%%Y:%%H:%%M:%%S
+`;
+  const preview = parseFail2banFilterPreview(sample);
+  assert.deepEqual(preview.includesBefore, ['common.conf']);
+  assert.deepEqual(preview.includesAfter, ['nginx-extra.local']);
+  assert.equal(preview.failregex.length, 4);
+  assert.ok(preview.failregex[0]!.includes('\\.env'));
+  assert.ok(preview.failregex[1]!.includes('\\.git'));
+  assert.ok(preview.failregex[2]!.includes('php://filter'));
+  assert.ok(preview.failregex[3]!.includes(';keep-me #keep-hash'));
+  assert.deepEqual(preview.ignoreregex, ['^<HOST> -.*"/healthz".*$']);
+  assert.ok(preview.prefregex.includes('<F-CONTENT>'));
+  assert.equal(preview.datepattern, '{^LN-BEG}%%d/%%b/%%Y:%%H:%%M:%%S');
+  assert.equal(preview.rawContent.includes('# Comment line should be ignored'), true);
 });

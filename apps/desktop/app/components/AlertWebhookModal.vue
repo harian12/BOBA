@@ -100,7 +100,7 @@
                 </div>
                 <div class="flex items-center gap-1.5">
                   <label class="inline-flex items-center gap-1 text-[11px] mr-1 cursor-pointer">
-                    <input type="checkbox" :checked="ch.enabled" @change="toggleChannel(ch.id)" class="rounded" />
+                    <input type="checkbox" :checked="ch.enabled" @change="toggleChannel(ch.id, $event)" class="rounded" />
                     <span>Aktif</span>
                   </label>
                   <button @click="sendTestChannel(ch)" :disabled="testingId === ch.id" class="px-2.5 py-1 rounded bg-[#182135] hover:bg-[#22304c] text-emerald-300 text-[11px] cursor-pointer">
@@ -353,9 +353,22 @@ async function addChannel() {
   }
 }
 
-async function toggleChannel(id: string) {
+async function toggleChannel(id: string, event?: Event) {
   const ch = channels.value.find((c) => c.id === id);
   if (!ch) return;
+  if (ch.enabled) {
+    const ok = await dialogStore.confirm({
+      title: `Nonaktifkan Channel "${ch.name}"?`,
+      description: 'Notifikasi alert tidak akan lagi dikirim ke channel ini sampai diaktifkan kembali.',
+      confirmText: 'Nonaktifkan',
+      cancelText: 'Batal',
+      isDestructive: false,
+    });
+    if (!ok) {
+      if (event?.target instanceof HTMLInputElement) event.target.checked = true;
+      return;
+    }
+  }
   ch.enabled = !ch.enabled;
   await saveChannelsMeta();
 }

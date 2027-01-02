@@ -97,7 +97,7 @@
                 </button>
                 <button @click="openEditProfile(activeProfile)" :disabled="isRunning" class="px-2.5 py-1.5 rounded-lg bg-[#182135] hover:bg-[#22304c] border border-[#2a344c] text-xs text-slate-200 cursor-pointer">Edit</button>
                 <button @click="deleteProfile(activeProfile)" :disabled="isRunning" class="px-2.5 py-1.5 rounded-lg bg-rose-950/50 hover:bg-rose-900/70 text-rose-300 text-xs cursor-pointer">Hapus</button>
-                <button v-if="isRunning" @click="stopActiveStream" class="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold cursor-pointer">Hentikan</button>
+                <button v-if="isRunning" @click="confirmStopActiveStream" class="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold cursor-pointer">Hentikan</button>
                 <button v-else @click="startDeploy" :disabled="isPreflighting" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer">Deploy Sekarang</button>
               </div>
             </div>
@@ -415,6 +415,18 @@ function appendLog(chunk: string) {
       });
     }, 80);
   }
+}
+
+async function confirmStopActiveStream() {
+  const ok = await dialogStore.confirm({
+    title: 'Hentikan Stream Deploy?',
+    description: 'Aliran output deploy akan dihentikan. Proses yang sedang berjalan di server mungkin tetap berlanjut sampai selesai.',
+    confirmText: 'Hentikan',
+    cancelText: 'Batal',
+    isDestructive: true,
+  });
+  if (!ok) return;
+  await stopActiveStream();
 }
 
 async function stopActiveStream() {

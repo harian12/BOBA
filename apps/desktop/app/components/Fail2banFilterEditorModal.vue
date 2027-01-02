@@ -1,6 +1,6 @@
 <template>
   <div
-    class="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3"
+    class="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3"
     @click.self="$emit('close')"
   >
     <div class="bg-[#12151e] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden text-slate-200">
@@ -89,7 +89,7 @@
             />
             <datalist id="f2b-regex-logs">
               <option value="systemd-journal" />
-              <option v-for="lp in existingLogPaths" :key="lp" :value="lp" />
+              <option v-for="lp in suggestedTestLogs" :key="lp" :value="lp" />
             </datalist>
             <button
               type="button"
@@ -99,6 +99,23 @@
             >
               <Icon :icon="isTesting ? 'lucide:loader-2' : 'lucide:play'" :class="['w-3.5 h-3.5', isTesting ? 'animate-spin' : '']" />
               <span>{{ isTesting ? 'Menguji...' : 'Uji Regex' }}</span>
+            </button>
+          </div>
+          <div v-if="suggestedTestLogs.length > 0" class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[10px] text-slate-500">Pilih log:</span>
+            <button
+              v-for="lp in suggestedTestLogs.slice(0, 6)"
+              :key="lp"
+              type="button"
+              @click="testLogSource = lp"
+              :class="[
+                'px-2 py-0.5 rounded border text-[10px] font-mono transition cursor-pointer',
+                testLogSource === lp
+                  ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
+                  : 'bg-[#171c29] hover:bg-[#22293c] border-[#293247] text-slate-300'
+              ]"
+            >
+              {{ lp }}
             </button>
           </div>
 
@@ -160,8 +177,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { Icon } from '@iconify/vue';
+import { useDialogStore } from '../stores/dialogStore.js';
 import { isValidFilterName, type Fail2banRegexTestResult } from '../utils/fail2banManager.js';
 
 const props = defineProps<{
@@ -170,6 +188,7 @@ const props = defineProps<{
   content: string;
   isNew: boolean;
   existingLogPaths: string[];
+  preferredLogPaths?: string[];
   isSaving: boolean;
   isTesting: boolean;
   testResult: Fail2banRegexTestResult | null;
@@ -181,24 +200,40 @@ const emit = defineEmits<{
   (e: 'test', payload: { filterName: string; logSource: string }): void;
 }>();
 
+const suggestedTestLogs = computed(() =>
+  Array.from(new Set([...(props.preferredLogPaths || []), ...props.existingLogPaths].filter(Boolean)))
+);
+
 const localName = ref(props.name);
 const localKind = ref<'conf' | 'local'>(props.kind);
 const localContent = ref(props.content);
-const testLogSource = ref(props.existingLogPaths[0] || 'systemd-journal');
+const testLogSource = ref(suggestedTestLogs.value[0] || 'systemd-journal');
 const errorMsg = ref('');
 
 watch(
-  () => [props.name, props.kind, props.content],
+  () => [props.name, props.kind, props.content, props.preferredLogPaths],
   () => {
     localName.value = props.name;
     localKind.value = props.kind;
     localContent.value = props.content;
-    testLogSource.value = props.existingLogPaths[0] || 'systemd-journal';
+    testLogSource.value = suggestedTestLogs.value[0] || 'systemd-journal';
     errorMsg.value = '';
   }
 );
 
-function applyStarterTemplate() {
+const dialogStore = useDialogStore();
+
+async function applyStarterTemplate() {
+  if (localContent.value.trim()) {
+    const ok = await dialogStore.confirm({
+      title: 'Ganti Isi Filter dengan Template Dasar?',
+      description: 'Isi konfigurasi filter yang sedang tampil di editor akan diganti seluruhnya.',
+      confirmText: 'Ganti',
+      cancelText: 'Batal',
+      isDestructive: false,
+    });
+    if (!ok) return;
+  }
   localContent.value = `[Definition]
 failregex = ^.*Failed login for .* from <HOST>.*$
 ignoreregex =

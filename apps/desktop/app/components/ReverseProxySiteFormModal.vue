@@ -308,6 +308,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { Icon } from '@iconify/vue';
+import { useDialogStore } from '../stores/dialogStore.js';
 import {
   generateCaddySiteBlock,
   generateNginxServerBlock,
@@ -420,8 +421,23 @@ const previewConfig = computed(() => {
   }
 });
 
-function submit() {
+const dialogStore = useDialogStore();
+
+async function submit() {
   if (validationErrors.value.length > 0) return;
+  if (isEditing.value && draft.engine === 'nginx' && (editingHasSsl.value || editingIsMultiServer.value)) {
+    const reasons: string[] = [];
+    if (editingHasSsl.value) reasons.push('blok SSL (listen 443 ssl)');
+    if (editingIsMultiServer.value) reasons.push(`${props.editingSite?.serverBlockCount} blok server { ... }`);
+    const ok = await dialogStore.confirm({
+      title: 'Timpa Config Nginx Melalui Form Visual?',
+      description: `File ini berisi ${reasons.join(' dan ')}. Menyimpan dari form visual akan menggantinya dengan satu blok HTTP standar. Gunakan Raw Config jika ingin mempertahankan config SSL/multi-server.`,
+      confirmText: 'Tetap Timpa',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   emit('save', {
     draft: {
       ...draft,

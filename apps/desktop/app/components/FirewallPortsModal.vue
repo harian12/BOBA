@@ -655,6 +655,14 @@ async function toggleUfw() {
 }
 
 async function reloadUfw() {
+  const ok = await dialogStore.confirm({
+    title: 'Reload Firewall UFW?',
+    description: 'Semua aturan UFW yang ada akan dimuat ulang dan langsung diterapkan ke firewall server.',
+    confirmText: 'Reload',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!ok) return;
   await execUfwAction('reload');
 }
 
@@ -706,6 +714,18 @@ async function submitAddRule() {
   if (from && !isValidCidrOrIp(from)) {
     dialogStore.showToast('Alamat IP/CIDR sumber tidak valid.', 'error');
     return;
+  }
+
+  if (action === 'deny' || action === 'reject') {
+    const targetDesc = from ? `dari ${from} ke port ${portInput}` : `ke port ${portInput}`;
+    const ok = await dialogStore.confirm({
+      title: `Tambahkan Rule ${action.toUpperCase()}?`,
+      description: `Rule "${action} ${targetDesc}" akan langsung memblokir trafik. Pastikan tidak memblokir port SSH yang sedang Anda pakai.`,
+      confirmText: `Simpan ${action.toUpperCase()}`,
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
   }
 
   isActionLoading.value = true;

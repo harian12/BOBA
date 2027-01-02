@@ -1018,7 +1018,7 @@
                     <div class="flex items-center justify-end space-x-1.5">
                       <!-- Restart / Try Start -->
                       <button
-                        @click="runServiceAction(u, 'restart')"
+                        @click="confirmRestartService(u)"
                         :disabled="actionLoadingId === u.unit"
                         class="px-2 py-1 bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 rounded text-xs transition flex items-center space-x-1 disabled:opacity-50"
                         title="Restart Service"
@@ -1085,7 +1085,7 @@
               </div>
               <div class="pt-2.5 border-t border-rose-950/60 flex items-center justify-end space-x-1.5 mt-auto">
                 <button
-                  @click="runServiceAction(u, 'restart')"
+                  @click="confirmRestartService(u)"
                   :disabled="actionLoadingId === u.unit"
                   class="px-2 py-1 bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 rounded text-xs transition flex items-center space-x-1 disabled:opacity-50"
                   title="Restart Service"
@@ -1519,6 +1519,14 @@ function enableSudoAndRetry() {
 }
 
 async function runDaemonReload() {
+  const ok = await dialogStore.confirm({
+    title: 'Jalankan systemctl daemon-reload?',
+    description: 'Semua file unit systemd yang diubah akan langsung dimuat ulang oleh sistem.',
+    confirmText: 'Daemon-Reload',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!ok) return;
   actionLoadingId.value = 'daemon-reload';
   try {
     const cmd = buildSystemdCommand('systemctl daemon-reload', useSudo.value);
@@ -1617,6 +1625,16 @@ async function toggleEnableService(u: SystemdUnit) {
   if (!safe) return;
   const isCurrentlyEnabled = u.enabled === 'enabled';
   const nextAction = isCurrentlyEnabled ? 'disable' : 'enable';
+  if (isCurrentlyEnabled) {
+    const ok = await dialogStore.confirm({
+      title: `Nonaktifkan Autostart "${u.unit}"?`,
+      description: `Service "${u.unit}" tidak akan otomatis berjalan saat server reboot (systemctl disable). Pastikan ini bukan service kritis seperti sshd/nginx/database.`,
+      confirmText: 'Disable Boot',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
 
   actionLoadingId.value = u.unit;
   try {
@@ -1637,6 +1655,14 @@ async function toggleEnableService(u: SystemdUnit) {
 async function resetFailedService(u: SystemdUnit) {
   const safe = safeUnitName(u.unit);
   if (!safe) return;
+  const ok = await dialogStore.confirm({
+    title: `Reset Status Failed "${u.unit}"?`,
+    description: 'Status failed dan penghitung error akan dibersihkan (systemctl reset-failed). Ini tidak memperbaiki penyebab crash.',
+    confirmText: 'Reset',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!ok) return;
   actionLoadingId.value = u.unit;
   try {
     const cmd = buildSystemdCommand(`systemctl reset-failed '${safe}'`, useSudo.value);
@@ -1655,6 +1681,16 @@ async function resetFailedService(u: SystemdUnit) {
 async function runTimerAction(t: SystemdTimer, action: 'start' | 'stop' | 'restart') {
   const safe = safeUnitName(t.unit);
   if (!safe) return;
+  if (action === 'restart') {
+    const ok = await dialogStore.confirm({
+      title: `Restart Timer "${t.unit}"?`,
+      description: `Jadwal timer "${t.unit}" akan dimulai ulang langsung di server.`,
+      confirmText: 'Restart Timer',
+      cancelText: 'Batal',
+      isDestructive: false,
+    });
+    if (!ok) return;
+  }
   actionLoadingId.value = t.unit;
   try {
     const cmd = buildSystemdCommand(`systemctl ${action} '${safe}'`, useSudo.value);
@@ -1673,6 +1709,16 @@ async function runTimerAction(t: SystemdTimer, action: 'start' | 'stop' | 'resta
 async function runSocketAction(s: SystemdSocket, action: 'start' | 'stop' | 'restart') {
   const safe = safeUnitName(s.unit);
   if (!safe) return;
+  if (action === 'restart') {
+    const ok = await dialogStore.confirm({
+      title: `Restart Socket "${s.unit}"?`,
+      description: `Me-restart socket "${s.unit}" (misalnya sshd.socket atau docker.socket) dapat langsung memutus koneksi aktif.`,
+      confirmText: 'Restart Socket',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   actionLoadingId.value = s.unit;
   try {
     const cmd = buildSystemdCommand(`systemctl ${action} '${safe}'`, useSudo.value);

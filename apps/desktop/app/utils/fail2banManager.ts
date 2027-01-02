@@ -91,6 +91,16 @@ export interface Fail2banRegexTestResult {
   ok: boolean;
 }
 
+export interface Fail2banFilterPreview {
+  failregex: string[];
+  ignoreregex: string[];
+  prefregex: string;
+  datepattern: string;
+  includesBefore: string[];
+  includesAfter: string[];
+  rawContent: string;
+}
+
 export const FAIL2BAN_BACKUP_DIR = '/var/backups/boba-fail2ban';
 
 export const DEFAULT_FAIL2BAN_CONFIG: Fail2banDefaultConfig = {
@@ -407,6 +417,59 @@ export function parseIniSections(content: string): Record<string, Record<string,
   }
 
   return result;
+}
+
+/**
+ * Parse a Fail2ban filter `.conf`/`.local` file for read-only display in the UI.
+ * Unlike generic INI parsing, inline `#` / `;` characters inside regex values are
+ * preserved verbatim; only standalone comment lines starting with `#` or `;` are skipped.
+ */
+export function parseFail2banFilterPreview(content: string): Fail2banFilterPreview {
+  const rawContent = (content ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const sections: Record<string, Record<string, string[]>> = {};
+  let currentSection = '';
+  let lastKey = '';
+
+  for (const rawLine of rawContent.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+
+    if ((rawLine.startsWith(' ') || rawLine.startsWith('\t')) && currentSection && lastKey) {
+      sections[currentSection]![lastKey]!.push(trimmed);
+      continue;
+    }
+
+    const secMatch = trimmed.match(/^\[([^\]]+)\]$/);
+    if (secMatch) {
+      currentSection = secMatch[1]!.trim().toUpperCase();
+      if (!sections[currentSection]) sections[currentSection] = {};
+      lastKey = '';
+      continue;
+    }
+
+    if (!currentSection) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    const firstVal = trimmed.slice(eqIdx + 1).trim();
+    sections[currentSection]![key] = firstVal ? [firstVal] : [];
+    lastKey = key;
+  }
+
+  const def = sections['DEFINITION'] || {};
+  const inc = sections['INCLUDES'] || {};
+  const splitWords = (lines?: string[]) =>
+    (lines || []).join(' ').split(/\s+/).map((w) => w.trim()).filter(Boolean);
+
+  return {
+    failregex: (def['failregex'] || []).filter(Boolean),
+    ignoreregex: (def['ignoreregex'] || []).filter(Boolean),
+    prefregex: (def['prefregex'] || []).join('\n').trim(),
+    datepattern: (def['datepattern'] || []).join('\n').trim(),
+    includesBefore: splitWords(inc['before']),
+    includesAfter: splitWords(inc['after']),
+    rawContent,
+  };
 }
 
 export function extractDefaultConfigFromIni(sections: Record<string, Record<string, string>>): Fail2banDefaultConfig {

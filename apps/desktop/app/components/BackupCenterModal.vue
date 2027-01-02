@@ -415,6 +415,14 @@ async function handleSaveJob(payload: { job: BackupJobConfig; dbPassword?: strin
 }
 
 async function runJobNow(job: BackupJobConfig) {
+  const ok = await dialogStore.confirm({
+    title: `Jalankan Backup "${job.name}" Sekarang?`,
+    description: 'Proses backup akan langsung dimulai di background pada server.',
+    confirmText: 'Jalankan',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!ok) return;
   const next = new Set(busyJobs.value);
   next.add(job.id);
   busyJobs.value = next;

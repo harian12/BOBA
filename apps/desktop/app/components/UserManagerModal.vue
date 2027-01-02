@@ -522,19 +522,24 @@ async function handleSaveEditUser() {
   if (statements.length === 0) return;
 
   const orig = editingUser.value;
+  const pgFlagsChanged =
+    isPostgres.value &&
+    (editOriginalPgFlags.value.superuser !== editForm.value.pgFlags.superuser ||
+      editOriginalPgFlags.value.createrole !== editForm.value.pgFlags.createrole ||
+      editOriginalPgFlags.value.createdb !== editForm.value.pgFlags.createdb ||
+      editOriginalPgFlags.value.login !== editForm.value.pgFlags.login);
   const isRisky =
-    ((orig.is_superuser || orig.username.toLowerCase() === 'root') &&
-      (statements.some((s) => s.kind === 'rename') || editForm.value.mysqlGlobalPrivilege === 'usage')) ||
-    (isPostgres.value &&
-      ((editOriginalPgFlags.value.superuser && !editForm.value.pgFlags.superuser) ||
-        (editOriginalPgFlags.value.login && !editForm.value.pgFlags.login))) ||
-    (!isPostgres.value && editForm.value.mysqlGlobalPrivilege === 'usage');
+    Boolean(editForm.value.password) ||
+    statements.some((s) => s.kind === 'rename') ||
+    pgFlagsChanged ||
+    (!isPostgres.value && editForm.value.mysqlGlobalPrivilege !== 'unchanged');
 
   if (isRisky) {
     const confirmed = await dialogStore.confirm({
       title: `Konfirmasi Perubahan User ${orig.username}?`,
-      description: 'Perubahan ini mengubah identitas atau mencabut hak akses penting. Pastikan tidak memutus koneksi aplikasi yang aktif.',
+      description: 'Perubahan ini mengubah identitas, password, atau hak akses akun database. Pastikan tidak memutus koneksi aplikasi yang aktif.',
       confirmText: 'Simpan Perubahan',
+      cancelText: 'Batal',
       isDestructive: true,
     });
     if (!confirmed) return;

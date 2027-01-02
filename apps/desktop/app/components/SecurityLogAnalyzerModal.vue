@@ -673,6 +673,14 @@ async function banIpFail2ban(ip: string, whitelisted: boolean) {
     dialogStore.showToast(guard.reason || 'IP dilindungi dari pemblokiran.', 'warning');
     return;
   }
+  const ok = await dialogStore.confirm({
+    title: `Ban IP ${ip} di Fail2ban?`,
+    description: `IP ${ip} akan langsung diblokir pada jail "${selectedJail.value}". Pastikan bukan IP tepercaya Anda.`,
+    confirmText: 'Ban IP',
+    cancelText: 'Batal',
+    isDestructive: true,
+  });
+  if (!ok) return;
   setBusy(ip, true);
   try {
     const cmd = buildQuickBanFail2banCommand(selectedJail.value, ip, useSudo.value && !sudoPass.value);
@@ -687,6 +695,14 @@ async function banIpFail2ban(ip: string, whitelisted: boolean) {
 }
 
 async function unbanIp(ip: string, jail: string) {
+  const ok = await dialogStore.confirm({
+    title: `Unban IP ${ip}?`,
+    description: `Blokir untuk IP ${ip} di jail "${jail}" akan dilepas sehingga IP dapat mengakses server kembali.`,
+    confirmText: 'Unban',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!ok) return;
   setBusy(ip, true);
   try {
     const cmd = buildQuickUnbanFail2banCommand(jail, ip, useSudo.value && !sudoPass.value);
@@ -706,6 +722,14 @@ async function denyIpUfw(ip: string, whitelisted: boolean) {
     dialogStore.showToast(guard.reason || 'IP dilindungi dari pemblokiran.', 'warning');
     return;
   }
+  const ok = await dialogStore.confirm({
+    title: `Blokir IP ${ip} di UFW?`,
+    description: `Rule permanen "ufw deny from ${ip}" akan ditambahkan ke firewall server.`,
+    confirmText: 'Blokir UFW',
+    cancelText: 'Batal',
+    isDestructive: true,
+  });
+  if (!ok) return;
   setBusy(ip, true);
   try {
     const cmd = buildQuickUfwDenyCommand(ip, useSudo.value && !sudoPass.value);

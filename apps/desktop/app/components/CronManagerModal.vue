@@ -441,6 +441,14 @@ const doSaveJobs = async (newJobsList: CronJobItem[]) => {
 };
 
 const runJob = async (job: CronJobItem) => {
+  const ok = await dialogStore.confirm({
+    title: 'Jalankan Cron Job Sekarang?',
+    description: `Perintah berikut akan segera dieksekusi di server:\n${job.command}`,
+    confirmText: 'Jalankan',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!ok) return;
   runningJobId.value = job.id;
   try {
     dialogStore.showToast('Menjalankan cron job...', 'info', 2000);
@@ -486,6 +494,16 @@ const deleteJob = async (job: CronJobItem) => {
 };
 
 const toggleJob = async (job: CronJobItem) => {
+  if (job.enabled) {
+    const ok = await dialogStore.confirm({
+      title: 'Nonaktifkan Cron Job?',
+      description: `Jadwal otomatis untuk perintah berikut akan dimatikan di crontab:\n${job.command}`,
+      confirmText: 'Nonaktifkan',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   const newJobs = jobs.value.map(j => {
     if (j.id === job.id) return { ...j, enabled: !j.enabled };
     return j;

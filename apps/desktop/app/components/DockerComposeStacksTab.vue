@@ -435,7 +435,7 @@
           <button
             v-if="actionStreamId"
             type="button"
-            @click="stopActionStream"
+            @click="confirmStopActionStream"
             class="px-2 py-0.5 rounded bg-rose-950 hover:bg-rose-900 border border-rose-700 text-rose-300 text-[11px] cursor-pointer"
           >
             Hentikan
@@ -1061,6 +1061,18 @@ function flushActionBuf() {
   nextTick(() => {
     if (actionOutputRef.value) actionOutputRef.value.scrollTop = actionOutputRef.value.scrollHeight;
   });
+}
+
+async function confirmStopActionStream() {
+  const ok = await dialogStore.confirm({
+    title: 'Hentikan Stream Log / Aksi?',
+    description: 'Aliran output di UI akan dihentikan. Perintah Docker Compose yang sudah dikirim ke server mungkin masih berjalan sebentar.',
+    confirmText: 'Hentikan',
+    cancelText: 'Batal',
+    isDestructive: true,
+  });
+  if (!ok) return;
+  await stopActionStream();
 }
 
 async function stopActionStream() {

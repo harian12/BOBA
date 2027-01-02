@@ -2327,6 +2327,25 @@ async function installWireguard() {
 
 // Service Controls (Start, Stop, Restart)
 async function toggleService(action: 'start' | 'stop' | 'restart') {
+  if (action === 'stop') {
+    const ok = await dialogStore.confirm({
+      title: `Hentikan WireGuard (${activeInterface.value})?`,
+      description: `Semua koneksi VPN dan peer pada interface ${activeInterface.value} akan terputus sampai service dijalankan kembali.`,
+      confirmText: 'Hentikan',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  } else if (action === 'restart') {
+    const ok = await dialogStore.confirm({
+      title: `Restart WireGuard (${activeInterface.value})?`,
+      description: `Tunnel VPN pada interface ${activeInterface.value} akan terputus sesaat selama service dimulai ulang.`,
+      confirmText: 'Restart',
+      cancelText: 'Batal',
+      isDestructive: false,
+    });
+    if (!ok) return;
+  }
   isActionLoading.value = true;
   try {
     const cmd = buildServiceControlCommand(action, effSudo.value, undefined, activeInterface.value);
@@ -2383,6 +2402,15 @@ async function submitOptimizeNetwork() {
     optimizeError.value = 'Pilih minimal satu opsi optimasi atau isi nilai MTU.';
     return;
   }
+
+  const confirmed = await dialogStore.confirm({
+    title: `Terapkan Optimasi Jaringan (${activeInterface.value})?`,
+    description: 'Pengaturan MTU, sysctl (99-wireguard.conf), dan aturan iptables akan diperbarui langsung di server.',
+    confirmText: 'Terapkan',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!confirmed) return;
 
   isOptimizing.value = true;
   optimizeLogs.value = `Menerapkan optimasi jaringan pada ${activeInterface.value}...\n`;
@@ -2714,6 +2742,16 @@ async function submitEditPeer() {
 // Toggle Peer Enable/Disable (Pause without delete)
 async function togglePeerEnabled(peer: WireguardPeer) {
   const enable = Boolean(peer.isDisabled);
+  if (!enable) {
+    const ok = await dialogStore.confirm({
+      title: `Nonaktifkan Peer "${peer.name}"?`,
+      description: `Koneksi VPN untuk "${peer.name}" (${peer.allowedIps || peer.publicKey.slice(0, 12)}) akan diputus sementara tanpa menghapus config.`,
+      confirmText: 'Nonaktifkan',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   isActionLoading.value = true;
   try {
     const cmd = buildTogglePeerEnabledCommand(

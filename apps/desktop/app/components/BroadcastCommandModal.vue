@@ -598,6 +598,20 @@ async function runBroadcast(retryFailedOnly: boolean) {
 
   if (sessions.length === 0) return;
 
+  if (!risk.value.requiresConfirmPhrase) {
+    const preview = rawCmd.length > 140 ? `${rawCmd.slice(0, 140)}...` : rawCmd;
+    const ok = await dialogStore.confirm({
+      title: retryFailedOnly
+        ? `Ulangi perintah ke ${sessions.length} server yang gagal?`
+        : `Jalankan perintah ke ${sessions.length} server?`,
+      description: `Perintah akan dijalankan serentak:\n${preview}`,
+      confirmText: retryFailedOnly ? 'Ulangi' : 'Jalankan',
+      cancelText: 'Batal',
+      isDestructive: risk.value.level === 'caution',
+    });
+    if (!ok) return;
+  }
+
   const seq = ++runSeq;
   isRunning.value = true;
   cancelRequested.value = false;

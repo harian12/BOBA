@@ -1034,6 +1034,17 @@ async function handleSaveSite(payload: { draft: ReverseProxySiteDraft; siteId?: 
 
 async function toggleNginxSite(site: ReverseProxySite) {
   const nextEnabled = !site.enabled;
+  if (!nextEnabled) {
+    const label = site.domains.length > 0 ? site.domains.join(', ') : site.filename;
+    const ok = await dialogStore.confirm({
+      title: `Nonaktifkan site ${label}?`,
+      description: `Site "${site.filename}" akan dimatikan dan Nginx akan di-reload. Website tidak dapat diakses sampai diaktifkan kembali.`,
+      confirmText: 'Nonaktifkan',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   isActionBusy.value = true;
   try {
     const out = await exec(buildToggleNginxSiteCommand(site, status.value.nginxLayout, nextEnabled, effSudo.value));
@@ -1194,6 +1205,15 @@ async function runServiceAction(engine: 'nginx' | 'caddy', action: ProxyServiceA
       confirmText: 'Hentikan',
       cancelText: 'Batal',
       isDestructive: true,
+    });
+    if (!ok) return;
+  } else if (action === 'restart') {
+    const ok = await dialogStore.confirm({
+      title: `Restart ${engine}?`,
+      description: 'Koneksi aktif ke website di belakang reverse proxy akan terputus sesaat saat restart.',
+      confirmText: 'Restart',
+      cancelText: 'Batal',
+      isDestructive: false,
     });
     if (!ok) return;
   }

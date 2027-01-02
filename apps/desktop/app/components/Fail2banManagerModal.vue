@@ -415,6 +415,10 @@
                   <div class="text-[11px] text-slate-400 flex items-center gap-x-2 gap-y-0.5 flex-wrap font-mono">
                     <span v-if="item.port">port: <span class="text-slate-300">{{ item.port }}</span></span>
                     <span v-if="item.filter">· filter: <span class="text-slate-300">{{ item.filter }}</span></span>
+                    <span v-if="item.maxretry || item.findtime || item.bantime">
+                      · <span class="text-slate-300">{{ item.maxretry || status.defaultConfig.maxretry }}x/{{ item.findtime || status.defaultConfig.findtime }} → ban {{ item.bantime || status.defaultConfig.bantime }}</span>
+                    </span>
+                    <span v-if="item.runtime && item.runtime.fileList.length > 0">· <span class="text-slate-300 tabular-nums">{{ item.runtime.fileList.length }} log</span></span>
                     <span v-if="item.runtime">· gagal: <span class="text-amber-300 tabular-nums">{{ item.runtime.currentlyFailed }}/{{ item.runtime.totalFailed }}</span></span>
                     <span v-if="item.runtime">· ban total: <span class="text-rose-300 tabular-nums">{{ item.runtime.totalBanned }}</span></span>
                   </div>
@@ -431,6 +435,15 @@
                     :title="item.enabled ? 'Nonaktifkan jail' : 'Aktifkan jail'"
                   >
                     {{ item.enabled ? 'Nonaktifkan' : 'Aktifkan' }}
+                  </button>
+                  <button
+                    v-if="item.filter && hasFilter(stripFilterParams(item.filter))"
+                    @click="openFilterForJail(item)"
+                    class="h-8 px-2.5 rounded-lg bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-[11px] text-violet-300 inline-flex items-center gap-1 cursor-pointer"
+                    title="Lihat aturan regex filter & uji terhadap log jail ini"
+                  >
+                    <Icon icon="lucide:file-code-2" class="w-3.5 h-3.5" />
+                    <span>Filter</span>
                   </button>
                   <button
                     @click="openEditJail(item)"
@@ -989,6 +1002,7 @@
     <Fail2banJailFormModal
       v-if="jailModalOpen"
       :initialJail="editingJail"
+      :runtimeJail="editingJailRuntime"
       :preset="selectedPreset"
       :isEdit="isEditingJail"
       :availableFilters="status.filters"
@@ -997,9 +1011,14 @@
       :clientIp="status.clientIp"
       :detectedLogBackend="status.detectedLogBackend"
       :isSaving="isActionBusy"
+      :filterRefreshKey="filterRefreshKey"
+      :loadFilterPreview="fetchFilterPreview"
       @close="jailModalOpen = false"
       @save="saveJailFromModal"
       @create-filter-template="openFilterFromTemplate"
+      @create-filter-new="openNewFilterWithName"
+      @edit-filter="openFilterFromJailModal"
+      @open-banned-tab="openBannedFromJailModal"
     />
 
     <!-- Filter Editor Sub-Modal -->
@@ -1010,6 +1029,7 @@
       :content="filterModalContent"
       :isNew="filterModalIsNew"
       :existingLogPaths="status.existingLogPaths"
+      :preferredLogPaths="filterModalPreferredLogs"
       :isSaving="isActionBusy"
       :isTesting="isRegexTesting"
       :testResult="regexTestResult"
@@ -1040,6 +1060,7 @@ import {
   DEFAULT_FAIL2BAN_CONFIG,
   DURATION_QUICK_OPTIONS,
   BANACTION_OPTIONS,
+  stripFilterParams,
   isIpCoveredByIgnoreList,
   buildFail2banStatusCommand,
   parseFail2banStatus,
@@ -1155,6 +1176,7 @@ const jailModalOpen = ref(false);
 const isEditingJail = ref(false);
 const editingJail = ref<Fail2banJailConfig | null>(null);
 const selectedPreset = ref<Fail2banJailPreset | null>(null);
+const filterRefreshKey = ref(0);
 
 // Sub-modal Filter Editor
 const filterModalOpen = ref(false);
@@ -1162,8 +1184,15 @@ const filterModalName = ref('');
 const filterModalKind = ref<'conf' | 'local'>('local');
 const filterModalContent = ref('');
 const filterModalIsNew = ref(false);
+const filterModalPreferredLogs = ref<string[]>([]);
 const isRegexTesting = ref(false);
 const regexTestResult = ref<Fail2banRegexTestResult | null>(null);
+
+const editingJailRuntime = computed<Fail2banRuntimeJail | null>(() => {
+  const name = editingJail.value?.name;
+  if (!name) return null;
+  return status.value.runtimeJails.find((j) => j.name === name) || null;
+});
 
 function showFeedback(msg: string, type: 'success' | 'error' = 'success') {
   feedbackMsg.value = msg;
@@ -1364,6 +1393,15 @@ async function runServiceAction(action: Fail2banServiceAction) {
       isDestructive: true,
     });
     if (!ok) return;
+  } else if (action === 'restart') {
+    const ok = await dialogStore.confirm({
+      title: 'Restart service Fail2ban?',
+      description: 'Perlindungan brute-force akan berhenti sesaat selama Fail2ban dimulai ulang.',
+      confirmText: 'Restart',
+      cancelText: 'Batal',
+      isDestructive: false,
+    });
+    if (!ok) return;
   }
   isActionBusy.value = true;
   try {
@@ -1397,6 +1435,16 @@ function appendClientIpToDefaultForm() {
 }
 
 async function whitelistClientIp() {
+  const ip = status.value.clientIp.trim();
+  if (!ip) return;
+  const ok = await dialogStore.confirm({
+    title: `Whitelist IP Anda (${ip})?`,
+    description: 'IP ini akan ditambahkan ke ignoreip global di /etc/fail2ban/jail.local dan Fail2ban akan di-reload.',
+    confirmText: 'Whitelist',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!ok) return;
   appendClientIpToDefaultForm();
   await saveDefaultConfig();
 }
@@ -1457,6 +1505,16 @@ function openEditJail(item: MergedJailItem) {
 }
 
 async function saveJailFromModal(jail: Fail2banJailConfig) {
+  if (editingJail.value?.enabled && !jail.enabled) {
+    const ok = await dialogStore.confirm({
+      title: `Nonaktifkan Jail "${jail.name}"?`,
+      description: `Menyimpan perubahan ini akan mematikan proteksi otomatis untuk jail "${jail.name}" dan me-reload Fail2ban.`,
+      confirmText: 'Nonaktifkan & Simpan',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   isActionBusy.value = true;
   try {
     const out = await exec(buildSaveJailConfigCommand(jail, effSudo.value));
@@ -1479,6 +1537,16 @@ async function saveJailFromModal(jail: Fail2banJailConfig) {
 }
 
 async function toggleJail(item: MergedJailItem) {
+  if (item.enabled) {
+    const ok = await dialogStore.confirm({
+      title: `Nonaktifkan Jail "${item.name}"?`,
+      description: `Proteksi otomatis untuk jail "${item.name}" akan dimatikan dan konfigurasi Fail2ban akan di-reload.`,
+      confirmText: 'Nonaktifkan',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   isActionBusy.value = true;
   try {
     const next: Fail2banJailConfig = {
@@ -1538,9 +1606,17 @@ async function deleteJailDropIn(name: string) {
 // IP Ban / Unban
 async function manualBan() {
   if (!manualBanJail.value || !manualBanIp.value.trim()) return;
+  const ip = manualBanIp.value.trim();
+  const ok = await dialogStore.confirm({
+    title: `Blokir IP ${ip}?`,
+    description: `IP ${ip} akan langsung diblokir di jail "${manualBanJail.value}". Pastikan ini bukan IP Anda sendiri atau layanan penting.`,
+    confirmText: 'Ban IP',
+    cancelText: 'Batal',
+    isDestructive: true,
+  });
+  if (!ok) return;
   isActionBusy.value = true;
   try {
-    const ip = manualBanIp.value.trim();
     await exec(buildBanIpCommand(manualBanJail.value, ip, effSudo.value));
     manualBanIp.value = '';
     showFeedback(`IP ${ip} berhasil diblokir di jail "${manualBanJail.value}".`);
@@ -1553,6 +1629,14 @@ async function manualBan() {
 }
 
 async function unbanIp(jail: string, ip: string) {
+  const ok = await dialogStore.confirm({
+    title: `Unban IP ${ip}?`,
+    description: `Blokir untuk IP ${ip} di jail "${jail}" akan langsung dilepas sehingga IP tersebut dapat mengakses server kembali.`,
+    confirmText: 'Unban',
+    cancelText: 'Batal',
+    isDestructive: false,
+  });
+  if (!ok) return;
   isActionBusy.value = true;
   try {
     await exec(buildUnbanIpCommand(jail, ip, effSudo.value));
@@ -1626,32 +1710,70 @@ async function unbanAllEverywhere() {
   }
 }
 
+function openFilterFromJailModal(payload: { name: string; kind: 'conf' | 'local'; logPaths: string[] }) {
+  const mergedLogs = Array.from(new Set([...payload.logPaths, ...(editingJailRuntime.value?.fileList || [])]));
+  openEditFilter(payload.name, payload.kind, mergedLogs);
+}
+
+function openFilterForJail(item: MergedJailItem) {
+  if (!item.filter) return;
+  const baseName = stripFilterParams(item.filter);
+  const entry = status.value.filters.find((f) => f.name === baseName);
+  const kind: 'conf' | 'local' = entry?.hasLocal ? 'local' : 'conf';
+  const fromConfig = (item.logpath || '').split(/\s+/).map((p) => p.trim()).filter(Boolean);
+  const preferred = Array.from(new Set([...fromConfig, ...(item.runtime?.fileList || [])]));
+  openEditFilter(baseName, kind, preferred);
+}
+
+function openBannedFromJailModal() {
+  jailModalOpen.value = false;
+  activeTab.value = 'banned';
+}
+
+async function fetchFilterPreview(name: string, kind: 'conf' | 'local'): Promise<string> {
+  return exec(buildReadFilterCommand(name, kind, effSudo.value));
+}
+
 // Filters
 function openNewFilter() {
   filterModalName.value = '';
   filterModalKind.value = 'conf';
   filterModalContent.value = `[Definition]\nfailregex = ^.*Failed login for .* from <HOST>.*$\nignoreregex =\n`;
   filterModalIsNew.value = true;
+  filterModalPreferredLogs.value = [];
   regexTestResult.value = null;
   filterModalOpen.value = true;
 }
 
-function openFilterFromTemplate(filterName: string, template: string) {
-  filterModalName.value = filterName;
+function openNewFilterWithName(filterName: string, preferredLogPaths: string[] = []) {
+  filterModalName.value = stripFilterParams(filterName);
+  filterModalKind.value = 'conf';
+  filterModalContent.value = `[Definition]\nfailregex = ^.*Failed login for .* from <HOST>.*$\nignoreregex =\n`;
+  filterModalIsNew.value = true;
+  filterModalPreferredLogs.value = preferredLogPaths;
+  regexTestResult.value = null;
+  filterModalOpen.value = true;
+}
+
+function openFilterFromTemplate(filterName: string, template: string, preferredLogPaths: string[] = []) {
+  filterModalName.value = stripFilterParams(filterName);
   filterModalKind.value = 'conf';
   filterModalContent.value = template;
   filterModalIsNew.value = true;
+  filterModalPreferredLogs.value = preferredLogPaths;
   regexTestResult.value = null;
   filterModalOpen.value = true;
 }
 
-async function openEditFilter(name: string, kind: 'conf' | 'local') {
+async function openEditFilter(name: string, kind: 'conf' | 'local', preferredLogPaths: string[] = []) {
+  const cleanName = stripFilterParams(name);
   try {
-    const out = await exec(buildReadFilterCommand(name, kind, effSudo.value));
-    filterModalName.value = name;
+    const out = await exec(buildReadFilterCommand(cleanName, kind, effSudo.value));
+    filterModalName.value = cleanName;
     filterModalKind.value = kind;
     filterModalContent.value = out;
     filterModalIsNew.value = false;
+    filterModalPreferredLogs.value = preferredLogPaths;
     regexTestResult.value = null;
     filterModalOpen.value = true;
   } catch (err: any) {
@@ -1673,6 +1795,7 @@ async function saveFilterFromModal(payload: { name: string; kind: 'conf' | 'loca
     }
     showFeedback(`Filter ${payload.name}.${payload.kind} berhasil disimpan.`);
     filterModalIsNew.value = false;
+    filterRefreshKey.value++;
     await refreshStatus(true);
   } catch (err: any) {
     showFeedback(`Gagal menyimpan filter: ${err?.message || err}`, 'error');

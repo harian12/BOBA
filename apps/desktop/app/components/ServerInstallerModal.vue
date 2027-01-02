@@ -1208,6 +1208,15 @@ async function checkRunningStatus(showToastOnCheck = false) {
 }
 
 async function forceUnlock() {
+  const confirmed = await dialogStore.confirm({
+    title: 'Buka Kunci & Paksa Hentikan Proses?',
+    description:
+      'Aksi ini mengirim kill -9 ke proses boba-setup, needrestart, dan whiptail serta menghapus /tmp/boba-setup.lock. Hanya gunakan bila instalasi benar-benar macet karena dapat mengganggu transaksi apt/dpkg yang sedang berjalan.',
+    confirmText: 'Buka Kunci',
+    cancelText: 'Batal',
+    isDestructive: true,
+  });
+  if (!confirmed) return;
   ignoreRunningUntil = Date.now() + 6000;
   isInstallRunning.value = false;
   runningProcessInfo.value = {};

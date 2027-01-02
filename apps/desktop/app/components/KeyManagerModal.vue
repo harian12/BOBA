@@ -40,7 +40,7 @@
               <span>Copy</span>
             </button>
             <button
-              @click="vaultStore.removeKey(key.id)"
+              @click="handleRemoveKey(key)"
               title="Delete Key"
               class="px-2.5 py-1 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-900/40 rounded text-xs text-rose-400 flex items-center space-x-1"
             >
@@ -156,6 +156,18 @@ async function handleAddKey() {
 
   newKeyName.value = '';
   newKeyContent.value = '';
+}
+
+async function handleRemoveKey(key: { id: string; name: string }) {
+  const ok = await dialogStore.confirm({
+    title: `Hapus SSH Key "${key.name}"?`,
+    description: 'Private key akan dihapus permanen dari Vault E2EE dan dilepas dari semua session SSH yang menggunakannya.',
+    confirmText: 'Hapus',
+    cancelText: 'Batal',
+    isDestructive: true,
+  });
+  if (!ok) return;
+  await vaultStore.removeKey(key.id);
 }
 
 async function copyKeyToClipboard(text: string) {

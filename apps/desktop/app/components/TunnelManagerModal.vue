@@ -417,6 +417,16 @@ const addTunnel = () => {
 };
 
 const toggleTunnel = async (t: UITunnelConfig) => {
+  if (t.is_active) {
+    const ok = await dialogStore.confirm({
+      title: `Hentikan Tunnel "${t.name}"?`,
+      description: `Port forward ${t.localHost}:${t.localPort} -> ${t.remoteHost}:${t.remotePort} akan diputus. Koneksi lokal yang memakai tunnel ini akan terhenti.`,
+      confirmText: 'Stop',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   t.loading = true;
   try {
     if (t.is_active) {
