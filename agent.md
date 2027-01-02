@@ -278,4 +278,56 @@ Aturan berikut wajib dipatuhi pada setiap perubahan kode di `apps/desktop` dan `
 ### C. Sync Server (`apps/server`)
 1. **Atomic Optimistic Locking**: Pembaruan versi vault (`PUT /api/vault`) wajib mengecek dan menaikkan `version` secara atomik dalam satu klausa `WHERE userId = ? AND version = ?`, bukan read-then-update terpisah.
 
+### D. Remote SSH Shell Scripts, Sudo & Atomic File Ops (Hasil Audit Plan 1 & 2)
+1. **Wajib `sudo -n` pada perintah non-interactive**: Jangan pakai `sudo ` polos di `sshExecCommand` / `sshExecSudoCommand` ketika `sudoPass` kosong; tanpa `-n`, host non-root dengan password sudo akan hang 120 detik menunggu stdin. Deteksi dan tampilkan flag `SUDO_REQUIRED=1` agar UI gagal cepat (*fail fast*) dan meminta password. Khusus perintah terminal PTY interaktif, gunakan `sudo ` biasa.
+2. **Jangan pernah auto-reply password sudo dari output PTY tidak tepercaya**: Pada `sshStartLogStream` (live log/build), dilarang mencocokkan substring generik `[sudo] password for` dari log container atau script build untuk mengirim `sudoPass` (risiko password bocor ke log echo atau container). Gunakan prompt nonce acak (`sudo -p '[BOBA_SUDO_<nonce>]: '`), kirim password maksimal 1x hanya sebelum marker `__BOBA_AUTH_OK_<nonce>__` muncul, dan tangkap exit code asli lewat marker `__BOBA_EXIT_<nonce>:<rc>__`. (Follow-up ideal: kirim `sudo_pass` via stdin langsung di Rust `ssh_start_log_stream`.)
+3. **Jangan embed password di argv**: Dilarang membuat helper `echo '<pass>' | sudo -S ...`. Semua password sudo hanya dikirim lewat stdin (`sshExecSudoCommand`).
+4. **Cegah pipeline masking `base64 -d` & `MAX_ARG_STRLEN` (128 KiB)**:
+   - Di POSIX `sh`/`dash`/BusyBox `ash` (tidak ada `pipefail`), `printf '%s' ... | base64 -d | tee file` menyembunyikan kegagalan `base64 -d` dan bisa menimpa file produksi/`.env` menjadi **0 byte**. Selalu cek `command -v base64`, tulis base64 ke file staging dulu, lalu jalankan `$SUDO sh -c 'base64 -d "$1" > "$2"' _ "$src" "$dst"` agar exit code terverifikasi dan redirection berjalan dengan hak sudo (jangan `sudo cmd > "$root_file"`).
+   - Payload > 48 KiB base64 wajib dipecah ke *chunked staging* (via `splitBase64Chunks` di `shellSafe.ts`) agar tidak gagal `E2BIG: Argument list too long` pada `sh -c '<script>'`.
+5. **Temp file aman (`umask 077` + `mktemp`) & commit atomik**:
+   - Hindari nama temp file yang dapat ditebak (`.boba.tmp`, `/tmp/.boba-validate-$$`) karena `$SUDO tee` mengikuti symlink di folder writable. Gunakan `umask 077` sejak awal dan alokasikan temp/backup file dengan `mktemp`.
+   - Saat mengganti file config lama, salin ulang permission & owner (`chmod/chown --reference` dengan fallback `stat -c`). Untuk `.env` (beserta backup `.boba.bak`-nya), paksa `chmod 600`.
+   - Jika menyimpan pasangan file (`compose.yaml` + `.env`), rollback file pertama apabila `mv` file kedua gagal. Buat direktori baru (`mkdir -p`) **setelah** validasi lolos.
+   - Jangan pakai `|| true` untuk menelan kegagalan `reload` service setelah save: emit marker terpisah (mis. `PROXY_RELOAD_FAILED`) agar UI jujur membedakan "tersimpan" vs "aktif/reloaded".
+6. **Semua `test`/`wc -c`/`find` pada path privileged harus memakai prefix sudo**: Jangan menulis `[ -f /etc/caddy/Caddyfile ]` atau `${s}wc -c < "$f"` (redirection `<` dieksekusi shell unprivileged!). Gunakan `${s}test -f`, `${s}wc -c "$f" | awk '{print $1}'`, serta `while IFS= read -r f` (bukan `for f in $(find ...)`).
+7. **Validasi arsip `tar` harus mengizinkan symlink sah yang terverifikasi**: Pada backup `/etc/nginx` Debian/Ubuntu, `/etc/nginx/sites-enabled/*` dan `modules-enabled/*` berisi symlink sah. Jangan memblokir semua entry `l` secara membabi-buta; blokir `h/c/b/p/s` dan validasi entry `l` dengan `awk` agar path & targetnya tidak keluar dari allowlist (dan **uji filter `awk` secara runtime** di unit test agar tidak ada bug mutasi `$0`).
+8. **Kompatibilitas distro & BusyBox**:
+   - Dukung 3 layout Nginx: `debian` (`sites-available`), `confd` (`conf.d`), dan Alpine 3.14+ `http.d` (`/etc/nginx/http.d/`). Tambah `epel-release` pada `dnf`/`yum`, `rc-update add` & `rc-service caddy reload` pada Alpine, serta cek `/proc/net/if_inet6` sebelum menulis `listen [::]:80;`.
+   - Hindari `grep -m1` (gunakan `| head -n 1`), cek dukungan `timeout 1 true` vs BusyBox `timeout -t 15`, dan pakai `LC_ALL=C ls -lh` sebelum memparsing kolom tanggal.
+   - Pada `systemctl` wrapper, cek `[ -d /run/systemd/system ]` agar kegagalan nyata tidak jatuh ke fallback `service`/`rc-service` yang menghasilkan error membingungkan.
+   - Untuk cek update image Docker: jangan jalankan `manifest inspect` setelah error registry `buildx` (memperparah rate limit 429), dan pada output JSON array multi-arch pilih digest sesuai arsitektur host (`uname -m`).
+9. **Validator & parser harus ketat**:
+   - Validator string (`isValidDomainName`, `isValidRemoteAbsPath`, `isValidComposeProjectName`, dll.) harus menolak whitespace di awal/akhir dan `\r`/`\n`/`\0` (jangan diam-diam `.trim()`), tolak TLD serba angka (`999.999.999.999`), tolak akhiran `.boba-bak`/`.boba-tmp`, dan tolak `//` atau `/./`.
+   - Gunakan delimiter **nonce acak + base64** saat membaca file bebas (YAML/`.env`) supaya isi file tidak bentrok dengan marker dan whitespace/indentasi tidak rusak oleh `.trim()`. Tandai bila pembacaan terpotong batas ukuran dan blokir save.
+   - Anchor marker blok dengan batas baris penuh (`^...$`, flag `m`) agar ID `app` tidak menimpa/menghapus `app-api`. Untuk stack Docker Compose, gunakan key gabungan `project::workingDir` (jangan `workingDir` saja) dan sertakan seluruh `configFiles` override saat menjalankan `up -d`.
+   - Pada parser Nginx/Caddy: tangani escaped backslash ganda (`"foo\\"`), reset header saat bertemu `;` top-level, strip komentar `#` sebelum parsing `server_name`/`listen`, dan pastikan round-trip mode `redirect` (`$request_uri` / `{uri}`) tetap lolos validasi saat diedit ulang.
+   - Di Nginx static mode, gunakan `location ~ /\.(?!well-known).*` agar challenge Certbot HTTP-01 tidak diblokir 403; gunakan `$boba_conn` (bukan `Connection "upgrade"` permanen) untuk WebSocket; tambahkan `proxy_ssl_server_name on;` untuk upstream HTTPS.
+   - Pada `dockerParser.ts` / test: hindari menguji atau mempertahankan cabang password-in-argv; selalu verifikasi `bash -n` pada semua script shell yang dihasilkan.
+
+### E. Modal UI, Concurrency, Sanitasi AI & Kompatibilitas Build (Hasil Audit Plan 1 & 2)
+1. **Stacking context & Tailwind v3**:
+   - Repo memakai Tailwind v3 (`^3.4.17`): **jangan gunakan `z-60`** (tidak menghasilkan CSS); gunakan bracket arbitrary `z-[60]`/`z-[70]`/`z-[75]`/`z-[80]`.
+   - Sub-modal di dalam parent yang memiliki `backdrop-blur-sm` wajib di-`<Teleport to="body">` agar tidak terperangkap di stacking context `z-50`.
+   - Tampilkan error save server langsung di dalam sub-modal form (jangan hanya di banner parent yang tertutup overlay).
+   - Handler tombol `Escape` wajib mengecek `!dialogStore.isOpen` dan menutup sub-modal paling atas terlebih dahulu.
+2. **Aturan Vue template & target TypeScript**:
+   - **Dilarang menulis `if (...)` inline di event attribute Vue** (`@change="if (...) fn()"` lolos `nuxt typecheck` tetapi merusak build produksi Vite/Rolldown). Gunakan ekspresi ternary atau panggil method. Scan komponen `*.vue` setelah perubahan.
+   - **Hindari `String.prototype.replaceAll`** karena target `lib` TS repo ini di bawah `es2021` (error TS2550). Gunakan `split(a).join(b)` atau regex `/g`.
+3. **Race condition, stream lifecycle & efisiensi SSH**:
+   - Semua fetch/read/stream asinkron (`refreshStatus`, `loadRawFile`, `fetchLogs`, `loadExistingFiles`, `startActionStream`, `toggleStackLogFollow`) wajib memakai counter monotonik (`seq`/`gen`) untuk mengabaikan respons lama dan segera menutup stream/listener yang terlanjur resolve setelah dibatalkan.
+   - Gunakan `Set<string>` untuk state loading per item (mis. `checkingStackKeys`), bukan satu `string | null` global.
+   - Gunakan `v-show` (dengan gate `hasVisited`) untuk tab yang bisa menjalankan live stream agar berpindah tab tidak meng-unmount komponen dan membunuh stream aktif.
+   - Batch beberapa query inventaris independen ke 1 perintah SSH bermarker (seperti 5 query Docker di `DockerManagerModal.vue`) dan lewati operasi berat (seperti `certbot plugins`/`certificates`) pada auto-refresh silent.
+   - Pisahkan proses simpan config (`sshExecSudoCommand`) dari aksi tarik image/build lama (`up -d` via `sshStartLogStream`) agar tidak terkena timeout 120s setelah file sudah tertulis.
+   - Throttle append chunk log (~80ms) dan batasi jumlah baris DOM yang dirender (`MAX_RENDERED_LOG_LINES`).
+4. **Data-loss guards & UX form**:
+   - Blokir tombol Save pada editor apabila pembacaan file gagal atau terpotong (`yamlTruncated`/`envTruncated`), dan cegah menimpa `.env` yang ada dengan string kosong tanpa toggle/edit eksplisit.
+   - Selalu konfirmasi sebelum menutup modal/pindah tab/ganti preset saat editor `isDirty`, dan reset `el.value = selectedPath` pada `<select>` ketika user membatalkan konfirmasi.
+   - Jadikan pemanggilan `navigator.clipboard.writeText` `async` dengan `try/catch` sebelum menampilkan toast sukses.
+5. **Sanitasi rahasia sebelum dikirim ke AI Copilot**:
+   - Jangan memakai masker `.env` sederhana (`line.indexOf('=')`) untuk log bebas. Gunakan `sanitizeLogsForAi()` dari `apps/desktop/app/utils/logSanitizer.ts` untuk semua fitur "Analisa AI / Copilot" log (menyamarkan kredensial URL/DB URI, `Bearer`/`Basic`, `Cookie`, JSON secrets, inline `KEY=VALUE`, CLI `-a`/`--password`, token API, JWT, dan blok PEM).
+   - Untuk preview `.env`, tangani nilai multiline bertanda kutip (`PRIVATE_KEY="...\n..."`) serta nama key umum seperti `PASS`, `PWD`, `APP_KEY`, `JWT`, dan URI berkredensial.
+
+
 

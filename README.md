@@ -104,12 +104,18 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
 - **Kunci / Buka Proteksi Data**: Fitur kunci manual, tombol `Lock` di top bar, dan pintasan `Ctrl+Shift+L`.
 - **Ubah Master Password**: Ubah master password dengan re-enkripsi penuh seluruh payload data secara lokal.
 
-### 7. Manajer Docker & Container (v0.2.7)
-- **Empat Tab Inventaris**: `Containers`, `Images`, `Volumes`, dan `Networks`, masing-masing lengkap dengan konfirmasi hapus dan penghitung jumlah.
+### 7. Manajer Docker & Container (v0.2.7, diperluas di v0.2.80)
+- **Lima Tab Inventaris**: `Containers`, `Images`, `Volumes`, `Networks`, dan `Stacks` (Docker Compose), masing-masing lengkap dengan konfirmasi hapus dan penghitung jumlah.
 - **Kontrol Siklus Hidup Container**: `Start`, `Stop`, dan `Restart` langsung dari tabel, dengan dialog konfirmasi untuk aksi yang mengganggu.
-- **Log Viewer Container**: Buka log tiap container dengan pilihan jumlah baris (`Tail`), aksi salin, dan analisis log langsung oleh AI Copilot.
+- **Log Viewer Container**: Buka log tiap container dengan pilihan jumlah baris (`Tail`), aksi salin, dan analisis log langsung oleh AI Copilot (disanitasi otomatis lewat `sanitizeLogsForAi`).
 - **Shell Interaktif**: Buka shell di dalam container tanpa harus keluar dari BOBA.
-- **Deteksi Akses Docker**: Pemindaian otomatis mencoba tanpa `sudo` lalu jatuh ke `sudo -n`. Bila Docker hanya dapat diakses sebagai root, aplikasi menandai kebutuhan tersebut dan menawarkan tombol untuk mengaktifkan mode sudo, alih-alih diam-diam menampilkan daftar container kosong.
+- **Docker Compose & Stack Manager (`Stacks`)**:
+  - Deteksi otomatis stack Compose v2/v1 dengan filter path kustom yang tersimpan per host.
+  - Aksi lifecycle stack (`Up`, `Up --build`, `Pull`, `Restart`, `Stop`, `Down` dengan opsi `--volumes` default mati) melalui live stream output yang tetap hidup saat berpindah tab (`v-show`).
+  - Editor modal `compose.yaml` dan `.env` lengkap dengan 5 preset (`Nginx Static Web`, `PostgreSQL 16`, `Redis 7 Cache`, `WordPress + MariaDB`, `Node.js / Generic App`), validasi sebelum simpan, penulisan bertahap (*chunked staging*), izin `chmod 600` untuk `.env` beserta backup `.boba.bak`, dan rollback otomatis bila penulisan pasangan file gagal.
+  - Log viewer per stack atau per service dengan filter, live stream, penyalinan, dan analisa log AI Copilot yang telah disanitasi.
+  - Pemeriksaan update image per stack dengan dukungan multi-arch dan pengosongan cache otomatis setelah aksi `pull`/`up`.
+- **Deteksi Akses Docker & Mode Sudo**: Pemindaian inventaris (digabung dalam 1 perintah SSH) otomatis mencoba tanpa `sudo` lalu jatuh ke `sudo -n`. Bila Docker hanya dapat diakses sebagai root, aplikasi menawarkan tombol untuk mengaktifkan mode sudo serta input password sudo tersembunyi (dikirim lewat stdin / prompt nonce, tidak pernah lewat argumen command).
 - **Dukungan Path Docker Non-Standar**: Pencarian biner di `command -v`, `/usr/bin`, `/usr/local/bin`, dan `/snap/bin` agar instalasi Snap dan instalasi kustom tetap terdeteksi.
 
 ### 8. Server Monitoring & Apps & Log Viewer (v0.2.8)
@@ -175,6 +181,16 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
 - **Manajemen Banned IPs & Proteksi Anti-Lockout**: Daftar IP ter-ban lintas jail, ban manual, unban 1-klik, unban semua per jail/global, tombol whitelist ke `ignoreip`, serta deteksi IP koneksi SSH saat ini (`$SSH_CLIENT`) dengan tombol 1-klik **Whitelist IP Saya**.
 - **Editor Custom Filter (`filter.d`), Raw Config, Log & Backup**: Editor file `.conf`/`.local` lengkap dengan **Uji Regex Live** (`fail2ban-regex`), editor **Raw Config** untuk `jail.local` dan `jail.d/*`, viewer log Fail2ban, serta backup/restore `tar.gz` (`/var/backups/boba-fail2ban`) dengan path guard ketat.
 - **Panduan Penggunaan Pemula**: Tombol **Panduan** di header membuka panduan berbahasa Indonesia berisi alur kerja Fail2ban, langkah aman anti-lockout, arti parameter (`bantime`, `findtime`, `maxretry`, `ignoreip`, `backend`, `banaction`), rekomendasi preset awal, serta tips uji regex dan troubleshooting.
+
+### 14. Reverse Proxy & SSL Manager (v0.2.80)
+- **Modal Khusus di Menu Toolbar, Context Menu Terminal & Network/SSL**: Diakses dari **Reverse Proxy & SSL** di tab terminal, klik kanan terminal, atau shortcut dari modal Network & SSL (`ReverseProxyModal.vue`). Mendukung mode `sudo -n`, input password sudo, dan penanda `SUDO_REQUIRED` bila autentikasi diperlukan.
+- **Lima Tab Manajemen**: `Sites / Vhost`, `SSL & Certbot`, `Raw Config`, `Logs`, dan `Backup`, lengkap dengan tombol **Panduan** berbahasa Indonesia di header.
+- **Dukungan Nginx & Caddy Lintas Distro**: Mengenali 3 layout Nginx (`debian` `sites-available`, `conf.d`, dan Alpine 3.14+ `http.d`) serta blok Caddy terkelola BOBA, dengan filter situs (`Semua`, `Aktif`, `Nonaktif`, `HTTPS`, `BOBA`).
+- **Form Visual 4 Mode Site**: `Reverse Proxy`, `Static Site`, `PHP-FPM`, dan `Redirect`, lengkap dengan deteksi saran upstream lokal (termasuk IPv6/IPv4-mapped), `location ~ /\.(?!well-known).*` agar challenge Certbot tidak terblokir, WebSocket `$boba_conn`, serta `proxy_ssl_server_name on;` untuk upstream HTTPS.
+- **SSL & Certbot**: Pemasangan paket Certbot saja (*install-only*), penerbitan sertifikat, status masa berlaku/`TEST_CERT`/`Expired`, dan skip otomatis pemeriksaan Certbot saat auto-refresh senyap agar lebih ringan.
+- **Editor Raw Config, Penulisan Atomik & Reload Jujur**: Pembacaan dan penyimpanan file konfigurasi memakai *chunked base64 staging* + `umask 077` + `mktemp` + pelestarian izin/owner dan validasi config sebelum reload. Jika validasi lolos tetapi reload service gagal, aplikasi memunculkan penanda kegagalan reload secara jujur (`PROXY_RELOAD_FAILED`).
+- **Logs & Analisa AI Tersanitasi**: Viewer log error/akses yang mengirimkan cuplikan log ke AI Copilot setelah disanitasi oleh `sanitizeLogsForAi()`.
+- **Backup & Restore Aman**: Snapshot konfigurasi di `/var/backups/boba-proxy` (catatan: direktori `/etc/letsencrypt` tidak termasuk di dalam arsip backup) dengan validasi ketat arsip `tar` yang memblokir file spesial dan mengizinkan hanya symlink sah Nginx (`sites-enabled/` dan `modules-enabled/`).
 
 ---
 
