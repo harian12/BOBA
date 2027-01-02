@@ -274,6 +274,7 @@ const props = defineProps<{
   existingLogPaths: string[];
   globalIgnoreIp: string;
   clientIp: string;
+  detectedLogBackend?: 'auto' | 'systemd';
   isSaving: boolean;
 }>();
 
@@ -324,7 +325,9 @@ watch(
         enabled: true,
         filter: props.preset.filter,
         port: props.preset.port,
-        backend: props.preset.defaultBackend || '',
+        backend: props.preset.defaultBackend === 'systemd' && props.detectedLogBackend !== 'systemd'
+          ? 'auto'
+          : (props.preset.defaultBackend || ''),
         logpath: matchedLog || props.preset.logpathCandidates[0] || '',
         maxretry: props.preset.maxretry,
         findtime: props.preset.findtime,
@@ -352,8 +355,9 @@ watch(
 );
 
 const isFilterMissing = computed(() => {
-  const f = form.value.filter.trim();
-  if (!f || props.availableFilters.length === 0) return false;
+  const f = form.value.filter.trim().replace(/\[[^\]]*\]$/, '');
+  if (!f) return false;
+  if (props.availableFilters.length === 0) return false;
   return !props.availableFilters.some((item) => item.name === f);
 });
 

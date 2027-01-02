@@ -704,8 +704,32 @@ export const tauriBridge = {
     });
   },
 
-  async sshExecCommand(sessionId: string, command: string): Promise<string> {
-    return await invoke('ssh_exec_command', { sessionId, command });
+  async sshExecCommand(sessionId: string, command: string, stdinData?: string): Promise<string> {
+    return await invoke('ssh_exec_command', stdinData !== undefined
+      ? { sessionId, command, stdinData }
+      : { sessionId, command });
+  },
+
+  /**
+   * Executes a remote command with optional sudo password piped over SSH channel stdin
+   * (never embedded in argv / `/proc/<pid>/cmdline`).
+   * Callers should pass a command built WITHOUT inline sudo password when `useSudo && sudoPass` is set.
+   */
+  async sshExecSudoCommand(
+    sessionId: string,
+    command: string,
+    useSudo: boolean,
+    sudoPass?: string,
+  ): Promise<string> {
+    if (useSudo && sudoPass && sudoPass.length > 0) {
+      const q = `'${command.replace(/'/g, "'\\''")}'`;
+      const wrapped =
+        `_boba_ssh_c="\${SSH_CLIENT%% *}" ; ` +
+        `case "$_boba_ssh_c" in ''|*[!0-9a-fA-F.:]*) _boba_ssh_c="" ;; esac ; ` +
+        `exec sudo -S -p '' env "SSH_CLIENT=$_boba_ssh_c" sh -c ${q}`;
+      return await this.sshExecCommand(sessionId, wrapped, `${sudoPass}\n`);
+    }
+    return await this.sshExecCommand(sessionId, command);
   },
 
   async openLogFile(): Promise<void> {

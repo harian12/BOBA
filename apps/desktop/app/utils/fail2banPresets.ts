@@ -78,7 +78,7 @@ export const FAIL2BAN_JAIL_PRESETS: Fail2banJailPreset[] = [
     usageNote: 'Wajib tambahkan IP Anda sendiri ke ignoreip sebelum mengaktifkan agar tidak terkunci.',
     filter: 'sshd',
     port: 'ssh',
-    logpathCandidates: ['/var/log/auth.log', '/var/log/secure'],
+    logpathCandidates: ['/var/log/auth.log', '/var/log/secure', '/var/log/messages'],
     defaultBackend: 'systemd',
     maxretry: 5,
     findtime: '10m',
@@ -91,9 +91,9 @@ export const FAIL2BAN_JAIL_PRESETS: Fail2banJailPreset[] = [
     category: 'ssh',
     description: 'Memblokir semua port selama jangka panjang bagi IP yang berulang kali ter-ban di jail lain.',
     threatExample: 'Penyerang sabar yang menunggu bantime 1 jam habis lalu menyerang lagi berkali-kali.',
-    usageNote: 'Memantau log /var/log/fail2ban.log. Pastikan loglevel Fail2ban minimal INFO.',
+    usageNote: 'Memantau log /var/log/fail2ban.log. Pastikan loglevel Fail2ban minimal INFO. Di beberapa distro lama, tambahkan banaction = %(banaction_allports)s agar blokir semua port berjalan mulus.',
     filter: 'recidive',
-    port: 'all',
+    port: '0:65535',
     logpathCandidates: ['/var/log/fail2ban.log'],
     defaultBackend: 'auto',
     maxretry: 5,
@@ -125,10 +125,10 @@ export const FAIL2BAN_JAIL_PRESETS: Fail2banJailPreset[] = [
     category: 'web',
     description: 'Memblokir bot scanner yang mencari file/path sensitif yang tidak ada (404).',
     threatExample: 'Bot memindai /.env, /wp-login.php, /phpMyAdmin, /.git/config secara massal.',
-    usageNote: 'Memantau error.log Nginx. Pantau false-positive jika web app sering menghasilkan 404.',
+    usageNote: 'Memantau access.log Nginx (request 404). Pantau false-positive jika web app sering menghasilkan 404.',
     filter: 'nginx-botsearch',
     port: 'http,https',
-    logpathCandidates: ['/var/log/nginx/error.log', '/var/log/nginx/access.log'],
+    logpathCandidates: ['/var/log/nginx/access.log', '/var/log/nginx/*access*.log'],
     defaultBackend: 'auto',
     maxretry: 3,
     findtime: '10m',
@@ -166,8 +166,8 @@ export const FAIL2BAN_JAIL_PRESETS: Fail2banJailPreset[] = [
     findtime: '5m',
     bantime: '1h',
     customFilterTemplate: `[Definition]
-failregex = ^<HOST> -.*"(GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH)[^"]*" 400
-            ^<HOST> -.*"\\\\x[0-9a-fA-F]{2}.*" 400
+failregex = ^<HOST> -.*"(GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH)[^"]*" 400 
+            ^<HOST> -.*"\\\\x[0-9a-fA-F]{2}.*" 400 
 ignoreregex =
 `,
     recommendedFor: 'Server Nginx publik',
@@ -187,8 +187,8 @@ ignoreregex =
     findtime: '5m',
     bantime: '1h',
     customFilterTemplate: `[Definition]
-failregex = ^\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2} \\[error\\] \\d+#\\d+: \\*\\d+ access forbidden by rule, client: <HOST>,
-            ^\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2} \\[error\\] \\d+#\\d+: \\*\\d+ directory index of ".*" is forbidden, client: <HOST>,
+failregex = \\[error\\] \\d+#\\d+: \\*\\d+ access forbidden by rule, client: <HOST>,
+            \\[error\\] \\d+#\\d+: \\*\\d+ directory index of "[^"]*" is forbidden, client: <HOST>,
 ignoreregex =
 `,
     recommendedFor: 'Website Nginx dengan pembatasan akses',
@@ -325,15 +325,16 @@ ignoreregex =
     logpathCandidates: [
       '/var/log/postgresql/postgresql-*-main.log',
       '/var/log/postgresql/postgresql.log',
+      '/var/lib/pgsql/*/data/log/postgresql-*.log',
     ],
     defaultBackend: 'auto',
     maxretry: 5,
     findtime: '10m',
     bantime: '2h',
     customFilterTemplate: `[Definition]
-failregex = ^.*\\bFATAL:\\s+(?:password|PAM|ident|peer) authentication failed for user ".*"\\s*$
-            ^.*host=<HOST>\\b.*\\bFATAL:\\s+password authentication failed
-            ^.*\\[\\d+\\]:.*user=.*,db=.*,app=.*,client=<HOST>.*FATAL:\\s+password authentication failed
+failregex = ^[^\\n]*host=<HOST>[^\\n]*FATAL:\\s+(?:password|PAM|ident|peer) authentication failed
+            ^[^\\n]*client=<HOST>[^\\n]*FATAL:\\s+(?:password|PAM|ident|peer) authentication failed
+            ^[^\\n]*connection received: host=<HOST>\\b
 ignoreregex =
 `,
     recommendedFor: 'Server PostgreSQL dengan akses remote',

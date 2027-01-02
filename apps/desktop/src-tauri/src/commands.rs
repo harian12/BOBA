@@ -1305,8 +1305,21 @@ pub async fn ssh_exec_command(
     state: State<'_, AppState>,
     session_id: String,
     command: String,
+    stdin_data: Option<String>,
 ) -> Result<String, String> {
-    state.ssh_manager.exec_command(&session_id, &command).await
+    if stdin_data.is_some() {
+        state
+            .ssh_manager
+            .exec_command_timeout_with_stdin(
+                &session_id,
+                &command,
+                std::time::Duration::from_secs(120),
+                stdin_data,
+            )
+            .await
+    } else {
+        state.ssh_manager.exec_command(&session_id, &command).await
+    }
 }
 
 #[tauri::command]

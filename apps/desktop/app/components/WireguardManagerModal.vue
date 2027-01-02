@@ -5,7 +5,10 @@
     @click.self="$emit('close')"
   >
     <div
-      class="bg-[#12151e] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-5xl flex flex-col max-h-[92vh] overflow-hidden text-slate-200 select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label="WireGuard VPN Manager"
+      class="bg-[#12151e] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-5xl flex flex-col max-h-[92vh] overflow-hidden text-slate-200"
     >
       <!-- Modal Header -->
       <header class="bg-[#141824] border-b border-[#262c3d] shrink-0">
@@ -1826,6 +1829,7 @@ import {
   buildDownloadBackupCommand,
   buildDeleteBackupCommand,
   buildRestoreBackupCommand,
+  buildRestoreFromFileCommand,
   buildRestoreFromBase64Command,
   buildHealthCheckCommand,
   buildResolvePeerConfigCommand,
@@ -1911,6 +1915,24 @@ const optimizeForm = ref({
 // Auto-refresh & lightweight traffic sparkline
 const autoRefreshSec = ref(0);
 let autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let isSilentRefreshing = false;
+let wgStatusRequestSeq = 0;
+const MAX_LOG_CHARS = 200_000;
+const effSudo = computed(() => useSudo.value && sudoPassword.value.length === 0);
+
+async function execWg(cmd: string): Promise<string> {
+  return tauriBridge.sshExecSudoCommand(props.sessionId, cmd, useSudo.value, sudoPassword.value);
+}
+
+function appendCappedLog(current: string, chunk: string): string {
+  const combined = current + chunk;
+  if (combined.length <= MAX_LOG_CHARS) return combined;
+  return `...(log lama dipangkas)\n${combined.slice(-MAX_LOG_CHARS)}`;
+}
+
+// Track user-chosen AllowedIPs/keepalive per peer publicKey within the session so Rotate/View preserves Full Tunnel
+const peerRoutingPrefs = ref<Record<string, { allowedIps: string; keepalive?: number; dns?: string }>>({});
+
 const trafficHistory = ref<Array<{ ts: number; rxTotal: number; txTotal: number; rxBps: number; txBps: number }>>([]);
 
 // Edit Peer Modal State
@@ -2000,9 +2022,10 @@ const exampleClientAddress = computed(() => {
   return ipv6 ? `${ipv4.exampleClientIp}, ${ipv6.exampleClientIp}` : ipv4.exampleClientIp;
 });
 
-// Computed endpoint
+// Computed endpoint (brackets bare IPv6 hosts)
 const currentEndpoint = computed(() => {
-  const host = installForm.value.publicIpOrDomain || props.sessionConfig?.host || 'SERVER_IP';
+  const rawHost = (installForm.value.publicIpOrDomain || props.sessionConfig?.host || 'SERVER_IP').trim();
+  const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
   return `${host}:${serverStatus.value.listenPort || 51820}`;
 });
 
@@ -2090,7 +2113,15 @@ function restartAutoRefresh() {
   stopAutoRefresh();
   if (!props.isOpen || autoRefreshSec.value <= 0) return;
   autoRefreshTimer = setInterval(() => {
-    if (!props.isOpen || isLoading.value || isInstalling.value || isOptimizing.value || isActionLoading.value) return;
+    if (
+      !props.isOpen ||
+      (typeof document !== 'undefined' && document.hidden) ||
+      isLoading.value ||
+      isSilentRefreshing ||
+      isInstalling.value ||
+      isOptimizing.value ||
+      isActionLoading.value
+    ) return;
     refreshStatus(false, true);
   }, autoRefreshSec.value * 1000);
 }
@@ -2134,14 +2165,24 @@ function cancelCreateInterface() {
 // Fetch & refresh WireGuard status from server
 async function refreshStatus(allowAutoSelect = true, silent = false) {
   if (!props.isOpen || !props.sessionId) return;
-  if (!silent) {
+  if (silent && isSilentRefreshing) return;
+  const reqSeq = ++wgStatusRequestSeq;
+  const reqIface = activeInterface.value;
+  const reqSession = props.sessionId;
+  if (silent) {
+    isSilentRefreshing = true;
+  } else {
     isLoading.value = true;
     alertMessage.value = null;
   }
 
   try {
-    const cmd = buildWireguardStatusCheckCommand(useSudo.value, sudoPassword.value, activeInterface.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildWireguardStatusCheckCommand(effSudo.value, undefined, reqIface);
+    const out = await execWg(cmd);
+    // Drop stale responses if user switched interface or session while in-flight
+    if (reqSeq !== wgStatusRequestSeq || reqIface !== activeInterface.value || reqSession !== props.sessionId) {
+      return;
+    }
     const parsed = parseWireguardStatus(out);
     serverStatus.value = parsed;
     recordTrafficSample(parsed);
@@ -2156,6 +2197,7 @@ async function refreshStatus(allowAutoSelect = true, silent = false) {
         !parsed.availableInterfaces.includes(activeInterface.value)
       ) {
         activeInterface.value = parsed.availableInterfaces[0]!;
+        if (silent) isSilentRefreshing = false;
         await refreshStatus(false, silent);
         return;
       }
@@ -2174,6 +2216,7 @@ async function refreshStatus(allowAutoSelect = true, silent = false) {
       }
     }
   } catch (err: any) {
+    if (reqSeq !== wgStatusRequestSeq) return;
     if (!silent) {
       alertMessage.value = {
         type: 'error',
@@ -2181,7 +2224,9 @@ async function refreshStatus(allowAutoSelect = true, silent = false) {
       };
     }
   } finally {
-    if (!silent) {
+    if (silent) {
+      isSilentRefreshing = false;
+    } else {
       isLoading.value = false;
     }
   }
@@ -2249,9 +2294,9 @@ async function installWireguard() {
       mtu: parsedMtu,
       optimizeNetwork: installForm.value.optimizeNetwork,
       isolateClients: installForm.value.isolateClients,
-    }, useSudo.value, sudoPassword.value);
+    }, effSudo.value);
 
-    const out = await tauriBridge.sshExecCommand(props.sessionId, script);
+    const out = await execWg(script);
     installLogs.value += out;
 
     if (out.includes('WG_INSTALL_SUCCESS')) {
@@ -2284,8 +2329,12 @@ async function installWireguard() {
 async function toggleService(action: 'start' | 'stop' | 'restart') {
   isActionLoading.value = true;
   try {
-    const cmd = buildServiceControlCommand(action, useSudo.value, sudoPassword.value, activeInterface.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildServiceControlCommand(action, effSudo.value, undefined, activeInterface.value);
+    const out = await execWg(cmd);
+    const expected = action === 'start' ? 'WG_STARTED' : action === 'stop' ? 'WG_STOPPED' : 'WG_RESTARTED';
+    if (!out.includes(expected)) {
+      throw new Error(out.trim() || `Perintah ${action} gagal tanpa konfirmasi.`);
+    }
     dialogStore.showToast(`Service WireGuard (${activeInterface.value}) berhasil di-${action}`, 'success');
     await refreshStatus();
   } catch (err: any) {
@@ -2345,9 +2394,9 @@ async function submitOptimizeNetwork() {
       applySysctl: optimizeForm.value.applySysctl,
       applyMssClamping: optimizeForm.value.applyMssClamping,
       isolateClients: isolateOpt,
-    }, useSudo.value, sudoPassword.value);
+    }, effSudo.value);
 
-    const out = await tauriBridge.sshExecCommand(props.sessionId, script);
+    const out = await execWg(script);
     optimizeLogs.value += out;
 
     if (out.includes('WG_OPTIMIZE_SUCCESS')) {
@@ -2379,13 +2428,13 @@ async function runHealthCheck() {
   isCheckingHealth.value = true;
   try {
     const cmd = buildHealthCheckCommand(
-      useSudo.value,
-      sudoPassword.value,
+      effSudo.value,
+      undefined,
       activeInterface.value,
       serverStatus.value.listenPort || 51820,
       Boolean(serverSubnets.value.ipv6)
     );
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const out = await execWg(cmd);
     healthResult.value = parseHealthCheckOutput(out);
   } catch (err: any) {
     dialogStore.showToast(`Gagal menjalankan diagnostik: ${err?.message || err}`, 'error');
@@ -2407,8 +2456,8 @@ function closeBackupModal() {
 async function loadBackups() {
   isBackupBusy.value = true;
   try {
-    const cmd = buildListBackupsCommand(useSudo.value, sudoPassword.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildListBackupsCommand(effSudo.value);
+    const out = await execWg(cmd);
     backupsList.value = parseBackupList(out);
   } catch (err: any) {
     dialogStore.showToast(`Gagal memuat daftar backup: ${err?.message || err}`, 'error');
@@ -2420,8 +2469,8 @@ async function loadBackups() {
 async function createBackup() {
   isBackupBusy.value = true;
   try {
-    const cmd = buildCreateBackupCommand(useSudo.value, sudoPassword.value, backupLabel.value.trim());
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildCreateBackupCommand(effSudo.value, undefined, backupLabel.value.trim());
+    const out = await execWg(cmd);
     if (out.includes('WG_BACKUP_CREATED:')) {
       backupLabel.value = '';
       dialogStore.showToast('Backup /etc/wireguard berhasil dibuat', 'success');
@@ -2439,8 +2488,8 @@ async function createBackup() {
 async function downloadBackup(item: WireguardBackupItem) {
   isBackupBusy.value = true;
   try {
-    const cmd = buildDownloadBackupCommand(item.filename, useSudo.value, sudoPassword.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDownloadBackupCommand(item.filename, effSudo.value);
+    const out = await execWg(cmd);
     const b64 = parseBackupBase64(out);
     if (!b64) throw new Error('Data arsip kosong');
     const binary = atob(b64);
@@ -2477,8 +2526,8 @@ async function restoreBackup(item: WireguardBackupItem) {
 
   isBackupBusy.value = true;
   try {
-    const cmd = buildRestoreBackupCommand(item.filename, useSudo.value, sudoPassword.value, activeInterface.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildRestoreBackupCommand(item.filename, effSudo.value, undefined, activeInterface.value);
+    const out = await execWg(cmd);
     if (out.includes('WG_RESTORE_SUCCESS')) {
       dialogStore.showToast(`Restore dari ${item.filename} berhasil`, 'success');
       await loadBackups();
@@ -2505,8 +2554,11 @@ async function deleteBackup(item: WireguardBackupItem) {
 
   isBackupBusy.value = true;
   try {
-    const cmd = buildDeleteBackupCommand(item.filename, useSudo.value, sudoPassword.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDeleteBackupCommand(item.filename, effSudo.value);
+    const out = await execWg(cmd);
+    if (!out.includes('WG_BACKUP_DELETED')) {
+      throw new Error(out.trim() || 'Penghapusan backup tidak terkonfirmasi.');
+    }
     dialogStore.showToast(`Backup ${item.filename} dihapus`, 'success');
     await loadBackups();
   } catch (err: any) {
@@ -2542,8 +2594,33 @@ async function handleBackupFileUpload(event: Event) {
       bin += String.fromCharCode(buf[i]!);
     }
     const b64 = btoa(bin);
-    const cmd = buildRestoreFromBase64Command(b64, useSudo.value, sudoPassword.value, activeInterface.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    // Upload via SFTP to avoid Linux MAX_ARG_STRLEN (128 KiB) limit on inline base64 commands
+    const remoteTmp = `/tmp/boba-wg-restore-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tar.gz`;
+    let out = '';
+    let uploadedViaSftp = false;
+    try {
+      await tauriBridge.sftpUploadBinary(props.sessionId, remoteTmp, b64);
+      uploadedViaSftp = true;
+    } catch {
+      uploadedViaSftp = false;
+    }
+    if (uploadedViaSftp) {
+      const cmd = buildRestoreFromFileCommand(remoteTmp, effSudo.value, undefined, activeInterface.value);
+      try {
+        out = await execWg(cmd);
+      } catch (restoreErr) {
+        // Best-effort cleanup if sudo auth failed before remote trap registered
+        await tauriBridge.sshExecCommand(props.sessionId, `rm -f '${remoteTmp}'`).catch(() => {});
+        throw restoreErr;
+      }
+    } else {
+      // Fallback to inline base64 only for small archives (<= 64 KiB) when SFTP upload is unavailable
+      if (buf.length > 64 * 1024) {
+        throw new Error('Upload SFTP gagal dan arsip terlalu besar (> 64 KB) untuk fallback inline.');
+      }
+      const cmd = buildRestoreFromBase64Command(b64, effSudo.value, undefined, activeInterface.value);
+      out = await execWg(cmd);
+    }
     if (out.includes('WG_RESTORE_SUCCESS')) {
       dialogStore.showToast(`Restore dari "${file.name}" berhasil`, 'success');
       await loadBackups();
@@ -2593,6 +2670,23 @@ async function submitEditPeer() {
     return;
   }
 
+  // Check gateway IP & duplicate peer IP conflicts
+  const normTokens = normalized.split(',').map(p => p.trim().split('/')[0] || '');
+  const gwTokens = serverStatus.value.serverAddress.split(',').map(p => p.trim().split('/')[0] || '');
+  const gwConflict = normTokens.find(ip => ip && gwTokens.includes(ip));
+  if (gwConflict) {
+    editPeerError.value = `IP ${gwConflict} sudah dipakai oleh server (gateway). Pilih IP lain.`;
+    return;
+  }
+  const otherPeers = serverStatus.value.peers.filter(p => p.publicKey !== editingPeer.value!.publicKey);
+  const dupPeer = otherPeers.find(p =>
+    p.allowedIps.split(',').some(a => normTokens.includes(a.trim().split('/')[0] || ''))
+  );
+  if (dupPeer) {
+    editPeerError.value = `IP bentrok dengan peer "${dupPeer.name}" (${dupPeer.allowedIps}).`;
+    return;
+  }
+
   isActionLoading.value = true;
   try {
     const cmd = buildUpdatePeerCommand({
@@ -2601,8 +2695,8 @@ async function submitEditPeer() {
       name: trimmedName,
       allowedIps: normalized,
       isDisabled: editingPeer.value.isDisabled,
-    }, useSudo.value, sudoPassword.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    }, effSudo.value);
+    const out = await execWg(cmd);
     if (out.includes('WG_UPDATE_PEER_SUCCESS')) {
       dialogStore.showToast(`Peer "${trimmedName}" berhasil diperbarui`, 'success');
       closeEditPeerModal();
@@ -2625,11 +2719,15 @@ async function togglePeerEnabled(peer: WireguardPeer) {
     const cmd = buildTogglePeerEnabledCommand(
       peer.publicKey,
       enable,
-      useSudo.value,
-      sudoPassword.value,
+      effSudo.value,
+      undefined,
       activeInterface.value
     );
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const out = await execWg(cmd);
+    const expected = enable ? 'WG_PEER_ENABLED' : 'WG_PEER_DISABLED';
+    if (!out.includes(expected)) {
+      throw new Error(out.trim() || 'Perubahan status peer tidak terkonfirmasi.');
+    }
     dialogStore.showToast(
       enable ? `Peer "${peer.name}" diaktifkan kembali` : `Peer "${peer.name}" dinonaktifkan sementara`,
       'success'
@@ -2663,22 +2761,30 @@ async function rotatePeerKey(peer: WireguardPeer) {
       allowedIps: peer.allowedIps,
       usePresharedKey: usePsk,
       isDisabled: peer.isDisabled,
-    }, useSudo.value, sudoPassword.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    }, effSudo.value);
+    const out = await execWg(cmd);
     const parsed = parseRotatePeerOutput(out);
     if (!parsed) throw new Error(`Output tidak sesuai: ${out}`);
+
+    // Preserve previous routing preference (Full Tunnel / custom AllowedIPs) instead of downgrading to Split Tunnel
+    const prevPref = peerRoutingPrefs.value[peer.publicKey];
+    if (prevPref) {
+      peerRoutingPrefs.value[parsed.clientPublicKey] = prevPref;
+      delete peerRoutingPrefs.value[peer.publicKey];
+    }
 
     await refreshStatus(false);
     const configContent = generateClientConfigFile({
       name: parsed.name,
       clientPrivateKey: parsed.clientPrivateKey,
       clientAddress: parsed.clientIp,
-      dns: installForm.value.dns || '1.1.1.1, 8.8.8.8',
+      dns: prevPref?.dns || installForm.value.dns || '1.1.1.1, 8.8.8.8',
       serverPublicKey: serverStatus.value.serverPublicKey || 'SERVER_PUB_KEY',
       presharedKey: parsed.presharedKey,
       serverEndpoint: currentEndpoint.value,
-      allowedIps: serverSubnets.value.splitAllowedIps,
+      allowedIps: prevPref?.allowedIps || serverSubnets.value.splitAllowedIps,
       mtu: serverStatus.value.mtu,
+      persistentKeepalive: prevPref?.keepalive,
     });
     await openConfigModal(parsed.name, configContent);
     dialogStore.showToast(`Kunci "${parsed.name}" berhasil di-rotate`, 'success');
@@ -2790,9 +2896,9 @@ async function submitAddUser() {
       usePresharedKey: newUserForm.value.usePresharedKey,
       mtu: clientMtu,
       persistentKeepalive: clientKeepalive,
-    }, useSudo.value, sudoPassword.value);
+    }, effSudo.value);
 
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const out = await execWg(cmd);
     const parsed = parseAddPeerOutput(out);
 
     if (parsed) {
@@ -2807,6 +2913,12 @@ async function submitAddUser() {
         : newUserForm.value.allowedIpsRouting === 'custom'
           ? resolvedCustomAllowedIps
           : serverSubnets.value.splitAllowedIps;
+
+      peerRoutingPrefs.value[parsed.clientPublicKey] = {
+        allowedIps,
+        keepalive: clientKeepalive,
+        dns: newUserForm.value.dns,
+      };
 
       const configContent = generateClientConfigFile({
         name: parsed.name,
@@ -2841,27 +2953,29 @@ async function resolvePeerConfigFile(peer: WireguardPeer): Promise<string> {
   const name = peer.name;
   if (name && !name.startsWith('User-') && isValidPeerName(name)) {
     try {
-      const checkCmd = buildResolvePeerConfigCommand(name, useSudo.value, sudoPassword.value);
-      const out = await tauriBridge.sshExecCommand(props.sessionId, checkCmd);
+      const checkCmd = buildResolvePeerConfigCommand(name, effSudo.value);
+      const out = await execWg(checkCmd);
       if (out && out.includes('[Interface]') && (out.includes('PrivateKey') || out.includes('Address'))) {
         return out.trim() + '\n';
       }
     } catch {}
   }
 
-  // Fallback to template generator using actual server subnet and PSK if present in wg0.conf
+  // Fallback to template generator preserving known routing prefs, server subnet, and PSK
   const serverPubKey = serverStatus.value.serverPublicKey || 'SERVER_PUB_KEY';
   const endpoint = currentEndpoint.value;
+  const pref = peerRoutingPrefs.value[peer.publicKey];
   return generateClientConfigFile({
     name: peer.name,
     clientPrivateKey: peer.clientPrivateKey || '<MASUKKAN_PRIVATE_KEY_CLIENT_ANDA>',
     clientAddress: peer.allowedIps,
-    dns: installForm.value.dns || '1.1.1.1, 8.8.8.8',
+    dns: pref?.dns || installForm.value.dns || '1.1.1.1, 8.8.8.8',
     serverPublicKey: serverPubKey,
     presharedKey: peer.presharedKey,
     serverEndpoint: endpoint,
-    allowedIps: serverSubnets.value.splitAllowedIps,
+    allowedIps: pref?.allowedIps || serverSubnets.value.splitAllowedIps,
     mtu: serverStatus.value.mtu,
+    persistentKeepalive: pref?.keepalive,
   });
 }
 
@@ -2927,7 +3041,11 @@ async function downloadPeerConfig(peer: WireguardPeer) {
   const filename = sanitizeConfigFilename(peer.name);
 
   downloadFile(filename, configContent);
-  dialogStore.showToast(`File ${filename} berhasil didownload`, 'success');
+  if (configContent.includes('<MASUKKAN_PRIVATE_KEY_CLIENT_ANDA>')) {
+    dialogStore.showToast(`Template ${filename} diunduh (PrivateKey perlu diisi manual atau Rotate Kunci)`, 'info');
+  } else {
+    dialogStore.showToast(`File ${filename} berhasil didownload`, 'success');
+  }
 }
 
 // Download Active Config from Modal
@@ -2950,8 +3068,12 @@ async function confirmDeletePeer(peer: WireguardPeer) {
 
   isActionLoading.value = true;
   try {
-    const cmd = buildDeletePeerCommand(peer.publicKey, peer.name, useSudo.value, sudoPassword.value, activeInterface.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDeletePeerCommand(peer.publicKey, peer.name, effSudo.value, undefined, activeInterface.value);
+    const out = await execWg(cmd);
+    if (!out.includes('WG_DELETE_PEER_SUCCESS')) {
+      throw new Error(out.trim() || 'Penghapusan user tidak terkonfirmasi.');
+    }
+    delete peerRoutingPrefs.value[peer.publicKey];
     dialogStore.showToast(`User "${peer.name}" berhasil dihapus`, 'success');
     await refreshStatus();
   } catch (err: any) {
@@ -2975,8 +3097,11 @@ async function uninstallWireguard() {
 
   isActionLoading.value = true;
   try {
-    const cmd = buildUninstallWireguardScript(useSudo.value, sudoPassword.value, activeInterface.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildUninstallWireguardScript(effSudo.value, undefined, activeInterface.value);
+    const out = await execWg(cmd);
+    if (!out.includes('WG_UNINSTALLED_OK')) {
+      throw new Error(out.trim() || 'Penghapusan interface tidak terkonfirmasi.');
+    }
     dialogStore.showToast(`Interface ${activeInterface.value} berhasil dihapus`, 'success');
     await refreshStatus();
   } catch (err: any) {
@@ -2995,8 +3120,8 @@ async function openLogsModal() {
 async function fetchLogs() {
   isLoadingLogs.value = true;
   try {
-    const cmd = buildWireguardLogsCommand(logsLines.value, useSudo.value, sudoPassword.value, activeInterface.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildWireguardLogsCommand(logsLines.value, effSudo.value, undefined, activeInterface.value);
+    const out = await execWg(cmd);
     logsOutput.value = out || '(Log kosong)';
   } catch (err: any) {
     logsOutput.value = `Gagal membaca log: ${err?.message || err}`;
@@ -3013,19 +3138,22 @@ async function toggleServiceLiveStream() {
 
   promptingServiceSudo.value = false;
   serviceSudoInput.value = '';
+  let serviceSudoAutoReplies = 0;
   logsOutput.value = `=== MEMULAI LIVE STREAM SERVICE (journalctl -fu wg-quick@${activeInterface.value}) ===\n`;
   try {
-    const cmd = buildWireguardLiveStreamCommand(useSudo.value, sudoPassword.value, activeInterface.value);
+    const cmd = buildWireguardLiveStreamCommand(useSudo.value, '', activeInterface.value);
     const streamId = await tauriBridge.sshStartLogStream(props.sessionId, cmd, 'wireguard:service');
     serviceStreamId = streamId;
     isServiceStreaming.value = true;
 
-    unlistenServiceChunk = await tauriBridge.onLogStreamChunk(streamId, (chunk: string) => {
-      logsOutput.value += chunk;
+    const unChunk = await tauriBridge.onLogStreamChunk(streamId, (chunk: string) => {
+      logsOutput.value = appendCappedLog(logsOutput.value, chunk);
 
-      if (chunk.includes('[sudo] password for') || (chunk.toLowerCase().includes('password:') && chunk.toLowerCase().includes('sudo'))) {
-        if (sudoPassword.value && sudoPassword.value.trim()) {
-          tauriBridge.sshWriteLogStream(streamId, `${sudoPassword.value.trim()}\n`).catch(() => {});
+      // Strict prompt check & max 1 auto-reply to prevent leaking password into logs or lockout loops
+      if (chunk.includes('[sudo] password for')) {
+        if (sudoPassword.value.length > 0 && serviceSudoAutoReplies === 0) {
+          serviceSudoAutoReplies++;
+          tauriBridge.sshWriteLogStream(streamId, `${sudoPassword.value}\n`).catch(() => {});
         } else {
           promptingServiceSudo.value = true;
         }
@@ -3039,10 +3167,20 @@ async function toggleServiceLiveStream() {
         }
       });
     });
+    if (serviceStreamId !== streamId) {
+      unChunk();
+      return;
+    }
+    unlistenServiceChunk = unChunk;
 
-    unlistenServiceEnded = await tauriBridge.onLogStreamEnded(streamId, () => {
+    const unEnd = await tauriBridge.onLogStreamEnded(streamId, () => {
       stopServiceLiveStream();
     });
+    if (serviceStreamId !== streamId) {
+      unEnd();
+      return;
+    }
+    unlistenServiceEnded = unEnd;
   } catch (err: any) {
     dialogStore.showToast(`Gagal memulai live stream: ${err?.message || err}`, 'error');
     stopServiceLiveStream();
@@ -3099,12 +3237,12 @@ async function fetchPeerLogs(peer: WireguardPeer) {
   try {
     const cmd = buildPeerLogsCommand(
       peer.publicKey,
-      useSudo.value,
-      sudoPassword.value,
+      effSudo.value,
+      undefined,
       serverStatus.value.listenPort || 51820,
       activeInterface.value
     );
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const out = await execWg(cmd);
     peerLogsOutput.value = out || '(Log aktivitas kosong)';
   } catch (err: any) {
     peerLogsOutput.value = `Gagal membaca log: ${err?.message || err}`;
@@ -3123,19 +3261,22 @@ async function togglePeerLiveStream() {
 
   promptingPeerSudo.value = false;
   peerSudoInput.value = '';
+  let peerSudoAutoReplies = 0;
   peerLogsOutput.value = `=== MEMULAI LIVE STREAM KERNEL PEER: ${activeLogPeer.value.name} ===\n`;
   try {
-    const cmd = buildPeerLiveStreamCommand(activeLogPeer.value.publicKey, useSudo.value, sudoPassword.value, activeInterface.value);
+    const cmd = buildPeerLiveStreamCommand(activeLogPeer.value.publicKey, useSudo.value, '', activeInterface.value);
     const streamId = await tauriBridge.sshStartLogStream(props.sessionId, cmd, `wireguard:peer:${activeLogPeer.value.name}`);
     peerStreamId = streamId;
     isPeerStreaming.value = true;
 
-    unlistenPeerChunk = await tauriBridge.onLogStreamChunk(streamId, (chunk: string) => {
-      peerLogsOutput.value += chunk;
+    const unChunk = await tauriBridge.onLogStreamChunk(streamId, (chunk: string) => {
+      peerLogsOutput.value = appendCappedLog(peerLogsOutput.value, chunk);
 
-      if (chunk.includes('[sudo] password for') || (chunk.toLowerCase().includes('password:') && chunk.toLowerCase().includes('sudo'))) {
-        if (sudoPassword.value && sudoPassword.value.trim()) {
-          tauriBridge.sshWriteLogStream(streamId, `${sudoPassword.value.trim()}\n`).catch(() => {});
+      // Strict prompt check & max 1 auto-reply to prevent leaking password into logs or lockout loops
+      if (chunk.includes('[sudo] password for')) {
+        if (sudoPassword.value.length > 0 && peerSudoAutoReplies === 0) {
+          peerSudoAutoReplies++;
+          tauriBridge.sshWriteLogStream(streamId, `${sudoPassword.value}\n`).catch(() => {});
         } else {
           promptingPeerSudo.value = true;
         }
@@ -3149,10 +3290,20 @@ async function togglePeerLiveStream() {
         }
       });
     });
+    if (peerStreamId !== streamId) {
+      unChunk();
+      return;
+    }
+    unlistenPeerChunk = unChunk;
 
-    unlistenPeerEnded = await tauriBridge.onLogStreamEnded(streamId, () => {
+    const unEnd = await tauriBridge.onLogStreamEnded(streamId, () => {
       stopPeerLiveStream();
     });
+    if (peerStreamId !== streamId) {
+      unEnd();
+      return;
+    }
+    unlistenPeerEnded = unEnd;
   } catch (err: any) {
     dialogStore.showToast(`Gagal memulai live stream peer: ${err?.message || err}`, 'error');
     stopPeerLiveStream();
@@ -3192,8 +3343,8 @@ function closePeerLogsModal() {
 // Enable Dynamic Debug for In-Depth Kernel WireGuard Logs
 async function enableDynamicDebug() {
   try {
-    const cmd = buildEnableDynamicDebugCommand(useSudo.value, sudoPassword.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildEnableDynamicDebugCommand(effSudo.value);
+    await execWg(cmd);
     dialogStore.showToast('Dynamic debug WireGuard kernel berhasil diaktifkan', 'success');
     if (activeLogPeer.value) {
       await fetchPeerLogs(activeLogPeer.value);
@@ -3263,6 +3414,21 @@ watch(
         activeInterface.value = 'wg0';
         availableInterfaces.value = [];
         isCreatingInterface.value = false;
+        autoRefreshSec.value = 0;
+        alertMessage.value = null;
+        serverStatus.value = {
+          isInstalled: false,
+          isActive: false,
+          interfaceName: 'wg0',
+          serverAddress: '10.99.0.1/24',
+          listenPort: 51820,
+          peers: [],
+        };
+        peerRoutingPrefs.value = {};
+        isConfigModalOpen.value = false;
+        isLogsModalOpen.value = false;
+        isPeerLogsModalOpen.value = false;
+        isAddUserModalOpen.value = false;
         useSudo.value = props.initialUseSudo ?? (props.sessionConfig?.username !== 'root');
         sudoPassword.value = props.sessionConfig?.password || '';
         installForm.value.interfaceName = 'wg0';

@@ -423,8 +423,8 @@ export function parseIpv4Subnet(addressOrSubnet?: string): WireguardIpv4Subnet {
  */
 export function buildSudoParts(useSudo: boolean, sudoPass?: string): { auth: string; sudo: string } {
   if (!useSudo) return { auth: '', sudo: '' };
-  const auth = sudoPass && sudoPass.trim()
-    ? `echo ${shellQuote(sudoPass)} | sudo -S -v 2>/dev/null || true`
+  const auth = sudoPass && sudoPass.length > 0
+    ? `printf '%s\\n' ${shellQuote(sudoPass)} | sudo -S -p '' -v || { echo "SUDO_AUTH_FAILED" >&2; exit 1; }`
     : '';
   return { auth, sudo: 'sudo ' };
 }
@@ -445,7 +445,7 @@ export function formatSudoPrefix(useSudo: boolean, sudoPass?: string): string {
  * - pivpn / others: "### begin hari ###" or "# BEGIN_PEER hari"
  * - generic: "# User: hari", "# Peer: hari", "# Name: hari", or "### hari" / "# hari"
  */
-export function extractClientCommentName(line: string): string | null {
+export function extractClientCommentName(line: string, explicitPrefixOnly = false): string | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith('#')) return null;
 
@@ -459,6 +459,8 @@ export function extractClientCommentName(line: string): string | null {
       return candidate;
     }
   }
+
+  if (explicitPrefixOnly) return null;
 
   // 2. Direct simple comment e.g. "### hari" or "# hari"
   const simpleMatch = trimmed.match(/^(?:###|#)\s*([a-zA-Z0-9_\-\.\@\s]+?)(?:\s*###)?$/);
@@ -545,6 +547,7 @@ export function parseWireguardStatus(rawOutput: string): WireguardServerStatus {
   let serverPrivateKey: string | undefined;
   let serverAddress = '10.99.0.1/24';
   let listenPort = 51820;
+  let hasRuntimeListenPort = false;
   let mtu: number | undefined;
 
   // Map to hold peers from config and runtime
@@ -614,7 +617,10 @@ export function parseWireguardStatus(rawOutput: string): WireguardServerStatus {
         serverPublicKey = line.replace('public key:', '').trim();
       } else if (line.startsWith('listening port:')) {
         const p = parseInt(line.replace('listening port:', '').trim(), 10);
-        if (!isNaN(p)) listenPort = p;
+        if (!isNaN(p)) {
+          listenPort = p;
+          hasRuntimeListenPort = true;
+        }
       } else if (line.startsWith('peer:')) {
         if (currentRuntimePeer) {
           peerMap.set(currentRuntimePeer.publicKey, currentRuntimePeer);
@@ -665,12 +671,12 @@ export function parseWireguardStatus(rawOutput: string): WireguardServerStatus {
         : line;
 
       if (!inDisabledPeer) {
-        const clientName = extractClientCommentName(line);
+        // Inside [Interface], only accept explicit client headers (`### Client:`, `### begin`, `# User:`, etc.)
+        // so generic comments like `# Auto generated server` never bleed into peer #1's name.
+        const clientName = extractClientCommentName(line, inInterface);
         if (clientName) {
+          inInterface = false;
           pendingClientName = clientName;
-          if (currentConfPeer && !currentConfPeer.name) {
-            currentConfPeer.name = clientName;
-          }
           continue;
         }
       }
@@ -781,6 +787,9 @@ export function parseWireguardStatus(rawOutput: string): WireguardServerStatus {
     : hasConfPeerEndpoint
       ? 'client'
       : 'unknown';
+  if (mode === 'client' && !hasConfListenPort && !hasRuntimeListenPort) {
+    listenPort = 0;
+  }
 
   const finalInterfaces = new Set(parsedInterfaces);
   if ((isActive || hasConfigFlag === true || sawInterfaceSection) && isValidWgInterfaceName(interfaceName)) {
@@ -969,7 +978,21 @@ export function generateClientConfigFile(opts: {
   return lines.join('\n') + '\n';
 }
 
-function buildSysctlConfigBlock(hasIpv6: boolean, optimizeNetwork: boolean): string {
+function buildSysctlMergeSnippet(sudo: string, entries: string[]): string {
+  const lines = entries.map((e) => shellQuote(e)).join(' ');
+  return `${sudo}mkdir -p /etc/sysctl.d
+${sudo}touch /etc/sysctl.d/99-wireguard.conf
+for _kv in ${lines}; do
+  _k="\${_kv%%=*}"
+  if ${sudo}grep -qE "^[[:space:]]*\${_k}[[:space:]]*=" /etc/sysctl.d/99-wireguard.conf 2>/dev/null; then
+    ${sudo}sed -i "s|^[[:space:]]*\${_k}[[:space:]]*=.*|\${_kv}|" /etc/sysctl.d/99-wireguard.conf
+  else
+    printf '%s\\n' "$_kv" | ${sudo}tee -a /etc/sysctl.d/99-wireguard.conf >/dev/null
+  fi
+done`;
+}
+
+function buildSysctlEntries(hasIpv6: boolean, optimizeNetwork: boolean): string[] {
   const entries = ['net.ipv4.ip_forward=1'];
   if (hasIpv6) {
     entries.push('net.ipv6.conf.all.forwarding=1');
@@ -988,13 +1011,13 @@ function buildSysctlConfigBlock(hasIpv6: boolean, optimizeNetwork: boolean): str
       'net.ipv4.conf.default.rp_filter=2',
     );
   }
-  return entries.join('\n');
+  return entries;
 }
 
 function buildBbrAppendSnippet(sudo: string): string {
   return `${sudo}modprobe tcp_bbr 2>/dev/null || true
 if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-  printf '%s\\n' 'net.core.default_qdisc=fq' 'net.ipv4.tcp_congestion_control=bbr' | ${sudo}tee -a /etc/sysctl.d/99-wireguard.conf >/dev/null
+  ${buildSysctlMergeSnippet(sudo, ['net.core.default_qdisc=fq', 'net.ipv4.tcp_congestion_control=bbr'])}
 fi`;
 }
 
@@ -1029,13 +1052,13 @@ export function buildInstallWireguardScript(
   }
 
   const hasIpv6 = parseIpv6Subnet(serverAddress) !== null;
-  const sysctlContent = buildSysctlConfigBlock(hasIpv6, optimizeNetwork);
+  const sysctlMerge = buildSysctlMergeSnippet(sudo, buildSysctlEntries(hasIpv6, optimizeNetwork));
   const sysctlFallback = hasIpv6
     ? `${sudo}sysctl -w net.ipv4.ip_forward=1 2>/dev/null || true ; ${sudo}sysctl -w net.ipv6.conf.all.forwarding=1 2>/dev/null || true`
     : `${sudo}sysctl -w net.ipv4.ip_forward=1 2>/dev/null || true`;
   const bbrSnippet = optimizeNetwork ? `${buildBbrAppendSnippet(sudo)}\n` : '';
   const mssUpV4 = optimizeNetwork
-    ? `; iptables -t mangle -A FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -t mangle -A FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu`
+    ? `; iptables -t mangle -A FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; iptables -t mangle -A FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true`
     : '';
   const mssDownV4 = optimizeNetwork
     ? `; iptables -t mangle -D FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; iptables -t mangle -D FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true`
@@ -1047,7 +1070,7 @@ export function buildInstallWireguardScript(
     ? `; ip6tables -t mangle -D FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; ip6tables -t mangle -D FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true`
     : '';
   const isoUpV4 = options.isolateClients
-    ? `; iptables -I FORWARD 1 -i ${iface} -o ${iface} -j DROP`
+    ? `; iptables -I FORWARD 1 -i ${iface} -o ${iface} -j DROP 2>/dev/null || true`
     : '';
   const isoDownV4 = options.isolateClients
     ? `; iptables -D FORWARD -i ${iface} -o ${iface} -j DROP 2>/dev/null || true`
@@ -1100,10 +1123,7 @@ if ! command -v wg >/dev/null 2>&1 || ! command -v wg-quick >/dev/null 2>&1; the
 fi
 
 echo "=== 2. Mengaktifkan IP Forwarding & Optimasi Kernel ==="
-${sudo}mkdir -p /etc/sysctl.d
-cat << 'SYSCTL_EOF' | ${sudo}tee /etc/sysctl.d/99-wireguard.conf >/dev/null
-${sysctlContent}
-SYSCTL_EOF
+${sysctlMerge}
 ${bbrSnippet}${sudo}sysctl -e -p /etc/sysctl.d/99-wireguard.conf 2>/dev/null || ${sudo}sysctl -p /etc/sysctl.d/99-wireguard.conf 2>/dev/null || { ${sysctlFallback}; }
 
 echo "=== 3. Menyiapkan Kunci Server (${iface}) ==="
@@ -1119,8 +1139,8 @@ if [ -z "$SERVER_PRIV" ] || [ -z "$SERVER_PUB" ]; then
 fi
 
 echo "=== 4. Mendeteksi Default Network Interface ==="
-DEF_IFACE=$(ip route show default 2>/dev/null | awk '{print $5}' | head -n1)
-[ -z "$DEF_IFACE" ] && DEF_IFACE=$(ip -6 route show default 2>/dev/null | awk '{print $5}' | head -n1)
+DEF_IFACE=$(ip route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+[ -z "$DEF_IFACE" ] && DEF_IFACE=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
 [ -z "$DEF_IFACE" ] && DEF_IFACE="eth0"
 echo "Interface default: $DEF_IFACE"
 
@@ -1185,14 +1205,13 @@ export function buildOptimizeWireguardNetworkScript(
   if (authLine) steps.push(authLine.trimEnd());
 
   if (applySysctl) {
-    const sysctlContent = buildSysctlConfigBlock(hasIpv6, true);
+    const sysctlMerge = buildSysctlMergeSnippet(sudo, buildSysctlEntries(hasIpv6, true));
     const sysctlFallback = hasIpv6
       ? `${sudo}sysctl -w net.ipv4.ip_forward=1 2>/dev/null || true ; ${sudo}sysctl -w net.ipv6.conf.all.forwarding=1 2>/dev/null || true`
       : `${sudo}sysctl -w net.ipv4.ip_forward=1 2>/dev/null || true`;
     steps.push(
       'echo "=== 1. Menerapkan Tuning Kernel (Sysctl) ==="',
-      `${sudo}mkdir -p /etc/sysctl.d`,
-      `cat << 'SYSCTL_EOF' | ${sudo}tee /etc/sysctl.d/99-wireguard.conf >/dev/null\n${sysctlContent}\nSYSCTL_EOF`,
+      sysctlMerge,
       buildBbrAppendSnippet(sudo),
       `${sudo}sysctl -e -p /etc/sysctl.d/99-wireguard.conf 2>/dev/null || ${sudo}sysctl -p /etc/sysctl.d/99-wireguard.conf 2>/dev/null || { ${sysctlFallback}; }`,
       `echo "TCP congestion control aktif: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"`
@@ -1200,12 +1219,19 @@ export function buildOptimizeWireguardNetworkScript(
   }
 
   if (applyMssClamping) {
+    const mssPostUp = `PostUp = iptables -t mangle -C FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; iptables -t mangle -C FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true`;
+    const mssPostDown = `PostDown = iptables -t mangle -D FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; iptables -t mangle -D FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true`;
     steps.push(
-      'echo "=== 2. Menerapkan TCP MSS Clamping (Idempotent) ==="',
+      'echo "=== 2. Menerapkan TCP MSS Clamping (Idempotent & Persisten) ==="',
       `if command -v iptables >/dev/null 2>&1; then`,
       `  ${sudo}iptables -t mangle -C FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ${sudo}iptables -t mangle -A FORWARD -i ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true`,
       `  ${sudo}iptables -t mangle -C FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ${sudo}iptables -t mangle -A FORWARD -o ${iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true`,
       '  echo "IPv4 TCPMSS clamping aktif."',
+      'fi',
+      `if ${sudo}test -f ${confPath} && ! ${sudo}grep -q 'TCPMSS --clamp-mss-to-pmtu' ${confPath} 2>/dev/null; then`,
+      `  TMP_MSS="${confPath}.mss.tmp.$$"`,
+      `  ${sudo}awk -v pu=${shellQuote(mssPostUp)} -v pd=${shellQuote(mssPostDown)} '{print} !done && /^\\[Interface\\]$/{print pu; print pd; done=1}' ${confPath} | ${sudo}sh -c 'umask 077; cat > "$1"' _ "$TMP_MSS"`,
+      `  if ${sudo}grep -q '^\\[Interface\\]' "$TMP_MSS"; then ${sudo}chmod 600 "$TMP_MSS"; ${sudo}mv "$TMP_MSS" ${confPath}; else ${sudo}rm -f "$TMP_MSS"; fi`,
       'fi'
     );
     if (hasIpv6) {
@@ -1227,8 +1253,8 @@ export function buildOptimizeWireguardNetworkScript(
       `  ${sudo}awk -v mtu="${mtu}" '`,
       `    {`,
       `      trimmed = $0`,
-      `      sub(/^[ \t]+/, "", trimmed)`,
-      `      sub(/[ \t\r]+$/, "", trimmed)`,
+      `      sub(/^[ \\t]+/, "", trimmed)`,
+      `      sub(/[ \\t\\r]+$/, "", trimmed)`,
       `      if (trimmed ~ /^\\[Interface\\]$/) {`,
       `        in_iface = 1`,
       `        wrote_mtu = 0`,
@@ -1244,7 +1270,7 @@ export function buildOptimizeWireguardNetworkScript(
       `        print`,
       `        next`,
       `      }`,
-      `      if (in_iface && trimmed ~ /^MTU[ \t]*=/) {`,
+      `      if (in_iface && trimmed ~ /^MTU[ \\t]*=/) {`,
       `        print "MTU = " mtu`,
       `        wrote_mtu = 1`,
       `        next`,
@@ -1269,11 +1295,18 @@ export function buildOptimizeWireguardNetworkScript(
   }
 
   if (options.isolateClients === true) {
+    const isoPostUp = `PostUp = iptables -C FORWARD -i ${iface} -o ${iface} -j DROP 2>/dev/null || iptables -I FORWARD 1 -i ${iface} -o ${iface} -j DROP 2>/dev/null || true`;
+    const isoPostDown = `PostDown = iptables -D FORWARD -i ${iface} -o ${iface} -j DROP 2>/dev/null || true`;
     steps.push(
       `echo "=== Mengaktifkan Isolasi Antar Client (${iface}) ==="`,
       `if command -v iptables >/dev/null 2>&1; then`,
       `  ${sudo}iptables -C FORWARD -i ${iface} -o ${iface} -j DROP 2>/dev/null || ${sudo}iptables -I FORWARD 1 -i ${iface} -o ${iface} -j DROP 2>/dev/null || true`,
       '  echo "Isolasi antar client IPv4 aktif (DROP)."',
+      'fi',
+      `if ${sudo}test -f ${confPath} && ! ${sudo}grep -q -- "-i ${iface} -o ${iface} -j DROP" ${confPath} 2>/dev/null; then`,
+      `  TMP_ISO="${confPath}.iso.tmp.$$"`,
+      `  ${sudo}awk -v pu=${shellQuote(isoPostUp)} -v pd=${shellQuote(isoPostDown)} '{print} !done && /^\\[Interface\\]$/{print pu; print pd; done=1}' ${confPath} | ${sudo}sh -c 'umask 077; cat > "$1"' _ "$TMP_ISO"`,
+      `  if ${sudo}grep -q '^\\[Interface\\]' "$TMP_ISO"; then ${sudo}chmod 600 "$TMP_ISO"; ${sudo}mv "$TMP_ISO" ${confPath}; else ${sudo}rm -f "$TMP_ISO"; fi`,
       'fi'
     );
     if (hasIpv6) {
@@ -1290,6 +1323,11 @@ export function buildOptimizeWireguardNetworkScript(
       `if command -v iptables >/dev/null 2>&1; then`,
       `  while ${sudo}iptables -C FORWARD -i ${iface} -o ${iface} -j DROP 2>/dev/null; do ${sudo}iptables -D FORWARD -i ${iface} -o ${iface} -j DROP 2>/dev/null || break; done`,
       '  echo "Isolasi antar client IPv4 dimatikan (peer boleh saling berkomunikasi)."',
+      'fi',
+      `if ${sudo}test -f ${confPath}; then`,
+      `  TMP_ISO="${confPath}.iso.tmp.$$"`,
+      `  ${sudo}grep -vE "^(PostUp|PostDown)[[:space:]]*=[[:space:]]*ip6?tables[[:space:]]+(-C FORWARD -i ${iface} -o ${iface} -j DROP|-I FORWARD 1 -i ${iface} -o ${iface} -j DROP|-D FORWARD -i ${iface} -o ${iface} -j DROP)" ${confPath} | ${sudo}sh -c 'umask 077; cat > "$1"' _ "$TMP_ISO"`,
+      `  if ${sudo}grep -q '^\\[Interface\\]' "$TMP_ISO"; then ${sudo}chmod 600 "$TMP_ISO"; ${sudo}mv "$TMP_ISO" ${confPath}; else ${sudo}rm -f "$TMP_ISO"; fi`,
       'fi'
     );
     if (hasIpv6) {
@@ -1351,17 +1389,22 @@ export function buildAddPeerCommand(
     ? `${sudo}sed -i "s|CLIENT_PSK_PLACEHOLDER|$C_PSK|g" ${confPath}\n`
     : '';
   const wgSetLine = usePsk
-    ? `PSK_TMP=$(mktemp)
-trap 'rm -f "$PSK_TMP"' EXIT
-umask 077
-printf '%s\\n' "$C_PSK" > "$PSK_TMP"
-${sudo}wg set ${iface} peer "$C_PUB" preshared-key "$PSK_TMP" allowed-ips ${shellQuote(clientIpForWgSet)} 2>/dev/null || true
-rm -f "$PSK_TMP"`
-    : `${sudo}wg set ${iface} peer "$C_PUB" allowed-ips ${shellQuote(clientIpForWgSet)} 2>/dev/null || true`;
+    ? `if ip link show dev ${iface} >/dev/null 2>&1; then
+  PSK_TMP=$(mktemp)
+  trap 'rm -f "$PSK_TMP"' EXIT
+  umask 077
+  printf '%s\\n' "$C_PSK" > "$PSK_TMP"
+  ${sudo}wg set ${iface} peer "$C_PUB" preshared-key "$PSK_TMP" allowed-ips ${shellQuote(clientIpForWgSet)}
+  rm -f "$PSK_TMP"
+fi`
+    : `if ip link show dev ${iface} >/dev/null 2>&1; then
+  ${sudo}wg set ${iface} peer "$C_PUB" allowed-ips ${shellQuote(clientIpForWgSet)}
+fi`;
   const pskOutputPart = usePsk ? '|PSK=$C_PSK' : '';
 
   return `
 set -e
+umask 077
 ${authLine}${privParam}
 ${pubParam}
 ${pskParam}
@@ -1471,10 +1514,10 @@ ${sudo}awk -v key=${quotedKey} '
     for (i = 1; i <= n; i++) {
       if (i == n && arr[i] == "") continue
       line = arr[i]
-      sub(/^[ \t]*#[ \t]?/, "", line)
-      trimmed = line; sub(/^[ \t]+/, "", trimmed); sub(/[ \t\r]+$/, "", trimmed)
-      if (trimmed ~ /^PublicKey[ \t]*=/) {
-        val = trimmed; sub(/^PublicKey[ \t]*=[ \t]*/, "", val); sub(/[ \t]+$/, "", val)
+      sub(/^[ \\t]*#[ \\t]?/, "", line)
+      trimmed = line; sub(/^[ \\t]+/, "", trimmed); sub(/[ \\t\\r]+$/, "", trimmed)
+      if (trimmed ~ /^PublicKey[ \\t]*=/) {
+        val = trimmed; sub(/^PublicKey[ \\t]*=[ \\t]*/, "", val); sub(/[ \\t]+$/, "", val)
         if (val == key) pk = val
       }
     }
@@ -1490,8 +1533,8 @@ ${sudo}awk -v key=${quotedKey} '
   }
   {
     trimmed = $0
-    sub(/^[ \t]+/, "", trimmed)
-    sub(/[ \t\r]+$/, "", trimmed)
+    sub(/^[ \\t]+/, "", trimmed)
+    sub(/[ \\t\\r]+$/, "", trimmed)
     if (trimmed == "# WG_DISABLED_BEGIN") {
       if (in_peer) {
         flush_block()
@@ -1540,10 +1583,10 @@ ${sudo}awk -v key=${quotedKey} '
         next_comments = ""
       }
       block = block $0 "\\n"
-      if (trimmed ~ /^PublicKey[ \t]*=/) {
+      if (trimmed ~ /^PublicKey[ \\t]*=/) {
         val = trimmed
-        sub(/^PublicKey[ \t]*=[ \t]*/, "", val)
-        sub(/[ \t]+$/, "", val)
+        sub(/^PublicKey[ \\t]*=[ \\t]*/, "", val)
+        sub(/[ \\t]+$/, "", val)
         if (val == key) match_key = 1
       }
       next
@@ -1579,9 +1622,13 @@ else
   exit 1
 fi
 
-# Jika ada file .conf di /root atau /home atau /etc/wireguard, bersihkan juga
+# Jika ada file client .conf di /root, /home, atau /etc/wireguard/clients, bersihkan juga
+# (jangan pernah menghapus file konfigurasi interface server di /etc/wireguard/<iface>.conf)
 if [ -n ${shellQuote(cleanName)} ]; then
-  ${sudo}rm -f "/root/${cleanName}.conf" "/etc/wireguard/clients/${cleanName}.conf" "/etc/wireguard/${cleanName}.conf" 2>/dev/null || true
+  ${sudo}rm -f "/root/${cleanName}.conf" "/etc/wireguard/clients/${cleanName}.conf" 2>/dev/null || true
+  if [ ${shellQuote(cleanName)} != ${shellQuote(iface)} ] && ${sudo}test -f "/etc/wireguard/${cleanName}.conf" && ! ${sudo}grep -qE '^[[:space:]]*ListenPort[[:space:]]*=' "/etc/wireguard/${cleanName}.conf" 2>/dev/null; then
+    ${sudo}rm -f "/etc/wireguard/${cleanName}.conf" 2>/dev/null || true
+  fi
   ${sudo}find /home -maxdepth 2 -type f -name ${shellQuote(`${cleanName}.conf`)} -delete 2>/dev/null || true
 fi
 echo "WG_DELETE_PEER_SUCCESS"
@@ -1601,12 +1648,12 @@ export function buildServiceControlCommand(
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   const authPrefix = auth ? `${auth} ; ` : '';
   if (action === 'stop') {
-    return `${authPrefix}${sudo}systemctl stop wg-quick@${iface} 2>/dev/null || ${sudo}wg-quick down ${iface} 2>/dev/null || true ; echo "WG_STOPPED"`;
+    return `${authPrefix}if ${sudo}systemctl stop wg-quick@${iface} 2>/dev/null || ${sudo}wg-quick down ${iface}; then echo "WG_STOPPED"; else echo "WG_CONTROL_ERROR: gagal menghentikan ${iface}" >&2; exit 1; fi`;
   }
   if (action === 'start') {
-    return `${authPrefix}${sudo}systemctl start wg-quick@${iface} 2>/dev/null || ${sudo}wg-quick up ${iface} 2>/dev/null || true ; echo "WG_STARTED"`;
+    return `${authPrefix}if ${sudo}systemctl start wg-quick@${iface} 2>/dev/null || ${sudo}wg-quick up ${iface}; then echo "WG_STARTED"; else echo "WG_CONTROL_ERROR: gagal menjalankan ${iface}" >&2; exit 1; fi`;
   }
-  return `${authPrefix}${sudo}systemctl restart wg-quick@${iface} 2>/dev/null || (${sudo}wg-quick down ${iface} 2>/dev/null ; ${sudo}wg-quick up ${iface} 2>/dev/null) || true ; echo "WG_RESTARTED"`;
+  return `${authPrefix}if ${sudo}systemctl restart wg-quick@${iface} 2>/dev/null || (${sudo}wg-quick down ${iface} 2>/dev/null || true ; ${sudo}wg-quick up ${iface}); then echo "WG_RESTARTED"; else echo "WG_CONTROL_ERROR: gagal me-restart ${iface}" >&2; exit 1; fi`;
 }
 
 /**
@@ -1622,8 +1669,8 @@ export function buildUninstallWireguardScript(
   const confPath = `/etc/wireguard/${iface}.conf`;
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   const authPrefix = auth ? `${auth} ; ` : '';
-  const cleanupSysctl = `if [ -z "$(${sudo}find /etc/wireguard -maxdepth 1 -type f -name '*.conf' 2>/dev/null)" ]; then ${sudo}rm -f /etc/sysctl.d/99-wireguard.conf; fi`;
-  return `${authPrefix}${sudo}systemctl stop wg-quick@${iface} 2>/dev/null || ${sudo}wg-quick down ${iface} 2>/dev/null || true ; ${sudo}systemctl disable wg-quick@${iface} 2>/dev/null || true ; ${sudo}rm -f ${confPath} ; ${cleanupSysctl} ; echo "WG_UNINSTALLED_OK"`;
+  const cleanupSysctl = `if _WG_REM=$(${sudo}find /etc/wireguard -maxdepth 1 -type f -name '*.conf' 2>/dev/null) && [ -z "$_WG_REM" ]; then ${sudo}rm -f /etc/sysctl.d/99-wireguard.conf; fi`;
+  return `${authPrefix}${sudo}systemctl stop wg-quick@${iface} 2>/dev/null || ${sudo}wg-quick down ${iface} 2>/dev/null || true ; ${sudo}systemctl disable wg-quick@${iface} 2>/dev/null || true ; if ${sudo}rm -f ${confPath}; then ${cleanupSysctl} ; echo "WG_UNINSTALLED_OK"; else echo "WG_UNINSTALL_ERROR: gagal menghapus ${confPath}" >&2; exit 1; fi`;
 }
 
 /**
@@ -1674,7 +1721,7 @@ export function buildPeerLogsCommand(
   return [
     auth,
     `echo "=== STATUS RUNTIME PEER (wg show ${iface}) ==="`,
-    `${sudo}wg show ${iface} 2>/dev/null | grep -A 5 -F -- ${quotedKey} || echo "(Peer belum pernah mengirim handshake/traffic)"`,
+    `${sudo}wg show ${iface} 2>/dev/null | grep -A 7 -F -- ${quotedKey} || echo "(Peer belum pernah mengirim handshake/traffic)"`,
     'echo ""',
     'echo "=== LOG KERNEL / DMESG TERKAIT KEY INI ==="',
     `(${sudo}dmesg -T 2>/dev/null || ${sudo}dmesg 2>/dev/null) | grep -i -F -- ${quotedShort} | tail -n 30 || echo "(Tidak ada log kernel dmesg spesifik key ini)"`,
@@ -1830,8 +1877,8 @@ ${sudo}awk -v key=${qKey} '
   }
   {
     trimmed = $0
-    sub(/^[ \t]+/, "", trimmed)
-    sub(/[ \t\r]+$/, "", trimmed)
+    sub(/^[ \\t]+/, "", trimmed)
+    sub(/[ \\t\\r]+$/, "", trimmed)
     if (trimmed == "# WG_DISABLED_BEGIN") {
       flush_peer()
       in_disabled = 1
@@ -1864,10 +1911,10 @@ ${sudo}awk -v key=${qKey} '
         next_comments = ""
       }
       block = block $0 "\\n"
-      if (trimmed ~ /^PublicKey[ \t]*=/) {
+      if (trimmed ~ /^PublicKey[ \\t]*=/) {
         val = trimmed
-        sub(/^PublicKey[ \t]*=[ \t]*/, "", val)
-        sub(/[ \t]+$/, "", val)
+        sub(/^PublicKey[ \\t]*=[ \\t]*/, "", val)
+        sub(/[ \\t]+$/, "", val)
         if (val == key) match_key = 1
       }
       next
@@ -1898,7 +1945,7 @@ PSK_TMP=""
 
 ${sudo}awk -v key=${qKey} -v meta="$META_TMP" '
   function uncomment_line(s) {
-    sub(/^[ \t]*#[ \t]?/, "", s)
+    sub(/^[ \\t]*#[ \\t]?/, "", s)
     return s
   }
   function flush_disabled(    n, i, line, trimmed, pk, psk, aips, out) {
@@ -1910,14 +1957,14 @@ ${sudo}awk -v key=${qKey} -v meta="$META_TMP" '
       if (i == n && arr[i] == "") continue
       line = uncomment_line(arr[i])
       trimmed = line
-      sub(/^[ \t]+/, "", trimmed)
-      sub(/[ \t\r]+$/, "", trimmed)
-      if (trimmed ~ /^PublicKey[ \t]*=/) {
-        pk = trimmed; sub(/^PublicKey[ \t]*=[ \t]*/, "", pk); sub(/[ \t]+$/, "", pk)
-      } else if (trimmed ~ /^PresharedKey[ \t]*=/) {
-        psk = trimmed; sub(/^PresharedKey[ \t]*=[ \t]*/, "", psk); sub(/[ \t]+$/, "", psk)
-      } else if (trimmed ~ /^AllowedIPs[ \t]*=/) {
-        aips = trimmed; sub(/^AllowedIPs[ \t]*=[ \t]*/, "", aips); sub(/[ \t]+$/, "", aips)
+      sub(/^[ \\t]+/, "", trimmed)
+      sub(/[ \\t\\r]+$/, "", trimmed)
+      if (trimmed ~ /^PublicKey[ \\t]*=/) {
+        pk = trimmed; sub(/^PublicKey[ \\t]*=[ \\t]*/, "", pk); sub(/[ \\t]+$/, "", pk)
+      } else if (trimmed ~ /^PresharedKey[ \\t]*=/) {
+        psk = trimmed; sub(/^PresharedKey[ \\t]*=[ \\t]*/, "", psk); sub(/[ \\t]+$/, "", psk)
+      } else if (trimmed ~ /^AllowedIPs[ \\t]*=/) {
+        aips = trimmed; sub(/^AllowedIPs[ \\t]*=[ \\t]*/, "", aips); sub(/[ \\t]+$/, "", aips)
       }
       out = out line "\\n"
     }
@@ -1933,8 +1980,8 @@ ${sudo}awk -v key=${qKey} -v meta="$META_TMP" '
   }
   {
     trimmed = $0
-    sub(/^[ \t]+/, "", trimmed)
-    sub(/[ \t\r]+$/, "", trimmed)
+    sub(/^[ \\t]+/, "", trimmed)
+    sub(/[ \\t\\r]+$/, "", trimmed)
     if (trimmed == "# WG_DISABLED_BEGIN") {
       in_disabled = 1
       dblock = ""
@@ -2022,13 +2069,13 @@ ${sudo}awk -v key=${qKey} -v newname=${qName} -v newips=${qAllowed} '
     for (i = 1; i <= n; i++) {
       if (i == n && arr[i] == "") continue
       line = arr[i]
-      if (is_dis) sub(/^[ \t]*#[ \t]?/, "", line)
-      trimmed = line; sub(/^[ \t]+/, "", trimmed); sub(/[ \t\r]+$/, "", trimmed)
-      if (trimmed ~ /^PublicKey[ \t]*=/) {
-        val = trimmed; sub(/^PublicKey[ \t]*=[ \t]*/, "", val); sub(/[ \t]+$/, "", val)
+      if (is_dis) sub(/^[ \\t]*#[ \\t]?/, "", line)
+      trimmed = line; sub(/^[ \\t]+/, "", trimmed); sub(/[ \\t\\r]+$/, "", trimmed)
+      if (trimmed ~ /^PublicKey[ \\t]*=/) {
+        val = trimmed; sub(/^PublicKey[ \\t]*=[ \\t]*/, "", val); sub(/[ \\t]+$/, "", val)
         if (val == key) match_key = 1
       }
-      if (trimmed ~ /^AllowedIPs[ \t]*=/) has_aips = 1
+      if (trimmed ~ /^AllowedIPs[ \\t]*=/) has_aips = 1
     }
     if (match_key) {
       printf "### Client: %s\\n", newname
@@ -2037,9 +2084,9 @@ ${sudo}awk -v key=${qKey} -v newname=${qName} -v newips=${qAllowed} '
       for (i = 1; i <= n; i++) {
         if (i == n && arr[i] == "") continue
         line = arr[i]
-        if (is_dis) sub(/^[ \t]*#[ \t]?/, "", line)
-        trimmed = line; sub(/^[ \t]+/, "", trimmed); sub(/[ \t\r]+$/, "", trimmed)
-        if (trimmed ~ /^AllowedIPs[ \t]*=/) {
+        if (is_dis) sub(/^[ \\t]*#[ \\t]?/, "", line)
+        trimmed = line; sub(/^[ \\t]+/, "", trimmed); sub(/[ \\t\\r]+$/, "", trimmed)
+        if (trimmed ~ /^AllowedIPs[ \\t]*=/) {
           print pref "AllowedIPs = " newips
         } else {
           print pref line
@@ -2057,9 +2104,14 @@ ${sudo}awk -v key=${qKey} -v newname=${qName} -v newips=${qAllowed} '
     block = ""
   }
   {
-    trimmed = $0; sub(/^[ \t]+/, "", trimmed); sub(/[ \t\r]+$/, "", trimmed)
+    trimmed = $0; sub(/^[ \\t]+/, "", trimmed); sub(/[ \\t\\r]+$/, "", trimmed)
     if (trimmed == "# WG_DISABLED_BEGIN") {
-      if (in_peer) { flush_block(0); in_peer = 0 }
+      if (in_peer) {
+        flush_block(0)
+        pending_comments = next_comments
+        next_comments = ""
+        in_peer = 0
+      }
       in_disabled = 1
       block = ""
       next
@@ -2074,18 +2126,34 @@ ${sudo}awk -v key=${qKey} -v newname=${qName} -v newips=${qAllowed} '
       next
     }
     if (trimmed ~ /^\\[Peer\\]$/) {
-      if (in_peer) flush_block(0)
+      if (in_peer) {
+        flush_block(0)
+        pending_comments = next_comments
+        next_comments = ""
+      }
       in_peer = 1
       block = $0 "\\n"
       next
     }
     if (trimmed ~ /^\\[Interface\\]$/) {
-      if (in_peer) { flush_block(0); in_peer = 0 }
+      if (in_peer) {
+        flush_block(0)
+        if (next_comments != "") { printf "%s", next_comments; next_comments = "" }
+        in_peer = 0
+      }
       if (pending_comments != "") { printf "%s", pending_comments; pending_comments = "" }
       print
       next
     }
     if (in_peer) {
+      if (trimmed ~ /^#/ || trimmed == "") {
+        next_comments = next_comments $0 "\\n"
+        next
+      }
+      if (next_comments != "") {
+        block = block next_comments
+        next_comments = ""
+      }
       block = block $0 "\\n"
       next
     }
@@ -2098,7 +2166,10 @@ ${sudo}awk -v key=${qKey} -v newname=${qName} -v newips=${qAllowed} '
   }
   END {
     if (in_disabled) flush_block(1)
-    else if (in_peer) flush_block(0)
+    else if (in_peer) {
+      flush_block(0)
+      if (next_comments != "") printf "%s", next_comments
+    }
     if (pending_comments != "") printf "%s", pending_comments
   }
 ' ${confPath} | ${sudo}sh -c 'umask 077; cat > "$1"' _ "$TMP_CONF"
@@ -2170,10 +2241,10 @@ ${sudo}awk -v oldkey=${qOldKey} -v newpub="$C_PUB" -v newpsk="$C_PSK" -v usepsk=
     for (i = 1; i <= n; i++) {
       if (i == n && arr[i] == "") continue
       line = arr[i]
-      if (is_dis) sub(/^[ \t]*#[ \t]?/, "", line)
-      trimmed = line; sub(/^[ \t]+/, "", trimmed); sub(/[ \t\r]+$/, "", trimmed)
-      if (trimmed ~ /^PublicKey[ \t]*=/) {
-        val = trimmed; sub(/^PublicKey[ \t]*=[ \t]*/, "", val); sub(/[ \t]+$/, "", val)
+      if (is_dis) sub(/^[ \\t]*#[ \\t]?/, "", line)
+      trimmed = line; sub(/^[ \\t]+/, "", trimmed); sub(/[ \\t\\r]+$/, "", trimmed)
+      if (trimmed ~ /^PublicKey[ \\t]*=/) {
+        val = trimmed; sub(/^PublicKey[ \\t]*=[ \\t]*/, "", val); sub(/[ \\t]+$/, "", val)
         if (val == oldkey) match_key = 1
       }
     }
@@ -2184,11 +2255,11 @@ ${sudo}awk -v oldkey=${qOldKey} -v newpub="$C_PUB" -v newpsk="$C_PSK" -v usepsk=
       for (i = 1; i <= n; i++) {
         if (i == n && arr[i] == "") continue
         line = arr[i]
-        if (is_dis) sub(/^[ \t]*#[ \t]?/, "", line)
-        trimmed = line; sub(/^[ \t]+/, "", trimmed); sub(/[ \t\r]+$/, "", trimmed)
-        if (trimmed ~ /^PublicKey[ \t]*=/) {
+        if (is_dis) sub(/^[ \\t]*#[ \\t]?/, "", line)
+        trimmed = line; sub(/^[ \\t]+/, "", trimmed); sub(/[ \\t\\r]+$/, "", trimmed)
+        if (trimmed ~ /^PublicKey[ \\t]*=/) {
           print pref "PublicKey = " newpub
-        } else if (trimmed ~ /^PresharedKey[ \t]*=/) {
+        } else if (trimmed ~ /^PresharedKey[ \\t]*=/) {
           if (usepsk == "1") {
             print pref "PresharedKey = " newpsk
             wrote_psk = 1
@@ -2209,7 +2280,7 @@ ${sudo}awk -v oldkey=${qOldKey} -v newpub="$C_PUB" -v newpsk="$C_PSK" -v usepsk=
     block = ""
   }
   {
-    trimmed = $0; sub(/^[ \t]+/, "", trimmed); sub(/[ \t\r]+$/, "", trimmed)
+    trimmed = $0; sub(/^[ \\t]+/, "", trimmed); sub(/[ \\t\\r]+$/, "", trimmed)
     if (trimmed == "# WG_DISABLED_BEGIN") {
       if (in_peer) { flush_block(0); in_peer = 0 }
       in_disabled = 1
@@ -2377,7 +2448,7 @@ export function buildDeleteBackupCommand(filename: string, useSudo = false, sudo
   const safeName = assertValidBackupFilename(filename);
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   const authPrefix = auth ? `${auth} ; ` : '';
-  return `${authPrefix}${sudo}rm -f ${shellQuote(`/etc/wireguard/backups/${safeName}`)} ; echo "WG_BACKUP_DELETED"`;
+  return `${authPrefix}${sudo}rm -f ${shellQuote(`/etc/wireguard/backups/${safeName}`)} && echo "WG_BACKUP_DELETED"`;
 }
 
 /**
@@ -2395,7 +2466,7 @@ export function buildRestoreBackupCommand(
   const authLine = auth ? `${auth}\n` : '';
   const qPath = shellQuote(`/etc/wireguard/backups/${safeName}`);
   const restartLine = iface
-    ? `if ${sudo}test -f /etc/wireguard/${iface}.conf; then ${sudo}systemctl restart wg-quick@${iface} 2>/dev/null || (${sudo}wg-quick down ${iface} 2>/dev/null ; ${sudo}wg-quick up ${iface} 2>/dev/null) || true; fi`
+    ? `if ${sudo}test -f /etc/wireguard/${iface}.conf; then ${sudo}systemctl restart wg-quick@${iface} 2>/dev/null || (${sudo}wg-quick down ${iface} 2>/dev/null || true ; ${sudo}wg-quick up ${iface} 2>/dev/null) || true; fi`
     : '';
 
   return `
@@ -2405,6 +2476,7 @@ ${authLine}if ! ${sudo}test -f ${qPath}; then echo "WG_RESTORE_ERROR: file backu
 ${sudo}tar -tzf ${qPath} >/dev/null
 if ${sudo}tar -tzf ${qPath} | grep -Eq '(^/|\\.\\./|\\.\\.$)'; then echo "WG_RESTORE_ERROR: arsip tidak aman" >&2; exit 1; fi
 if ${sudo}tar -tzf ${qPath} | grep -qvE '^wireguard(/|$)'; then echo "WG_RESTORE_ERROR: arsip bukan backup /etc/wireguard" >&2; exit 1; fi
+if ${sudo}tar -tvzf ${qPath} | grep -Eq '^[lhcbps]'; then echo "WG_RESTORE_ERROR: arsip mengandung link/device yang tidak diizinkan" >&2; exit 1; fi
 ${sudo}mkdir -p /etc/wireguard/backups
 ${sudo}tar -czf "/etc/wireguard/backups/wg-pre-restore-$(date +'%Y%m%d-%H%M%S').tar.gz" --exclude='wireguard/backups' -C /etc wireguard 2>/dev/null || true
 ${sudo}tar -xzf ${qPath} -C /etc
@@ -2412,6 +2484,46 @@ ${sudo}chmod 700 /etc/wireguard
 ${sudo}chmod 600 /etc/wireguard/*.conf 2>/dev/null || true
 ${restartLine}
 echo "WG_RESTORE_SUCCESS:${safeName}"
+`.trim();
+}
+
+/**
+ * Restore /etc/wireguard from a remote temporary .tar.gz file (e.g., uploaded via SFTP to avoid ARG_MAX limits).
+ */
+export function buildRestoreFromFileCommand(
+  remoteTempPath: string,
+  useSudo = false,
+  sudoPass?: string,
+  interfaceName?: string
+): string {
+  const cleanPath = remoteTempPath.trim();
+  if (!/^\/tmp\/boba-wg-restore-[a-zA-Z0-9._-]+\.tar\.gz$/.test(cleanPath)) {
+    throw new Error('Invalid temporary backup file path');
+  }
+  const iface = interfaceName ? assertValidInterface(interfaceName) : '';
+  const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
+  const authLine = auth ? `${auth}\n` : '';
+  const qPath = shellQuote(cleanPath);
+  const restartLine = iface
+    ? `if ${sudo}test -f /etc/wireguard/${iface}.conf; then ${sudo}systemctl restart wg-quick@${iface} 2>/dev/null || (${sudo}wg-quick down ${iface} 2>/dev/null || true ; ${sudo}wg-quick up ${iface} 2>/dev/null) || true; fi`
+    : '';
+
+  return `
+set -e
+umask 077
+${authLine}trap 'rm -f ${qPath}' EXIT
+if ! test -f ${qPath}; then echo "WG_RESTORE_ERROR: file upload tidak ditemukan" >&2; exit 1; fi
+tar -tzf ${qPath} >/dev/null
+if tar -tzf ${qPath} | grep -Eq '(^/|\\.\\./|\\.\\.$)'; then echo "WG_RESTORE_ERROR: arsip tidak aman" >&2; exit 1; fi
+if tar -tzf ${qPath} | grep -qvE '^wireguard(/|$)'; then echo "WG_RESTORE_ERROR: arsip bukan backup /etc/wireguard" >&2; exit 1; fi
+if tar -tvzf ${qPath} | grep -Eq '^[lhcbps]'; then echo "WG_RESTORE_ERROR: arsip mengandung link/device yang tidak diizinkan" >&2; exit 1; fi
+${sudo}mkdir -p /etc/wireguard/backups
+${sudo}tar -czf "/etc/wireguard/backups/wg-pre-restore-$(date +'%Y%m%d-%H%M%S').tar.gz" --exclude='wireguard/backups' -C /etc wireguard 2>/dev/null || true
+${sudo}tar -xzf ${qPath} -C /etc
+${sudo}chmod 700 /etc/wireguard
+${sudo}chmod 600 /etc/wireguard/*.conf 2>/dev/null || true
+${restartLine}
+echo "WG_RESTORE_SUCCESS:upload"
 `.trim();
 }
 
@@ -2432,7 +2544,7 @@ export function buildRestoreFromBase64Command(
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   const authLine = auth ? `${auth}\n` : '';
   const restartLine = iface
-    ? `if ${sudo}test -f /etc/wireguard/${iface}.conf; then ${sudo}systemctl restart wg-quick@${iface} 2>/dev/null || (${sudo}wg-quick down ${iface} 2>/dev/null ; ${sudo}wg-quick up ${iface} 2>/dev/null) || true; fi`
+    ? `if ${sudo}test -f /etc/wireguard/${iface}.conf; then ${sudo}systemctl restart wg-quick@${iface} 2>/dev/null || (${sudo}wg-quick down ${iface} 2>/dev/null || true ; ${sudo}wg-quick up ${iface} 2>/dev/null) || true; fi`
     : '';
 
   return `
@@ -2446,6 +2558,7 @@ B64_EOF
 tar -tzf "$TMP_ARC" >/dev/null
 if tar -tzf "$TMP_ARC" | grep -Eq '(^/|\\.\\./|\\.\\.$)'; then echo "WG_RESTORE_ERROR: arsip tidak aman" >&2; exit 1; fi
 if tar -tzf "$TMP_ARC" | grep -qvE '^wireguard(/|$)'; then echo "WG_RESTORE_ERROR: arsip bukan backup /etc/wireguard" >&2; exit 1; fi
+if tar -tvzf "$TMP_ARC" | grep -Eq '^[lhcbps]'; then echo "WG_RESTORE_ERROR: arsip mengandung link/device yang tidak diizinkan" >&2; exit 1; fi
 ${sudo}mkdir -p /etc/wireguard/backups
 ${sudo}tar -czf "/etc/wireguard/backups/wg-pre-restore-$(date +'%Y%m%d-%H%M%S').tar.gz" --exclude='wireguard/backups' -C /etc wireguard 2>/dev/null || true
 ${sudo}tar -xzf "$TMP_ARC" -C /etc
@@ -2470,6 +2583,10 @@ export function buildHealthCheckCommand(
   const safePort = isValidPortNumber(listenPort) ? Number(listenPort) : 51820;
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   const authPrefix = auth ? `${auth} ; ` : '';
+  const sockCmd = `(command -v ss >/dev/null 2>&1 && ${sudo}ss -uln 2>/dev/null || ${sudo}netstat -uln 2>/dev/null) | grep -Eq ":${safePort}([^0-9]|$)"`;
+  const v6Check = hasIpv6
+    ? `; (${sudo}ip6tables -t mangle -S FORWARD 2>/dev/null | grep -Eq "(^|[[:space:]])-[io][[:space:]]+${iface}([[:space:]]|$).*TCPMSS") && echo "TCPMSS_RULE_V6=yes" || echo "TCPMSS_RULE_V6=no"`
+    : '';
 
   return [
     authPrefix.replace(/ ; $/, ''),
@@ -2483,12 +2600,12 @@ export function buildHealthCheckCommand(
     `echo "RMEM_MAX=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"`,
     `echo "MTU_PROBING=$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo unknown)"`,
     `echo "RP_FILTER=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo unknown)"`,
-    `(${sudo}ss -uln 2>/dev/null | grep -Eq ":${safePort}\\b") && echo "LISTEN_SOCKET=yes" || echo "LISTEN_SOCKET=no"`,
+    `(${sockCmd}) && echo "LISTEN_SOCKET=yes" || echo "LISTEN_SOCKET=no"`,
     `(${sudo}iptables -t nat -S POSTROUTING 2>/dev/null | grep -q 'MASQUERADE') && echo "NAT_MASQ=yes" || echo "NAT_MASQ=no"`,
-    `(${sudo}iptables -S FORWARD 2>/dev/null | grep -Eq -- "-i ${iface}\\b.*-j ACCEPT") && echo "FWD_ACCEPT=yes" || echo "FWD_ACCEPT=no"`,
-    `(${sudo}iptables -t mangle -S FORWARD 2>/dev/null | grep -Eq -- "TCPMSS") && echo "TCPMSS_RULE=yes" || echo "TCPMSS_RULE=no"`,
+    `(${sudo}iptables -S FORWARD 2>/dev/null | grep -Eq -- "-i ${iface}([[:space:]]|$).*-j ACCEPT") && echo "FWD_ACCEPT=yes" || echo "FWD_ACCEPT=no"`,
+    `(${sudo}iptables -t mangle -S FORWARD 2>/dev/null | grep -Eq -- "(^|[[:space:]])-[io][[:space:]]+${iface}([[:space:]]|$).*TCPMSS") && echo "TCPMSS_RULE=yes" || echo "TCPMSS_RULE=no"${v6Check}`,
     `(${sudo}iptables -C FORWARD -i ${iface} -o ${iface} -j DROP 2>/dev/null) && echo "CLIENT_ISOLATION=yes" || echo "CLIENT_ISOLATION=no"`,
-    `if command -v ufw >/dev/null 2>&1 && ${sudo}ufw status 2>/dev/null | grep -qi "Status: active"; then (${sudo}ufw status 2>/dev/null | grep -Eq "${safePort}/udp.*ALLOW") && echo "FIREWALL_PORT=ufw_open" || echo "FIREWALL_PORT=ufw_closed"; elif command -v firewall-cmd >/dev/null 2>&1 && ${sudo}firewall-cmd --state >/dev/null 2>&1; then (${sudo}firewall-cmd --list-ports 2>/dev/null | grep -Eq "\\b${safePort}/udp\\b") && echo "FIREWALL_PORT=firewalld_open" || echo "FIREWALL_PORT=firewalld_closed"; else echo "FIREWALL_PORT=inactive"; fi`,
+    `if command -v ufw >/dev/null 2>&1 && ${sudo}ufw status 2>/dev/null | grep -qi "Status: active"; then (${sudo}ufw status 2>/dev/null | grep -Eq "${safePort}/udp.*ALLOW") && echo "FIREWALL_PORT=ufw_open" || echo "FIREWALL_PORT=ufw_closed"; elif command -v firewall-cmd >/dev/null 2>&1 && ${sudo}firewall-cmd --state >/dev/null 2>&1; then ((${sudo}firewall-cmd --list-ports 2>/dev/null | grep -Eq "(^|[[:space:]])${safePort}/udp([[:space:]]|$)") || (${sudo}firewall-cmd --list-services 2>/dev/null | grep -Eq "(^|[[:space:]])wireguard([[:space:]]|$)")) && echo "FIREWALL_PORT=firewalld_open" || echo "FIREWALL_PORT=firewalld_closed"; else echo "FIREWALL_PORT=inactive"; fi`,
     'echo "---WG_HEALTH_END---"',
   ].filter(Boolean).join(' ; ');
 }

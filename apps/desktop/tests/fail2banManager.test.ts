@@ -22,6 +22,7 @@ import {
   buildFail2banStatusCommand,
   parseFail2banStatus,
   buildSaveDefaultConfigCommand,
+  buildSafeWriteConfigCommand,
   buildSaveJailConfigCommand,
   buildBanIpCommand,
   buildUnbanIpCommand,
@@ -293,4 +294,111 @@ Jan 01 12:00:00 host sshd[1]: Failed password for root from 203.0.113.9 port 444
       createdAt: '2027-01-01 21:00',
     },
   ]);
+});
+
+test('all preset customFilterTemplate failregex lines include <HOST> and paths are accurate', () => {
+  for (const preset of FAIL2BAN_JAIL_PRESETS) {
+    if (!preset.customFilterTemplate) continue;
+    const sec = parseIniSections(preset.customFilterTemplate);
+    const failregex = sec['Definition']?.['failregex'] || '';
+    const lines = failregex.split('\n').map((l) => l.trim()).filter(Boolean);
+    assert.ok(lines.length > 0, `Preset ${preset.name} customFilterTemplate missing failregex`);
+    for (const line of lines) {
+      assert.ok(line.includes('<HOST>'), `Preset ${preset.name} failregex line missing <HOST>: ${line}`);
+    }
+  }
+  const botsearch = getFail2banPreset('nginx-botsearch');
+  assert.ok(botsearch?.logpathCandidates[0]?.includes('access.log'));
+  const sshd = getFail2banPreset('sshd');
+  assert.ok(sshd?.logpathCandidates.includes('/var/log/messages'));
+});
+
+test('validators, IPv6/localhost ignoreip, INI comments/case/unmodeled keys, safe write, regex & rollback', () => {
+  assert.equal(isValidFilterName('sshd[mode=aggressive]'), true);
+  assert.equal(isValidLogPath('%(sshd_log)s'), true);
+  assert.equal(isValidDuration('1mo'), true);
+  assert.equal(isValidDuration('1h 30m'), true);
+  assert.equal(isValidDuration('0h0m'), false);
+  assert.equal(validateIgnoreIpList('any').valid, false);
+  assert.equal(validateIgnoreIpList(':::').valid, false);
+
+  assert.equal(isIpCoveredByIgnoreList('127.0.0.1', 'localhost'), true);
+  assert.equal(isIpCoveredByIgnoreList('::1', 'localhost'), true);
+  assert.equal(isIpCoveredByIgnoreList('2001:db8::42', '2001:db8::/32'), true);
+  assert.equal(isIpCoveredByIgnoreList('2001:db9::1', '2001:db8::/32'), false);
+  assert.equal(isIpCoveredByIgnoreList('999.0.0.1', '999.0.0.0/24'), false);
+
+  // INI inline comments & case-insensitive keys
+  const parsedIni = parseIniSections(`
+[DEFAULT]
+MaxRetry = 7 # inline note
+bantime = 2h ; semicolon note
+[sshd]
+Enabled = true # active
+`);
+  assert.equal(parsedIni['DEFAULT']?.['maxretry'], '7');
+  assert.equal(parsedIni['DEFAULT']?.['bantime'], '2h');
+  assert.equal(parsedIni['sshd']?.['enabled'], 'true');
+
+  // Preserve unmodeled [DEFAULT] keys & preamble comments & re-indent multi-line values
+  const existing = `# Custom server header\n[DEFAULT]\nusedns = warn\nallowipv6 = auto\nloglevel = INFO\nbantime = 10m\n[my-custom]\nenabled = true\n`;
+  const updated = serializeDefaultConfigToJailLocal(
+    { ...DEFAULT_FAIL2BAN_CONFIG, ignoreip: '127.0.0.1/8\n::1' },
+    existing,
+  );
+  assert.ok(updated.includes('# Custom server header'));
+  assert.ok(updated.includes('usedns = warn'));
+  assert.ok(updated.includes('allowipv6 = auto'));
+  assert.ok(updated.includes('loglevel = INFO'));
+  assert.ok(updated.includes('ignoreip = 127.0.0.1/8\n    ::1'));
+  assert.ok(updated.includes('[my-custom]'));
+  assert.throws(() =>
+    serializeDefaultConfigToJailLocal({ ...DEFAULT_FAIL2BAN_CONFIG, destemail: 'a@b.com\nevil = 1' })
+  );
+
+  // Multi-line drop-in re-indentation
+  const dropin = serializeJailDropIn({
+    name: 'nginx-multi',
+    enabled: true,
+    logpath: '/var/log/nginx/a.log\n/var/log/nginx/b.log',
+  });
+  assert.ok(dropin.includes('logpath = /var/log/nginx/a.log\n    /var/log/nginx/b.log'));
+
+  // Safe write uses set -e and && chaining
+  const writeCmd = buildSafeWriteConfigCommand('/etc/fail2ban/jail.local', '[DEFAULT]\n', false);
+  assert.ok(writeCmd.startsWith('set -e && '));
+  assert.ok(writeCmd.includes('CONFIG_WRITE_FAILED'));
+  assert.ok(writeCmd.includes('CONFIG_SAVED_OK'));
+
+  // Regex test prefers .local even if .conf exists, and ignores [error] inside matched log lines
+  const regexCmd = buildRegexTestCommand('/var/log/nginx/error.log', 'nginx-forbidden', false);
+  assert.ok(regexCmd.includes('if test -f'));
+  assert.equal(regexCmd.includes('&& ! test -f'), false);
+  const parsedRx = parseRegexTestOutput(`
+Results
+=======
+Failregex: 1 total
+Lines: 10 lines, 0 ignored, 1 matched, 9 missed
+Matched lines:
+2027/01/01 12:00:00 [error] 123#123: *1 access forbidden by rule, client: 203.0.113.5,
+`);
+  assert.equal(parsedRx.ok, true);
+  assert.equal(parsedRx.matched, 1);
+
+  // BusyBox/POSIX ls -lh backup list parsing
+  const busyboxLs = `-rw-r--r-- 1 root root 12.4K Jan  2 14:00 /var/backups/boba-fail2ban/fail2ban-backup-20270102-140000.tar.gz\n`;
+  const bbBackups = parseFail2banBackupList(busyboxLs);
+  assert.deepEqual(bbBackups, [
+    {
+      filename: 'fail2ban-backup-20270102-140000.tar.gz',
+      size: '12.4K',
+      createdAt: 'Jan 2 14:00',
+    },
+  ]);
+
+  // Restore command validates tar entry types & performs pre-restore rollback snapshot
+  const restoreCmd = buildFail2banRestoreBackupCommand('fail2ban-backup-20270102-140000.tar.gz', false);
+  assert.ok(restoreCmd.includes('tar -tvzf'));
+  assert.ok(restoreCmd.includes('.boba-pre-restore-'));
+  assert.ok(restoreCmd.includes('BACKUP_RESTORED_OK'));
 });

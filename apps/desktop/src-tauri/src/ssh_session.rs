@@ -1035,6 +1035,16 @@ impl SshManager {
         command: &str,
         timeout: std::time::Duration,
     ) -> Result<String, String> {
+        self.exec_command_timeout_with_stdin(session_id, command, timeout, None).await
+    }
+
+    pub async fn exec_command_timeout_with_stdin(
+        &self,
+        session_id: &str,
+        command: &str,
+        timeout: std::time::Duration,
+        stdin_data: Option<String>,
+    ) -> Result<String, String> {
         let session_opt = {
             let sessions = self.sessions.lock();
             sessions
@@ -1129,6 +1139,11 @@ impl SshManager {
                     }
                     ch
                 };
+
+                if let Some(input) = stdin_data {
+                    let _ = channel.data(input.as_bytes()).await;
+                    let _ = channel.eof().await;
+                }
 
                 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
                 const MAX_STDERR_BYTES: usize = 1 * 1024 * 1024;

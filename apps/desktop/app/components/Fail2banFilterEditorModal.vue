@@ -103,6 +103,12 @@
           </div>
 
           <div v-if="testResult" class="space-y-2 pt-1">
+            <div
+              v-if="!testResult.ok"
+              class="p-2 rounded-lg bg-rose-950/50 border border-rose-700/60 text-rose-300 text-[11px]"
+            >
+              Uji regex melaporkan error. Periksa sumber log atau sintaks filter di output bawah.
+            </div>
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
               <div class="bg-[#121622] rounded-lg p-2 border border-[#262c3d]">
                 <div class="text-[10px] text-slate-400">Total Baris</div>
@@ -187,6 +193,7 @@ watch(
     localName.value = props.name;
     localKind.value = props.kind;
     localContent.value = props.content;
+    testLogSource.value = props.existingLogPaths[0] || 'systemd-journal';
     errorMsg.value = '';
   }
 );

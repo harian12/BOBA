@@ -1,4 +1,4 @@
-import { shellQuote, isValidCidrOrIp, isValidHostOrIp } from './shellSafe.ts';
+import { shellQuote, isValidStrictCidrOrIp, isValidHostOrIp, isValidIpv6Address } from './shellSafe.ts';
 import { buildSudoParts } from './wireguardManager.ts';
 import { FAIL2BAN_JAIL_PRESETS } from './fail2banPresets.ts';
 
@@ -152,15 +152,35 @@ export function isValidFilterName(name: string): boolean {
   const v = (name ?? '').trim();
   if (!v || v.includes('..') || v.includes('/') || v.includes('\\')) return false;
   if (v.startsWith('.') || v.startsWith('-')) return false;
-  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(v);
+  // Allow Fail2ban filter options like `sshd[mode=aggressive]`
+  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}(\[[a-zA-Z0-9_=.,-]{1,64}\])?$/.test(v);
+}
+
+/**
+ * Strip optional Fail2ban filter parameter brackets (e.g. `sshd[mode=aggressive]` -> `sshd`).
+ */
+export function stripFilterParams(name: string): string {
+  return (name ?? '').trim().replace(/\[[^\]]*\]$/, '');
 }
 
 export function isValidDuration(value: string): boolean {
   const v = (value ?? '').trim();
   if (!v) return false;
   if (v === '-1') return true;
-  // Fail2ban supports integers (seconds) or units: s, m, h, d, w, y (also combined e.g. 1h30m)
-  return /^(\d+[smhdwy]?)+$/i.test(v) && !/^0+[smhdwy]?$/i.test(v);
+  // Fail2ban supports seconds or units: s, m, h, d, w, mo, y (also combined e.g. `1h30m` or `1h 30m`)
+  const tokens = v.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  let totalPos = 0;
+  for (const tok of tokens) {
+    const parts = tok.match(/\d+(?:mo|[smhdwy])?/gi);
+    if (!parts || parts.join('') !== tok) return false;
+    for (const p of parts) {
+      const num = parseInt(p, 10);
+      if (!Number.isFinite(num) || num < 0) return false;
+      if (num > 0) totalPos++;
+    }
+  }
+  return totalPos > 0;
 }
 
 export function isValidPortSpec(value: string): boolean {
@@ -173,16 +193,20 @@ export function isValidPortSpec(value: string): boolean {
 export function isValidLogPath(value: string): boolean {
   const v = (value ?? '').trim();
   if (!v) return false;
-  if (/['"`;|&<>(){}$\\!\r\n]/.test(v)) return false;
+  if (/['"`;|&<>{}$\\!\r\n]/.test(v)) return false;
   const parts = v.split(/\s+/).filter(Boolean);
-  return parts.length > 0 && parts.every((p) => p.startsWith('/') && !p.includes('..'));
+  // Allow absolute paths or Fail2ban interpolation vars like `%(sshd_log)s`
+  return parts.length > 0 && parts.every((p) => {
+    if (/^%\([a-zA-Z0-9_]+\)s$/.test(p)) return true;
+    return p.startsWith('/') && !p.includes('..') && !/[()]/.test(p);
+  });
 }
 
 export function isValidIgnoreIpEntry(entry: string): boolean {
   const v = (entry ?? '').trim();
-  if (!v) return false;
+  if (!v || v.toLowerCase() === 'any') return false;
   if (v.toLowerCase() === 'localhost') return true;
-  return isValidCidrOrIp(v) || isValidHostOrIp(v);
+  return isValidStrictCidrOrIp(v) || isValidHostOrIp(v);
 }
 
 export function validateIgnoreIpList(list: string): { valid: boolean; invalidEntries: string[] } {
@@ -222,27 +246,98 @@ export function isSafeBackupArchiveEntry(entry: string): boolean {
   return /^fail2ban(\/|$)/.test(clean);
 }
 
+function isValidIpv4Addr(addr: string): boolean {
+  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(addr)) return false;
+  return addr.split('.').every((o) => {
+    const n = Number(o);
+    return n >= 0 && n <= 255;
+  });
+}
+
+function parseIpv6BigInt(addr: string): bigint | null {
+  if (!isValidIpv6Address(addr)) return null;
+  const [leftRaw, rightRaw] = addr.split('::');
+  const left = leftRaw ? leftRaw.split(':').filter(Boolean) : [];
+  const right = rightRaw !== undefined && rightRaw ? rightRaw.split(':').filter(Boolean) : [];
+  const missing = addr.includes('::') ? 8 - (left.length + right.length) : 0;
+  if (missing < 0) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  let result = 0n;
+  for (const g of groups) {
+    result = (result << 16n) | BigInt(parseInt(g, 16));
+  }
+  return result;
+}
+
 export function isIpCoveredByIgnoreList(ip: string, ignoreList: string): boolean {
   const target = (ip ?? '').trim();
   if (!target) return true;
+  const targetV6 = parseIpv6BigInt(target);
   const tokens = (ignoreList ?? '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
   return tokens.some((token) => {
     if (token === target) return true;
+    const lower = token.toLowerCase();
+    if (lower === 'localhost' && (target === '127.0.0.1' || target === '::1')) return true;
     const [net, prefixStr] = token.split('/');
-    if (!net || prefixStr === undefined) return false;
-    if (/^(\d{1,3}\.){3}\d{1,3}$/.test(target) && /^(\d{1,3}\.){3}\d{1,3}$/.test(net)) {
-      const prefix = Number(prefixStr);
-      if (Number.isNaN(prefix) || prefix < 0 || prefix > 32) return false;
+    if (!net) return false;
+    if (prefixStr === undefined) {
+      if (targetV6 !== null) {
+        const netV6 = parseIpv6BigInt(net);
+        return netV6 !== null && netV6 === targetV6;
+      }
+      return false;
+    }
+    if (!/^\d{1,3}$/.test(prefixStr)) return false;
+    const prefix = Number(prefixStr);
+    if (isValidIpv4Addr(target) && isValidIpv4Addr(net)) {
+      if (prefix < 0 || prefix > 32) return false;
       const toInt = (s: string) =>
         s.split('.').reduce((acc, o) => ((acc << 8) + Number(o)) >>> 0, 0);
       const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
       return (toInt(target) & mask) === (toInt(net) & mask);
+    }
+    if (targetV6 !== null) {
+      const netV6 = parseIpv6BigInt(net);
+      if (netV6 === null || prefix < 0 || prefix > 128) return false;
+      if (prefix === 0) return true;
+      const shift = BigInt(128 - prefix);
+      return (targetV6 >> shift) === (netV6 >> shift);
     }
     return false;
   });
 }
 
 // ==================== INI PARSING & SERIALIZING ====================
+
+function stripIniInlineComment(val: string): string {
+  let inQuote: string | null = null;
+  for (let i = 0; i < val.length; i++) {
+    const ch = val[i]!;
+    if ((ch === '"' || ch === "'") && val[i - 1] !== '\\') {
+      inQuote = inQuote === ch ? null : inQuote ? inQuote : ch;
+      continue;
+    }
+    if (!inQuote && (ch === '#' || ch === ';') && i > 0 && /\s/.test(val[i - 1]!)) {
+      return val.slice(0, i).trim();
+    }
+  }
+  return val.trim();
+}
+
+function formatIniValue(val: string): string {
+  return val
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line, idx) => (idx === 0 ? line.trim() : `    ${line.trim()}`))
+    .join('\n');
+}
+
+function assertNoNewline(label: string, val?: string): void {
+  if (val && /[\r\n]/.test(val)) {
+    throw new Error(`${label} tidak boleh mengandung baris baru.`);
+  }
+}
 
 export function parseIniSections(content: string): Record<string, Record<string, string>> {
   const result: Record<string, Record<string, string>> = {};
@@ -256,7 +351,10 @@ export function parseIniSections(content: string): Record<string, Record<string,
 
     // Continuation line (starts with space/tab and we have an active key)
     if ((rawLine.startsWith(' ') || rawLine.startsWith('\t')) && currentSection && lastKey) {
-      result[currentSection]![lastKey] = `${result[currentSection]![lastKey]}\n${trimmed}`;
+      const cont = stripIniInlineComment(trimmed);
+      if (cont) {
+        result[currentSection]![lastKey] = `${result[currentSection]![lastKey]}\n${cont}`;
+      }
       continue;
     }
 
@@ -271,8 +369,8 @@ export function parseIniSections(content: string): Record<string, Record<string,
     if (!currentSection) continue;
     const eqIdx = trimmed.indexOf('=');
     if (eqIdx === -1) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    const val = trimmed.slice(eqIdx + 1).trim();
+    const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    const val = stripIniInlineComment(trimmed.slice(eqIdx + 1));
     result[currentSection]![key] = val;
     lastKey = key;
   }
@@ -303,17 +401,40 @@ export function extractDefaultConfigFromIni(sections: Record<string, Record<stri
   };
 }
 
+const MODELED_DEFAULT_KEYS = new Set([
+  'ignoreip',
+  'bantime',
+  'findtime',
+  'maxretry',
+  'backend',
+  'banaction',
+  'banaction_allports',
+  'bantime.increment',
+  'bantime.factor',
+  'bantime.maxtime',
+  'destemail',
+  'sender',
+  'action',
+]);
+
 /**
- * Update ONLY the [DEFAULT] section in jail.local while keeping any manual [jail] sections intact.
+ * Update ONLY the [DEFAULT] section in jail.local while keeping any unmodeled [DEFAULT] keys
+ * and any manual [jail] sections intact.
  */
 export function serializeDefaultConfigToJailLocal(
   config: Fail2banDefaultConfig,
   existingContent = '',
 ): string {
+  assertNoNewline('bantime.factor', config.bantimeFactor);
+  assertNoNewline('bantime.maxtime', config.bantimeMaxtime);
+  assertNoNewline('banaction_allports', config.banactionAllports);
+  assertNoNewline('destemail', config.destemail);
+  assertNoNewline('sender', config.sender);
+
   const lines: string[] = [
     '# Dikelola oleh BOBA Fail2ban Manager',
     '[DEFAULT]',
-    `ignoreip = ${config.ignoreip.trim() || '127.0.0.1/8 ::1'}`,
+    `ignoreip = ${formatIniValue(config.ignoreip.trim() || '127.0.0.1/8 ::1')}`,
     `bantime = ${config.bantime.trim()}`,
     `findtime = ${config.findtime.trim()}`,
     `maxretry = ${Math.max(1, Math.floor(config.maxretry))}`,
@@ -339,13 +460,16 @@ export function serializeDefaultConfigToJailLocal(
     lines.push(`sender = ${config.sender.trim()}`);
   }
   if (config.action && config.action.trim()) {
-    lines.push(`action = ${config.action.trim()}`);
+    lines.push(`action = ${formatIniValue(config.action.trim())}`);
   }
 
-  // Preserve non-DEFAULT sections from existing jail.local
+  // Preserve unmodeled keys inside [DEFAULT] (usedns, allowipv6, dbpurgeage, loglevel, custom action_*, etc.)
   const existingLines = (existingContent ?? '').replace(/\r\n/g, '\n').split('\n');
+  const preservedDefaultLines: string[] = [];
   const preservedLines: string[] = [];
+  const preambleComments: string[] = [];
   let inDefault = false;
+  let keepingDefaultKey = false;
   let sawOtherSection = false;
   let sawDefault = false;
 
@@ -354,6 +478,7 @@ export function serializeDefaultConfigToJailLocal(
     const secMatch = trimmed.match(/^\[([^\]]+)\]$/);
     if (secMatch) {
       const secName = secMatch[1]!.trim();
+      keepingDefaultKey = false;
       if (secName === 'DEFAULT') {
         inDefault = true;
         sawDefault = true;
@@ -365,18 +490,46 @@ export function serializeDefaultConfigToJailLocal(
         continue;
       }
     }
-    if (inDefault) continue;
-    // Keep lines belonging to other sections, or preamble comments if there was no [DEFAULT]
-    if (sawOtherSection || (!sawDefault && trimmed && !trimmed.startsWith('# Dikelola oleh BOBA'))) {
-      if (sawOtherSection) preservedLines.push(line);
+    if (inDefault) {
+      if ((line.startsWith(' ') || line.startsWith('\t')) && keepingDefaultKey) {
+        preservedDefaultLines.push(line);
+        continue;
+      }
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+        keepingDefaultKey = false;
+        continue;
+      }
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx !== -1) {
+        const keyLower = trimmed.slice(0, eqIdx).trim().toLowerCase();
+        if (!MODELED_DEFAULT_KEYS.has(keyLower)) {
+          preservedDefaultLines.push(line);
+          keepingDefaultKey = true;
+        } else {
+          keepingDefaultKey = false;
+        }
+      }
+      continue;
+    }
+    if (sawOtherSection) {
+      preservedLines.push(line);
+    } else if (!sawDefault && trimmed && (trimmed.startsWith('#') || trimmed.startsWith(';')) && !trimmed.startsWith('# Dikelola oleh BOBA')) {
+      preambleComments.push(line);
     }
   }
 
+  if (preservedDefaultLines.length > 0) {
+    lines.push(...preservedDefaultLines);
+  }
+
+  const head = preambleComments.length > 0 ? `${preambleComments.join('\n')}\n` : '';
   const tail = preservedLines.join('\n').trim();
-  return tail ? `${lines.join('\n')}\n\n${tail}\n` : `${lines.join('\n')}\n`;
+  return tail ? `${head}${lines.join('\n')}\n\n${tail}\n` : `${head}${lines.join('\n')}\n`;
 }
 
 export function serializeJailDropIn(jail: Fail2banJailConfig): string {
+  assertNoNewline('protocol', jail.protocol);
+  assertNoNewline('backend', jail.backend);
   const lines: string[] = [
     '# Dikelola oleh BOBA Fail2ban Manager',
     `[${jail.name.trim()}]`,
@@ -386,12 +539,12 @@ export function serializeJailDropIn(jail: Fail2banJailConfig): string {
   if (jail.protocol && jail.protocol.trim()) lines.push(`protocol = ${jail.protocol.trim()}`);
   if (jail.filter && jail.filter.trim()) lines.push(`filter = ${jail.filter.trim()}`);
   if (jail.backend && jail.backend.trim()) lines.push(`backend = ${jail.backend.trim()}`);
-  if (jail.logpath && jail.logpath.trim()) lines.push(`logpath = ${jail.logpath.trim()}`);
+  if (jail.logpath && jail.logpath.trim()) lines.push(`logpath = ${formatIniValue(jail.logpath.trim())}`);
   if (jail.maxretry !== undefined && jail.maxretry > 0) lines.push(`maxretry = ${Math.floor(jail.maxretry)}`);
   if (jail.findtime && jail.findtime.trim()) lines.push(`findtime = ${jail.findtime.trim()}`);
   if (jail.bantime && jail.bantime.trim()) lines.push(`bantime = ${jail.bantime.trim()}`);
-  if (jail.ignoreip && jail.ignoreip.trim()) lines.push(`ignoreip = ${jail.ignoreip.trim()}`);
-  if (jail.action && jail.action.trim()) lines.push(`action = ${jail.action.trim()}`);
+  if (jail.ignoreip && jail.ignoreip.trim()) lines.push(`ignoreip = ${formatIniValue(jail.ignoreip.trim())}`);
+  if (jail.action && jail.action.trim()) lines.push(`action = ${formatIniValue(jail.action.trim())}`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -415,27 +568,28 @@ export function buildFail2banStatusCommand(useSudo = false, sudoPass?: string): 
     `echo "INSTALLED=1"`,
     `printf 'VERSION=' ; fail2ban-client -V 2>&1 | head -n 1 || true`,
     `SVC_STATE="unknown"`,
-    `if command -v systemctl >/dev/null 2>&1; then SVC_STATE=$(systemctl is-active fail2ban 2>/dev/null || echo "inactive"); elif command -v rc-service >/dev/null 2>&1; then if rc-service fail2ban status >/dev/null 2>&1; then SVC_STATE="active"; else SVC_STATE="inactive"; fi; fi`,
+    `if command -v systemctl >/dev/null 2>&1; then if SVC_STATE=$(systemctl is-active fail2ban 2>/dev/null); then :; else SVC_STATE=$(printf '%s' "$SVC_STATE" | head -n 1); [ -n "$SVC_STATE" ] || SVC_STATE="inactive"; fi; elif command -v rc-service >/dev/null 2>&1; then if rc-service fail2ban status >/dev/null 2>&1; then SVC_STATE="active"; else SVC_STATE="inactive"; fi; fi`,
     `printf 'SERVICE_STATE=%s\\n' "$SVC_STATE"`,
     `if command -v journalctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then echo "LOG_BACKEND=systemd"; else echo "LOG_BACKEND=auto"; fi`,
-    `printf 'BAN_ACTIONS=' ; for act in ufw iptables-nft iptables-multiport nftables-multiport firewallcmd-rich-rules firewallcmd-ipset; do if [ -f "/etc/fail2ban/action.d/\${act}.conf" ]; then printf '%s ' "$act"; fi; done ; echo ''`,
-    `if [ ! -r /etc/fail2ban/jail.conf ] && [ ! -r /etc/fail2ban/jail.local ] && [ "${useSudo ? '1' : '0'}" = "0" ]; then echo "ACCESS_DENIED=1"; fi`,
+    `printf 'BAN_ACTIONS=' ; for act in ufw iptables-multiport nftables-multiport firewallcmd-rich-rules firewallcmd-ipset; do if ${sudo}test -f "/etc/fail2ban/action.d/\${act}.conf"; then printf '%s ' "$act"; fi; done ; echo ''`,
+    `if ! ${sudo}test -r /etc/fail2ban/jail.conf && ! ${sudo}test -r /etc/fail2ban/jail.local && [ "${useSudo ? '1' : '0'}" = "0" ]; then echo "ACCESS_DENIED=1"; fi`,
     `echo "===RUNTIME_START==="`,
     `STATUS_OUT=$(${sudo}fail2ban-client status 2>&1) || true`,
     `echo "$STATUS_OUT"`,
-    `if echo "$STATUS_OUT" | grep -qiE "permission denied|are you root"; then echo "ACCESS_DENIED=1"; fi`,
+    `if echo "$STATUS_OUT" | grep -qiE "permission denied|are you root|a password is required|sorry, try again|incorrect password|sudo_auth_failed"; then echo "ACCESS_DENIED=1"; fi`,
     `JAIL_LIST=$(echo "$STATUS_OUT" | awk -F':' '/Jail list:/ {print $2}' | tr ',' ' ')`,
     `for j in $JAIL_LIST; do echo "===JAIL_RUNTIME:$j==="; ${sudo}fail2ban-client status "$j" 2>&1 || true; done`,
     `echo "===RUNTIME_END==="`,
     `echo "===CONFIG_FILES==="`,
-    `[ -f /etc/fail2ban/jail.local ] && echo "/etc/fail2ban/jail.local"`,
-    `for f in /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local; do [ -f "$f" ] && echo "$f"; done`,
+    `${sudo}test -f /etc/fail2ban/jail.local && echo "/etc/fail2ban/jail.local"`,
+    `for f in $(${sudo}find /etc/fail2ban/jail.d -maxdepth 1 -type f \\( -name '*.conf' -o -name '*.local' \\) 2>/dev/null | sort); do echo "$f"; done`,
     `echo "===CONFIG_CONTENTS==="`,
-    `if [ -f /etc/fail2ban/jail.local ]; then echo "---FILE:/etc/fail2ban/jail.local---"; ${sudo}cat /etc/fail2ban/jail.local 2>/dev/null || true; fi`,
-    `for f in /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local; do if [ -f "$f" ]; then echo "---FILE:$f---"; ${sudo}cat "$f" 2>/dev/null || true; fi; done`,
+    `if ${sudo}test -f /etc/fail2ban/jail.conf; then echo "---FILE:/etc/fail2ban/jail.conf---"; ${sudo}cat /etc/fail2ban/jail.conf 2>/dev/null || true; fi`,
+    `if ${sudo}test -f /etc/fail2ban/jail.local; then echo "---FILE:/etc/fail2ban/jail.local---"; ${sudo}cat /etc/fail2ban/jail.local 2>/dev/null || true; fi`,
+    `for f in $(${sudo}find /etc/fail2ban/jail.d -maxdepth 1 -type f \\( -name '*.conf' -o -name '*.local' \\) 2>/dev/null | sort); do echo "---FILE:$f---"; ${sudo}cat "$f" 2>/dev/null || true; done`,
     `echo "===CONFIG_END==="`,
     `echo "===FILTERS_START==="`,
-    `for f in /etc/fail2ban/filter.d/*.conf /etc/fail2ban/filter.d/*.local; do [ -f "$f" ] && basename "$f"; done`,
+    `for f in $(${sudo}find /etc/fail2ban/filter.d -maxdepth 1 -type f \\( -name '*.conf' -o -name '*.local' \\) 2>/dev/null | sort); do basename "$f"; done`,
     `echo "===FILTERS_END==="`,
     `echo "===EXISTING_LOGS==="`,
     `{ ${logChecks} ; } 2>/dev/null || true`,
@@ -563,6 +717,7 @@ export function parseFail2banStatus(rawOutput: string): Fail2banStatus {
     if (currentPath) fileContents.push({ path: currentPath, content: buffer.join('\n') });
 
     const sortRank = (p: string) => {
+      if (p === '/etc/fail2ban/jail.conf') return 0;
       if (p.startsWith('/etc/fail2ban/jail.d/') && p.endsWith('.conf')) return 1;
       if (p === '/etc/fail2ban/jail.local') return 2;
       if (p.startsWith('/etc/fail2ban/jail.d/') && p.endsWith('.local')) return 3;
@@ -578,6 +733,8 @@ export function parseFail2banStatus(rawOutput: string): Fail2banStatus {
       if (secs['DEFAULT']) {
         Object.assign(mergedDefault, secs['DEFAULT']);
       }
+      // Do not populate configuredJails from stock jail.conf (only use jail.conf for [DEFAULT] inheritance)
+      if (fc.path === '/etc/fail2ban/jail.conf') continue;
       for (const [secName, kv] of Object.entries(secs)) {
         if (secName === 'DEFAULT' || secName === 'INCLUDES') continue;
         const prev = jailMap.get(secName);
@@ -662,42 +819,42 @@ export function buildSafeWriteConfigCommand(
   const qTmp = shellQuote(tmpPath);
   const qDir = shellQuote(targetPath.slice(0, targetPath.lastIndexOf('/')));
 
-  const parts: string[] = [];
-  if (auth) parts.push(auth);
-  parts.push(
+  const lines: string[] = ['set -e'];
+  if (auth) lines.push(auth);
+  lines.push(
     `${sudo}mkdir -p ${qDir}`,
-    `HAD_OLD=0 ; if ${sudo}test -f ${qTarget}; then HAD_OLD=1 ; ${sudo}cp -a ${qTarget} ${qBak} ; fi`,
-    `printf '%s' ${shellQuote(b64)} | base64 -d | ${sudo}tee ${qTmp} >/dev/null`,
-    `${sudo}chmod 644 ${qTmp}`,
-    `${sudo}mv ${qTmp} ${qTarget}`,
+    `HAD_OLD=0`,
+    `if ${sudo}test -f ${qTarget}; then HAD_OLD=1; ${sudo}cp -a ${qTarget} ${qBak}; fi`,
+    `if ! printf '%s' ${shellQuote(b64)} | base64 -d | ${sudo}tee ${qTmp} >/dev/null; then ${sudo}rm -f ${qTmp} ${qBak}; echo "CONFIG_WRITE_FAILED"; exit 1; fi`,
+    `if ! ${sudo}chmod 644 ${qTmp} || ! ${sudo}mv ${qTmp} ${qTarget}; then ${sudo}rm -f ${qTmp} ${qBak}; echo "CONFIG_WRITE_FAILED"; exit 1; fi`,
     `if ! TEST_OUT=$(${sudo}fail2ban-client -t 2>&1); then echo "CONFIG_TEST_FAILED"; echo "$TEST_OUT"; if [ "$HAD_OLD" = "1" ]; then ${sudo}mv ${qBak} ${qTarget}; else ${sudo}rm -f ${qTarget}; fi; exit 1; fi`,
     `${sudo}rm -f ${qBak}`,
   );
   if (reload) {
-    parts.push(`${sudo}fail2ban-client reload 2>&1 || ${sudo}systemctl reload fail2ban 2>&1 || true`);
+    lines.push(`${sudo}fail2ban-client reload 2>&1 || ${sudo}systemctl reload fail2ban 2>&1 || true`);
   }
-  parts.push('echo "CONFIG_SAVED_OK"');
-  return parts.join(' ; ');
+  lines.push('echo "CONFIG_SAVED_OK"');
+  return lines.join(' && ');
 }
 
 // ==================== SERVICE & INSTALL COMMANDS ====================
 
 export function buildInstallFail2banScript(useSudo = false, sudoPass?: string): string {
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
-  const parts: string[] = [];
+  const parts: string[] = ['set -e'];
   if (auth) parts.push(auth);
   parts.push(
-    `if command -v apt-get >/dev/null 2>&1; then ${sudo}apt-get update -y && ${sudo}DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban; ` +
+    `(if command -v apt-get >/dev/null 2>&1; then ${sudo}env DEBIAN_FRONTEND=noninteractive apt-get update -y && ${sudo}env DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban; ` +
     `elif command -v dnf >/dev/null 2>&1; then ${sudo}dnf install -y epel-release 2>/dev/null || true ; ${sudo}dnf install -y fail2ban; ` +
     `elif command -v yum >/dev/null 2>&1; then ${sudo}yum install -y epel-release 2>/dev/null || true ; ${sudo}yum install -y fail2ban; ` +
     `elif command -v apk >/dev/null 2>&1; then ${sudo}apk add --no-cache fail2ban; ` +
     `elif command -v pacman >/dev/null 2>&1; then ${sudo}pacman -Sy --noconfirm fail2ban; ` +
-    `else echo "Package manager tidak didukung"; exit 1; fi`,
-    `if command -v systemctl >/dev/null 2>&1; then ${sudo}systemctl enable --now fail2ban; ` +
-    `elif command -v rc-update >/dev/null 2>&1; then ${sudo}rc-update add fail2ban default 2>/dev/null || true ; ${sudo}rc-service fail2ban start; fi`,
+    `else echo "Package manager tidak didukung"; exit 1; fi)`,
+    `(if command -v systemctl >/dev/null 2>&1; then ${sudo}systemctl enable --now fail2ban; ` +
+    `elif command -v rc-update >/dev/null 2>&1; then ${sudo}rc-update add fail2ban default 2>/dev/null || true ; ${sudo}rc-service fail2ban start; fi)`,
     `echo "FAIL2BAN_INSTALLED_OK"`,
   );
-  return parts.join(' ; ');
+  return parts.join(' && ');
 }
 
 export function buildFail2banServiceCommand(
@@ -723,25 +880,25 @@ export function buildFail2banServiceCommand(
 
 export function buildBanIpCommand(jail: string, ip: string, useSudo = false, sudoPass?: string): string {
   if (!isValidJailName(jail)) throw new Error('Nama jail tidak valid.');
-  if (!isValidCidrOrIp(ip)) throw new Error('Alamat IP tidak valid.');
+  if (!isValidStrictCidrOrIp(ip)) throw new Error('Alamat IP tidak valid.');
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
-  return `${auth ? `${auth} ; ` : ''}${sudo}fail2ban-client set ${shellQuote(jail)} banip ${shellQuote(ip.trim())} 2>&1`;
+  return `${auth ? `${auth} && ` : ''}${sudo}fail2ban-client set ${shellQuote(jail)} banip ${shellQuote(ip.trim())} 2>&1`;
 }
 
 export function buildUnbanIpCommand(jail: string, ip: string, useSudo = false, sudoPass?: string): string {
   if (!isValidJailName(jail)) throw new Error('Nama jail tidak valid.');
-  if (!isValidCidrOrIp(ip)) throw new Error('Alamat IP tidak valid.');
+  if (!isValidStrictCidrOrIp(ip)) throw new Error('Alamat IP tidak valid.');
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
-  return `${auth ? `${auth} ; ` : ''}${sudo}fail2ban-client set ${shellQuote(jail)} unbanip ${shellQuote(ip.trim())} 2>&1`;
+  return `${auth ? `${auth} && ` : ''}${sudo}fail2ban-client set ${shellQuote(jail)} unbanip ${shellQuote(ip.trim())} 2>&1`;
 }
 
 export function buildUnbanAllCommand(jail: string | 'all', useSudo = false, sudoPass?: string): string {
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   if (jail === 'all') {
-    return `${auth ? `${auth} ; ` : ''}${sudo}fail2ban-client unban --all 2>&1`;
+    return `${auth ? `${auth} && ` : ''}${sudo}fail2ban-client unban --all 2>&1`;
   }
   if (!isValidJailName(jail)) throw new Error('Nama jail tidak valid.');
-  return `${auth ? `${auth} ; ` : ''}${sudo}fail2ban-client set ${shellQuote(jail)} unbanip --all 2>&1 || true`;
+  return `${auth ? `${auth} && ` : ''}${sudo}fail2ban-client set ${shellQuote(jail)} unbanip --all 2>&1`;
 }
 
 // ==================== CONFIG CRUD COMMANDS ====================
@@ -792,15 +949,15 @@ export function buildDeleteJailDropInCommand(jailName: string, useSudo = false, 
   return [
     ...(auth ? [auth] : []),
     `${sudo}rm -f ${shellQuote(target)}`,
-    `${sudo}fail2ban-client reload 2>&1 || true`,
+    `(${sudo}fail2ban-client reload 2>&1 || true)`,
     'echo "JAIL_DELETED_OK"',
-  ].join(' ; ');
+  ].join(' && ');
 }
 
 export function buildReadConfigFileCommand(path: string, useSudo = false, sudoPass?: string): string {
   if (!isValidConfigFilePath(path)) throw new Error('Path file konfigurasi tidak diizinkan.');
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
-  return `${auth ? `${auth} ; ` : ''}${sudo}cat ${shellQuote(path)} 2>&1 || true`;
+  return `${auth ? `${auth} && ` : ''}${sudo}cat ${shellQuote(path)}`;
 }
 
 export function buildSaveRawConfigFileCommand(
@@ -822,9 +979,9 @@ export function buildReadFilterCommand(
   sudoPass?: string,
 ): string {
   if (!isValidFilterName(filterName)) throw new Error('Nama filter tidak valid.');
-  const path = `/etc/fail2ban/filter.d/${filterName.trim()}.${kind}`;
+  const path = `/etc/fail2ban/filter.d/${stripFilterParams(filterName)}.${kind}`;
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
-  return `${auth ? `${auth} ; ` : ''}${sudo}cat ${shellQuote(path)} 2>&1 || true`;
+  return `${auth ? `${auth} && ` : ''}${sudo}cat ${shellQuote(path)}`;
 }
 
 export function buildSaveFilterCommand(
@@ -835,7 +992,7 @@ export function buildSaveFilterCommand(
   sudoPass?: string,
 ): string {
   if (!isValidFilterName(filterName)) throw new Error('Nama filter tidak valid.');
-  const path = `/etc/fail2ban/filter.d/${filterName.trim()}.${kind}`;
+  const path = `/etc/fail2ban/filter.d/${stripFilterParams(filterName)}.${kind}`;
   return buildSafeWriteConfigCommand(path, content, useSudo, sudoPass);
 }
 
@@ -846,14 +1003,18 @@ export function buildDeleteFilterCommand(
   sudoPass?: string,
 ): string {
   if (!isValidFilterName(filterName)) throw new Error('Nama filter tidak valid.');
-  const path = `/etc/fail2ban/filter.d/${filterName.trim()}.${kind}`;
+  const path = `/etc/fail2ban/filter.d/${stripFilterParams(filterName)}.${kind}`;
+  const bak = `${path}.boba-bak`;
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   return [
     ...(auth ? [auth] : []),
+    `HAD_OLD=0 ; if ${sudo}test -f ${shellQuote(path)}; then HAD_OLD=1 ; ${sudo}cp -a ${shellQuote(path)} ${shellQuote(bak)}; fi`,
     `${sudo}rm -f ${shellQuote(path)}`,
-    `${sudo}fail2ban-client reload 2>&1 || true`,
+    `if ! TEST_OUT=$(${sudo}fail2ban-client -t 2>&1); then echo "CONFIG_TEST_FAILED"; echo "$TEST_OUT"; if [ "$HAD_OLD" = "1" ]; then ${sudo}mv ${shellQuote(bak)} ${shellQuote(path)}; fi; exit 1; fi`,
+    `${sudo}rm -f ${shellQuote(bak)}`,
+    `(${sudo}fail2ban-client reload 2>&1 || true)`,
     'echo "FILTER_DELETED_OK"',
-  ].join(' ; ');
+  ].join(' && ');
 }
 
 export function buildRegexTestCommand(
@@ -868,14 +1029,18 @@ export function buildRegexTestCommand(
   if (!isJournal && !isValidLogPath(src)) {
     throw new Error('Sumber log harus systemd-journal atau path file log absolut yang aman.');
   }
-  const filterPath = `/etc/fail2ban/filter.d/${filterName.trim()}.conf`;
-  const localFilterPath = `/etc/fail2ban/filter.d/${filterName.trim()}.local`;
+  const baseFilter = stripFilterParams(filterName);
+  const filterPath = `/etc/fail2ban/filter.d/${baseFilter}.conf`;
+  const localFilterPath = `/etc/fail2ban/filter.d/${baseFilter}.local`;
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
-  const srcArg = isJournal ? 'systemd-journal' : shellQuote(src);
+  // Allow safe wildcard glob expansion for paths like `/var/log/postgresql/postgresql-*-main.log`
+  const hasGlob = !isJournal && /[*?]/.test(src) && !/[\s'"`;|&<>(){}$\\!\r\n]/.test(src);
+  const srcArg = isJournal ? 'systemd-journal' : hasGlob ? src : shellQuote(src);
   return [
     ...(auth ? [auth] : []),
-    `FPATH=${shellQuote(filterPath)} ; if ${sudo}test -f ${shellQuote(localFilterPath)} && ! ${sudo}test -f ${shellQuote(filterPath)}; then FPATH=${shellQuote(localFilterPath)}; fi`,
-    `${sudo}fail2ban-regex --print-all-matched ${srcArg} "$FPATH" 2>&1 | head -n 120`,
+    // Respect Fail2ban override precedence: prefer `.local` whenever it exists, even if `.conf` also exists
+    `FPATH=${shellQuote(filterPath)} ; if ${sudo}test -f ${shellQuote(localFilterPath)}; then FPATH=${shellQuote(localFilterPath)}; fi`,
+    `${sudo}fail2ban-regex --print-all-matched ${srcArg} "$FPATH" 2>&1 | head -n 400`,
   ].join(' ; ');
 }
 
@@ -899,6 +1064,10 @@ export function parseRegexTestOutput(rawOutput: string): Fail2banRegexTestResult
     }
   }
 
+  // Only treat Fail2ban/CLI diagnostic errors as failure (never matched log lines containing `[error]`/`ERROR`).
+  const nonMatchedPart = raw.split(/\nMatched lines:/i)[0] ?? raw;
+  const hasCliError = /(?:^|\n)\s*(?:ERROR:|Traceback \(most recent call last\)|No such file|Cannot find|Unable to open|No failure-id group)/im.test(nonMatchedPart);
+
   return {
     matched,
     missed,
@@ -906,7 +1075,7 @@ export function parseRegexTestOutput(rawOutput: string): Fail2banRegexTestResult
     totalLines,
     sampleMatches: sampleMatches.slice(0, 20),
     rawOutput: raw,
-    ok: !/Traceback|ERROR|No such file|Cannot find|Unable to open/i.test(raw),
+    ok: !hasCliError,
   };
 }
 
@@ -917,10 +1086,10 @@ export function buildFail2banLogsCommand(lines = 100, useSudo = false, sudoPass?
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
   return [
     ...(auth ? [auth] : []),
-    `if ${sudo}test -f /var/log/fail2ban.log; then ${sudo}tail -n ${n} /var/log/fail2ban.log 2>&1; ` +
+    `if ${sudo}test -s /var/log/fail2ban.log; then ${sudo}tail -n ${n} /var/log/fail2ban.log 2>&1; ` +
     `elif command -v journalctl >/dev/null 2>&1; then ${sudo}journalctl -u fail2ban -n ${n} --no-pager 2>&1; ` +
     `else echo "Log Fail2ban tidak ditemukan."; fi`,
-  ].join(' ; ');
+  ].join(' && ');
 }
 
 export function buildFail2banListBackupsCommand(useSudo = false, sudoPass?: string): string {
@@ -928,8 +1097,8 @@ export function buildFail2banListBackupsCommand(useSudo = false, sudoPass?: stri
   return [
     ...(auth ? [auth] : []),
     `if ${sudo}test -d ${shellQuote(FAIL2BAN_BACKUP_DIR)}; then ` +
-    `${sudo}ls -lh --time-style=long-iso ${shellQuote(FAIL2BAN_BACKUP_DIR)}/fail2ban-backup-*.tar.gz 2>/dev/null || true; fi`,
-  ].join(' ; ');
+    `${sudo}ls -lh ${shellQuote(FAIL2BAN_BACKUP_DIR)}/fail2ban-backup-*.tar.gz 2>/dev/null || true; fi`,
+  ].join(' && ');
 }
 
 export function parseFail2banBackupList(rawOutput: string): Fail2banBackupItem[] {
@@ -938,15 +1107,14 @@ export function parseFail2banBackupList(rawOutput: string): Fail2banBackupItem[]
     const trimmed = line.trim();
     if (!trimmed) continue;
     const parts = trimmed.split(/\s+/);
-    if (parts.length < 7) continue;
+    if (parts.length < 8) continue;
     const size = parts[4] || '';
-    const date = parts[5] || '';
-    const time = parts[6] || '';
     const fullPath = parts[parts.length - 1] || '';
     const filename = fullPath.split('/').pop() || '';
-    if (isValidBackupFilename(filename)) {
-      items.push({ filename, size, createdAt: `${date} ${time}`.trim() });
-    }
+    if (!isValidBackupFilename(filename)) continue;
+    // Support both GNU ISO (`2027-01-02 14:00`) and POSIX/BusyBox (`Jan 2 14:00`)
+    const createdAt = parts.slice(5, parts.length - 1).join(' ').trim();
+    items.push({ filename, size, createdAt });
   }
   return items.sort((a, b) => b.filename.localeCompare(a.filename));
 }
@@ -960,7 +1128,7 @@ export function buildFail2banCreateBackupCommand(useSudo = false, sudoPass?: str
     `OUT=${shellQuote(FAIL2BAN_BACKUP_DIR)}/fail2ban-backup-\${TS}.tar.gz`,
     `${sudo}tar -czf "$OUT" -C /etc fail2ban 2>&1`,
     `echo "BACKUP_CREATED:$OUT"`,
-  ].join(' ; ');
+  ].join(' && ');
 }
 
 export function buildFail2banRestoreBackupCommand(filename: string, useSudo = false, sudoPass?: string): string {
@@ -970,18 +1138,24 @@ export function buildFail2banRestoreBackupCommand(filename: string, useSudo = fa
   return [
     ...(auth ? [auth] : []),
     `ARCHIVE=${shellQuote(fullPath)}`,
-    `if ! ${sudo}test -f "$ARCHIVE"; then echo "File backup tidak ditemukan."; exit 1; fi`,
-    `BAD=$(${sudo}tar -tzf "$ARCHIVE" 2>/dev/null | awk '{gsub(/^\\.\\//,""); if ($0 != "" && ($0 ~ /^\\// || $0 ~ /\\.\\./ || $0 ~ /\\\\/ || $0 !~ /^fail2ban(\\/|$)/)) print $0}' | head -n 5)`,
+    `if ! ${sudo}test -f "$ARCHIVE"; then echo "BACKUP_NOT_FOUND"; exit 1; fi`,
+    `if ! ${sudo}tar -tzf "$ARCHIVE" >/dev/null 2>&1; then echo "ARCHIVE_INVALID:corrupt_tar"; exit 1; fi`,
+    `BAD=$(${sudo}tar -tzf "$ARCHIVE" | awk '{gsub(/^\\.\\//,""); if ($0 != "" && ($0 ~ /^\\// || $0 ~ /\\.\\./ || $0 ~ /\\\\/ || $0 !~ /^fail2ban(\\/|$)/)) print $0}' | head -n 5)`,
     `if [ -n "$BAD" ]; then echo "ARCHIVE_INVALID:$BAD"; exit 1; fi`,
-    `${sudo}tar -xzf "$ARCHIVE" -C /etc 2>&1`,
-    `${sudo}fail2ban-client -t 2>&1`,
-    `${sudo}fail2ban-client reload 2>&1 || ${sudo}systemctl restart fail2ban 2>&1 || true`,
+    `if ${sudo}tar -tvzf "$ARCHIVE" | grep -Eq '^[lhcbps]'; then echo "ARCHIVE_INVALID:forbidden_entry_type"; exit 1; fi`,
+    `${sudo}mkdir -p ${shellQuote(FAIL2BAN_BACKUP_DIR)}`,
+    `ROLLBACK="${FAIL2BAN_BACKUP_DIR}/.boba-pre-restore-$$.tar.gz"`,
+    `${sudo}tar -czf "$ROLLBACK" -C /etc fail2ban`,
+    `if ! ${sudo}tar -xzf "$ARCHIVE" -C /etc 2>&1; then ${sudo}tar -xzf "$ROLLBACK" -C /etc 2>/dev/null || true; ${sudo}rm -f "$ROLLBACK"; echo "RESTORE_EXTRACT_FAILED"; exit 1; fi`,
+    `if ! TEST_OUT=$(${sudo}fail2ban-client -t 2>&1); then ${sudo}tar -xzf "$ROLLBACK" -C /etc 2>/dev/null || true; ${sudo}rm -f "$ROLLBACK"; echo "CONFIG_TEST_FAILED"; echo "$TEST_OUT"; exit 1; fi`,
+    `${sudo}rm -f "$ROLLBACK"`,
+    `(${sudo}fail2ban-client reload 2>&1 || ${sudo}systemctl restart fail2ban 2>&1 || true)`,
     `echo "BACKUP_RESTORED_OK"`,
-  ].join(' ; ');
+  ].join(' && ');
 }
 
 export function buildFail2banDeleteBackupCommand(filename: string, useSudo = false, sudoPass?: string): string {
   if (!isValidBackupFilename(filename)) throw new Error('Nama file backup tidak valid.');
   const { auth, sudo } = buildSudoParts(useSudo, sudoPass);
-  return `${auth ? `${auth} ; ` : ''}${sudo}rm -f ${shellQuote(`${FAIL2BAN_BACKUP_DIR}/${filename}`)} && echo "BACKUP_DELETED_OK"`;
+  return `${auth ? `${auth} && ` : ''}${sudo}rm -f ${shellQuote(`${FAIL2BAN_BACKUP_DIR}/${filename}`)} && echo "BACKUP_DELETED_OK"`;
 }

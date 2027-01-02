@@ -19,6 +19,31 @@ export function shellQuotePath(path: string): string {
 }
 
 /**
+ * Strict IPv6 address validator (accepts compressed `::`, rejects `:::`, >8 groups, >4 hex digits per group).
+ */
+export function isValidIpv6Address(value: string): boolean {
+  const v = value.trim();
+  if (!v || v.length > 45 || !/^[0-9a-fA-F:]+$/.test(v) || !v.includes(':')) return false;
+  if (v.includes(':::')) return false;
+  const halves = v.split('::');
+  if (halves.length > 2) return false;
+  const parseGroups = (part: string): string[] | null => {
+    if (!part) return [];
+    const groups = part.split(':');
+    if (groups.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g))) return null;
+    return groups;
+  };
+  const left = parseGroups(halves[0] ?? '');
+  if (!left) return false;
+  if (halves.length === 1) {
+    return left.length === 8;
+  }
+  const right = parseGroups(halves[1] ?? '');
+  if (!right) return false;
+  return left.length + right.length < 8;
+}
+
+/**
  * Validates hostname, IPv4, or IPv6 (with or without brackets). Rejects leading `-` and shell metacharacters.
  */
 export function isValidHostOrIp(value: string): boolean {
@@ -27,8 +52,8 @@ export function isValidHostOrIp(value: string): boolean {
   if (/[\s'"`;|&<>(){}$\\!\r\n]/.test(v)) return false;
   const unbracketed = v.startsWith('[') && v.endsWith(']') ? v.slice(1, -1) : v;
   if (!unbracketed) return false;
-  if (/^[0-9a-fA-F:]+$/.test(unbracketed) && unbracketed.includes(':')) {
-    return unbracketed.length <= 45;
+  if (unbracketed.includes(':')) {
+    return isValidIpv6Address(unbracketed);
   }
   return /^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$/.test(unbracketed);
 }
@@ -71,11 +96,10 @@ export function splitHostPort(input: string, defaultPort = '443'): { host: strin
   return { host, port: String(portNum) };
 }
 
-export function isValidCidrOrIp(value: string): boolean {
+export function isValidStrictCidrOrIp(value: string): boolean {
   const v = value.trim();
   if (!v || v.startsWith('-')) return false;
   if (/[\s'"`;|&<>(){}$\\!\r\n]/.test(v)) return false;
-  if (v.toLowerCase() === 'any') return true;
 
   const [addr, prefix] = v.split('/');
   if (!addr || v.split('/').length > 2) return false;
@@ -84,7 +108,7 @@ export function isValidCidrOrIp(value: string): boolean {
     const n = Number(o);
     return n >= 0 && n <= 255;
   });
-  const isIpv6 = addr.includes(':') && /^[0-9a-fA-F:]+$/.test(addr);
+  const isIpv6 = isValidIpv6Address(addr);
 
   if (!isIpv4 && !isIpv6) return false;
   if (prefix !== undefined) {
@@ -93,6 +117,11 @@ export function isValidCidrOrIp(value: string): boolean {
     return isIpv4 ? p >= 0 && p <= 32 : p >= 0 && p <= 128;
   }
   return true;
+}
+
+export function isValidCidrOrIp(value: string): boolean {
+  if (value.trim().toLowerCase() === 'any') return true;
+  return isValidStrictCidrOrIp(value);
 }
 
 export function isValidUfwPortSpec(value: string): boolean {

@@ -95,7 +95,7 @@
               <input
                 type="checkbox"
                 v-model="useSudo"
-                @change="refreshStatus()"
+                @change="(!useSudo || sudoPass) ? refreshStatus() : undefined"
                 class="rounded bg-[#181d2c] border-slate-600 text-emerald-500 focus:ring-0 cursor-pointer"
               />
               <span class="font-mono text-[11px] font-semibold text-emerald-400">sudo</span>
@@ -987,6 +987,7 @@
       :existingLogPaths="status.existingLogPaths"
       :globalIgnoreIp="status.defaultConfig.ignoreip"
       :clientIp="status.clientIp"
+      :detectedLogBackend="status.detectedLogBackend"
       :isSaving="isActionBusy"
       @close="jailModalOpen = false"
       @save="saveJailFromModal"
@@ -1087,8 +1088,11 @@ const dialogStore = useDialogStore();
 
 const useSudo = ref(props.initialUseSudo ?? true);
 const sudoPass = ref('');
+const effSudo = computed(() => useSudo.value && sudoPass.value.length === 0);
 const autoRefreshSec = ref(0);
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
+let isSilentRefreshing = false;
+let statusRequestSeq = 0;
 
 const isGuideOpen = ref(false);
 const activeTab = ref<TabId>('jails');
@@ -1276,31 +1280,44 @@ function presetHasLog(preset: Fail2banJailPreset): boolean {
 }
 
 async function exec(cmd: string): Promise<string> {
-  return tauriBridge.sshExecCommand(props.sessionId, cmd);
+  return tauriBridge.sshExecSudoCommand(props.sessionId, cmd, useSudo.value, sudoPass.value);
+}
+
+function isWriteSucceeded(out: string): boolean {
+  return out.includes('CONFIG_SAVED_OK') && !out.includes('CONFIG_TEST_FAILED') && !out.includes('CONFIG_WRITE_FAILED');
 }
 
 async function refreshStatus(silent = false) {
-  if (!silent) isLoading.value = true;
+  if (silent && isSilentRefreshing) return;
+  const seq = ++statusRequestSeq;
+  if (silent) isSilentRefreshing = true;
+  else isLoading.value = true;
   try {
-    const cmd = buildFail2banStatusCommand(useSudo.value, sudoPass.value);
+    const cmd = buildFail2banStatusCommand(effSudo.value);
     const out = await exec(cmd);
+    if (seq !== statusRequestSeq) return;
     const parsed = parseFail2banStatus(out);
     status.value = parsed;
     hasLoadedOnce.value = true;
-    defaultForm.value = { ...parsed.defaultConfig };
+    // Never clobber unsaved edits while user is on the [DEFAULT] tab during silent auto-refresh
+    if (!silent || activeTab.value !== 'default') {
+      defaultForm.value = { ...parsed.defaultConfig };
+    }
     if (!manualBanJail.value && parsed.runtimeJails.length > 0) {
       manualBanJail.value = parsed.runtimeJails[0]!.name;
     }
   } catch (err: any) {
+    if (seq !== statusRequestSeq) return;
     if (!silent) showFeedback(`Gagal membaca status Fail2ban: ${err?.message || err}`, 'error');
   } finally {
-    if (!silent) isLoading.value = false;
+    if (silent) isSilentRefreshing = false;
+    else isLoading.value = false;
   }
 }
 
 async function switchTab(tab: TabId) {
   activeTab.value = tab;
-  if (tab === 'raw' && !rawFileContent.value) {
+  if (tab === 'raw') {
     await loadRawFile();
   }
   if (tab === 'logs') {
@@ -1312,7 +1329,7 @@ async function installFail2ban() {
   isInstalling.value = true;
   installLog.value = '';
   try {
-    const script = buildInstallFail2banScript(useSudo.value, sudoPass.value);
+    const script = buildInstallFail2banScript(effSudo.value);
     const out = await exec(script);
     installLog.value = out;
     if (out.includes('FAIL2BAN_INSTALLED_OK')) {
@@ -1329,9 +1346,19 @@ async function installFail2ban() {
 }
 
 async function runServiceAction(action: Fail2banServiceAction) {
+  if (action === 'stop') {
+    const ok = await dialogStore.confirm({
+      title: 'Hentikan service Fail2ban?',
+      description: 'Selama Fail2ban berhenti, perlindungan brute-force sementara tidak aktif.',
+      confirmText: 'Hentikan',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
   isActionBusy.value = true;
   try {
-    const out = await exec(buildFail2banServiceCommand(action, useSudo.value, sudoPass.value));
+    const out = await exec(buildFail2banServiceCommand(action, effSudo.value));
     if (action === 'test') {
       if (/error|failed|exception/i.test(out)) {
         showFeedback(`Validasi config gagal: ${out.slice(0, 220)}`, 'error');
@@ -1365,21 +1392,33 @@ async function whitelistClientIp() {
   await saveDefaultConfig();
 }
 
-async function saveDefaultConfig() {
+async function saveDefaultConfig(): Promise<boolean> {
   isActionBusy.value = true;
   try {
-    const existing = await exec(buildReadConfigFileCommand('/etc/fail2ban/jail.local', useSudo.value, sudoPass.value));
-    const safeExisting = /No such file|cannot open/i.test(existing) ? '' : existing;
-    const cmd = buildSaveDefaultConfigCommand(defaultForm.value, safeExisting, useSudo.value, sudoPass.value);
+    let safeExisting = '';
+    try {
+      const existing = await exec(buildReadConfigFileCommand('/etc/fail2ban/jail.local', effSudo.value));
+      safeExisting = /No such file|cannot open/i.test(existing) ? '' : existing;
+    } catch (readErr: any) {
+      const msg = String(readErr?.message || readErr || '');
+      if (!/No such file|cannot open/i.test(msg)) throw readErr;
+    }
+    const cmd = buildSaveDefaultConfigCommand(defaultForm.value, safeExisting, effSudo.value);
     const out = await exec(cmd);
     if (out.includes('CONFIG_TEST_FAILED')) {
       showFeedback(`Validasi gagal (rollback otomatis): ${out.replace('CONFIG_TEST_FAILED', '').trim().slice(0, 220)}`, 'error');
-    } else {
-      showFeedback('Konfigurasi [DEFAULT] tersimpan dan berhasil di-reload.');
-      await refreshStatus(true);
+      return false;
     }
+    if (!isWriteSucceeded(out)) {
+      showFeedback(`Gagal menulis konfigurasi [DEFAULT]: ${out.trim().slice(0, 220) || 'tanpa konfirmasi CONFIG_SAVED_OK'}`, 'error');
+      return false;
+    }
+    showFeedback('Konfigurasi [DEFAULT] tersimpan dan berhasil di-reload.');
+    await refreshStatus(true);
+    return true;
   } catch (err: any) {
     showFeedback(`Gagal menyimpan [DEFAULT]: ${err?.message || err}`, 'error');
+    return false;
   } finally {
     isActionBusy.value = false;
   }
@@ -1411,9 +1450,13 @@ function openEditJail(item: MergedJailItem) {
 async function saveJailFromModal(jail: Fail2banJailConfig) {
   isActionBusy.value = true;
   try {
-    const out = await exec(buildSaveJailConfigCommand(jail, useSudo.value, sudoPass.value));
+    const out = await exec(buildSaveJailConfigCommand(jail, effSudo.value));
     if (out.includes('CONFIG_TEST_FAILED')) {
       showFeedback(`Konfigurasi jail invalid (rollback otomatis): ${out.replace('CONFIG_TEST_FAILED', '').trim().slice(0, 240)}`, 'error');
+      return;
+    }
+    if (!isWriteSucceeded(out)) {
+      showFeedback(`Gagal menyimpan jail "${jail.name}": ${out.trim().slice(0, 240) || 'tanpa konfirmasi CONFIG_SAVED_OK'}`, 'error');
       return;
     }
     jailModalOpen.value = false;
@@ -1443,9 +1486,11 @@ async function toggleJail(item: MergedJailItem) {
       ignoreip: item.ignoreip,
       action: item.action,
     };
-    const out = await exec(buildSaveJailConfigCommand(next, useSudo.value, sudoPass.value));
+    const out = await exec(buildSaveJailConfigCommand(next, effSudo.value));
     if (out.includes('CONFIG_TEST_FAILED')) {
       showFeedback(`Gagal mengubah status jail (rollback): ${out.slice(0, 200)}`, 'error');
+    } else if (!isWriteSucceeded(out)) {
+      showFeedback(`Gagal mengubah status jail "${item.name}": ${out.trim().slice(0, 200) || 'tanpa konfirmasi'}`, 'error');
     } else {
       showFeedback(`Jail "${item.name}" sekarang ${next.enabled ? 'aktif' : 'nonaktif'}.`);
       await refreshStatus(true);
@@ -1468,7 +1513,10 @@ async function deleteJailDropIn(name: string) {
   if (!ok) return;
   isActionBusy.value = true;
   try {
-    await exec(buildDeleteJailDropInCommand(name, useSudo.value, sudoPass.value));
+    const out = await exec(buildDeleteJailDropInCommand(name, effSudo.value));
+    if (!out.includes('JAIL_DELETED_OK')) {
+      throw new Error(out.trim() || 'Penghapusan jail tidak terkonfirmasi.');
+    }
     showFeedback(`Drop-in jail "${name}" berhasil dihapus.`);
     await refreshStatus(true);
   } catch (err: any) {
@@ -1484,7 +1532,7 @@ async function manualBan() {
   isActionBusy.value = true;
   try {
     const ip = manualBanIp.value.trim();
-    await exec(buildBanIpCommand(manualBanJail.value, ip, useSudo.value, sudoPass.value));
+    await exec(buildBanIpCommand(manualBanJail.value, ip, effSudo.value));
     manualBanIp.value = '';
     showFeedback(`IP ${ip} berhasil diblokir di jail "${manualBanJail.value}".`);
     await refreshStatus(true);
@@ -1498,7 +1546,7 @@ async function manualBan() {
 async function unbanIp(jail: string, ip: string) {
   isActionBusy.value = true;
   try {
-    await exec(buildUnbanIpCommand(jail, ip, useSudo.value, sudoPass.value));
+    await exec(buildUnbanIpCommand(jail, ip, effSudo.value));
     showFeedback(`Blokir IP ${ip} di "${jail}" telah dilepas.`);
     await refreshStatus(true);
   } catch (err: any) {
@@ -1509,9 +1557,21 @@ async function unbanIp(jail: string, ip: string) {
 }
 
 async function whitelistAndUnban(jail: string, ip: string) {
-  if (!isIpCoveredByIgnoreList(ip, defaultForm.value.ignoreip)) {
-    defaultForm.value.ignoreip = `${defaultForm.value.ignoreip.trim()} ${ip}`.trim();
-    await saveDefaultConfig();
+  const ok = await dialogStore.confirm({
+    title: `Whitelist & Unban ${ip}?`,
+    description: `IP ${ip} akan ditambahkan ke ignoreip [DEFAULT] dan dilepas blokirnya di jail "${jail}".`,
+    confirmText: 'Whitelist & Unban',
+    cancelText: 'Batal',
+  });
+  if (!ok) return;
+  const prevIgnore = defaultForm.value.ignoreip;
+  if (!isIpCoveredByIgnoreList(ip, prevIgnore)) {
+    defaultForm.value.ignoreip = `${prevIgnore.trim()} ${ip}`.trim();
+    const saved = await saveDefaultConfig();
+    if (!saved) {
+      defaultForm.value.ignoreip = prevIgnore;
+      return;
+    }
   }
   await unbanIp(jail, ip);
 }
@@ -1526,7 +1586,7 @@ async function unbanAllInJail(jail: string) {
   if (!ok) return;
   isActionBusy.value = true;
   try {
-    await exec(buildUnbanAllCommand(jail, useSudo.value, sudoPass.value));
+    await exec(buildUnbanAllCommand(jail, effSudo.value));
     showFeedback(`Semua blokir IP di jail "${jail}" berhasil dilepas.`);
     await refreshStatus(true);
   } catch (err: any) {
@@ -1547,7 +1607,7 @@ async function unbanAllEverywhere() {
   if (!ok) return;
   isActionBusy.value = true;
   try {
-    await exec(buildUnbanAllCommand('all', useSudo.value, sudoPass.value));
+    await exec(buildUnbanAllCommand('all', effSudo.value));
     showFeedback('Seluruh blokir IP berhasil dilepas.');
     await refreshStatus(true);
   } catch (err: any) {
@@ -1578,7 +1638,7 @@ function openFilterFromTemplate(filterName: string, template: string) {
 
 async function openEditFilter(name: string, kind: 'conf' | 'local') {
   try {
-    const out = await exec(buildReadFilterCommand(name, kind, useSudo.value, sudoPass.value));
+    const out = await exec(buildReadFilterCommand(name, kind, effSudo.value));
     filterModalName.value = name;
     filterModalKind.value = kind;
     filterModalContent.value = out;
@@ -1593,9 +1653,13 @@ async function openEditFilter(name: string, kind: 'conf' | 'local') {
 async function saveFilterFromModal(payload: { name: string; kind: 'conf' | 'local'; content: string }) {
   isActionBusy.value = true;
   try {
-    const out = await exec(buildSaveFilterCommand(payload.name, payload.kind, payload.content, useSudo.value, sudoPass.value));
+    const out = await exec(buildSaveFilterCommand(payload.name, payload.kind, payload.content, effSudo.value));
     if (out.includes('CONFIG_TEST_FAILED')) {
       showFeedback(`Filter invalid (rollback otomatis): ${out.replace('CONFIG_TEST_FAILED', '').trim().slice(0, 240)}`, 'error');
+      return;
+    }
+    if (!isWriteSucceeded(out)) {
+      showFeedback(`Gagal menyimpan filter: ${out.trim().slice(0, 240) || 'tanpa konfirmasi CONFIG_SAVED_OK'}`, 'error');
       return;
     }
     showFeedback(`Filter ${payload.name}.${payload.kind} berhasil disimpan.`);
@@ -1619,7 +1683,14 @@ async function deleteLocalFilter(name: string) {
   if (!ok) return;
   isActionBusy.value = true;
   try {
-    await exec(buildDeleteFilterCommand(name, 'local', useSudo.value, sudoPass.value));
+    const out = await exec(buildDeleteFilterCommand(name, 'local', effSudo.value));
+    if (out.includes('CONFIG_TEST_FAILED')) {
+      showFeedback(`Filter tidak dapat dihapus karena masih dipakai jail (rollback): ${out.replace('CONFIG_TEST_FAILED', '').trim().slice(0, 200)}`, 'error');
+      return;
+    }
+    if (!out.includes('FILTER_DELETED_OK')) {
+      throw new Error(out.trim() || 'Penghapusan filter tidak terkonfirmasi.');
+    }
     showFeedback(`Filter override "${name}.local" dihapus.`);
     await refreshStatus(true);
   } catch (err: any) {
@@ -1633,7 +1704,7 @@ async function runRegexTest(payload: { filterName: string; logSource: string }) 
   isRegexTesting.value = true;
   regexTestResult.value = null;
   try {
-    const out = await exec(buildRegexTestCommand(payload.logSource, payload.filterName, useSudo.value, sudoPass.value));
+    const out = await exec(buildRegexTestCommand(payload.logSource, payload.filterName, effSudo.value));
     regexTestResult.value = parseRegexTestOutput(out);
   } catch (err: any) {
     showFeedback(`Gagal menguji regex: ${err?.message || err}`, 'error');
@@ -1646,10 +1717,15 @@ async function runRegexTest(payload: { filterName: string; logSource: string }) 
 async function loadRawFile() {
   isRawLoading.value = true;
   try {
-    const out = await exec(buildReadConfigFileCommand(selectedRawFile.value, useSudo.value, sudoPass.value));
+    const out = await exec(buildReadConfigFileCommand(selectedRawFile.value, effSudo.value));
     rawFileContent.value = /No such file|cannot open/i.test(out) ? '' : out;
   } catch (err: any) {
-    showFeedback(`Gagal membaca file config: ${err?.message || err}`, 'error');
+    const msg = String(err?.message || err || '');
+    if (/No such file|cannot open/i.test(msg)) {
+      rawFileContent.value = '';
+    } else {
+      showFeedback(`Gagal membaca file config: ${msg}`, 'error');
+    }
   } finally {
     isRawLoading.value = false;
   }
@@ -1658,9 +1734,13 @@ async function loadRawFile() {
 async function saveRawFile() {
   isActionBusy.value = true;
   try {
-    const out = await exec(buildSaveRawConfigFileCommand(selectedRawFile.value, rawFileContent.value, useSudo.value, sudoPass.value));
+    const out = await exec(buildSaveRawConfigFileCommand(selectedRawFile.value, rawFileContent.value, effSudo.value));
     if (out.includes('CONFIG_TEST_FAILED')) {
       showFeedback(`Config invalid (rollback otomatis): ${out.replace('CONFIG_TEST_FAILED', '').trim().slice(0, 240)}`, 'error');
+      return;
+    }
+    if (!isWriteSucceeded(out)) {
+      showFeedback(`Gagal menyimpan file: ${out.trim().slice(0, 240) || 'tanpa konfirmasi CONFIG_SAVED_OK'}`, 'error');
       return;
     }
     showFeedback(`File ${selectedRawFile.value} berhasil disimpan & divalidasi.`);
@@ -1676,7 +1756,7 @@ async function saveRawFile() {
 async function loadLogs() {
   isLogLoading.value = true;
   try {
-    logOutput.value = await exec(buildFail2banLogsCommand(logLineCount.value, useSudo.value, sudoPass.value));
+    logOutput.value = await exec(buildFail2banLogsCommand(logLineCount.value, effSudo.value));
   } catch (err: any) {
     showFeedback(`Gagal memuat log: ${err?.message || err}`, 'error');
   } finally {
@@ -1686,7 +1766,7 @@ async function loadLogs() {
 
 async function loadBackups() {
   try {
-    const out = await exec(buildFail2banListBackupsCommand(useSudo.value, sudoPass.value));
+    const out = await exec(buildFail2banListBackupsCommand(effSudo.value));
     backups.value = parseFail2banBackupList(out);
   } catch (err: any) {
     showFeedback(`Gagal memuat daftar backup: ${err?.message || err}`, 'error');
@@ -1696,7 +1776,10 @@ async function loadBackups() {
 async function createBackup() {
   isActionBusy.value = true;
   try {
-    await exec(buildFail2banCreateBackupCommand(useSudo.value, sudoPass.value));
+    const out = await exec(buildFail2banCreateBackupCommand(effSudo.value));
+    if (!out.includes('BACKUP_CREATED:')) {
+      throw new Error(out.trim() || 'Backup tidak terkonfirmasi.');
+    }
     showFeedback('Backup konfigurasi Fail2ban berhasil dibuat.');
     await loadBackups();
   } catch (err: any) {
@@ -1716,10 +1799,17 @@ async function restoreBackup(filename: string) {
   if (!ok) return;
   isActionBusy.value = true;
   try {
-    const out = await exec(buildFail2banRestoreBackupCommand(filename, useSudo.value, sudoPass.value));
+    const out = await exec(buildFail2banRestoreBackupCommand(filename, effSudo.value));
     if (out.includes('ARCHIVE_INVALID')) {
-      showFeedback(`Arsip backup ditolak karena path tidak aman: ${out}`, 'error');
+      showFeedback(`Arsip backup ditolak karena tidak aman/rusak: ${out}`, 'error');
       return;
+    }
+    if (out.includes('CONFIG_TEST_FAILED')) {
+      showFeedback(`Konfigurasi backup invalid (otomatis rollback): ${out.replace('CONFIG_TEST_FAILED', '').trim().slice(0, 220)}`, 'error');
+      return;
+    }
+    if (!out.includes('BACKUP_RESTORED_OK')) {
+      throw new Error(out.trim() || 'Restore tidak terkonfirmasi.');
     }
     showFeedback('Backup berhasil di-restore dan Fail2ban di-reload.');
     await refreshStatus(true);
@@ -1741,7 +1831,10 @@ async function deleteBackup(filename: string) {
   if (!ok) return;
   isActionBusy.value = true;
   try {
-    await exec(buildFail2banDeleteBackupCommand(filename, useSudo.value, sudoPass.value));
+    const out = await exec(buildFail2banDeleteBackupCommand(filename, effSudo.value));
+    if (!out.includes('BACKUP_DELETED_OK')) {
+      throw new Error(out.trim() || 'Penghapusan backup tidak terkonfirmasi.');
+    }
     showFeedback('Arsip backup berhasil dihapus.');
     await loadBackups();
   } catch (err: any) {
@@ -1765,7 +1858,7 @@ function setupTimer() {
   }
 }
 
-watch(autoRefreshSec, setupTimer);
+watch([autoRefreshSec, () => props.isOpen], setupTimer);
 
 function handleKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape') return;

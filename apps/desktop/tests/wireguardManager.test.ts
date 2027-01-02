@@ -31,6 +31,7 @@ import {
   parseBackupBase64,
   buildDeleteBackupCommand,
   buildRestoreBackupCommand,
+  buildRestoreFromFileCommand,
   buildRestoreFromBase64Command,
   buildHealthCheckCommand,
   parseHealthCheckOutput,
@@ -445,7 +446,7 @@ test('piped commands do not break pipes when sudo password is provided', () => {
   const validPubKey = 'A'.repeat(43) + '=';
   const parts = buildSudoParts(true, 'secret');
   assert.equal(parts.sudo, 'sudo ');
-  assert.match(parts.auth, /sudo -S -v/);
+  assert.match(parts.auth, /sudo -S -p '' -v/);
 
   const addCmd = buildAddPeerCommand({ name: 'hari', clientIp: '10.7.0.2/32' }, true, 'secret');
   assert.match(addCmd, /\| sudo tee -a \/etc\/wireguard\/wg0\.conf/);
@@ -866,7 +867,7 @@ PrivateKey = SRVPRIV
     applySysctl: true,
     applyMssClamping: true,
   }, true, 'secret');
-  assert.match(optScript, /cat << 'SYSCTL_EOF' \| sudo tee \/etc\/sysctl\.d\/99-wireguard\.conf/);
+  assert.match(optScript, /sudo touch \/etc\/sysctl\.d\/99-wireguard\.conf/);
   assert.match(optScript, /net\.ipv6\.conf\.all\.forwarding=1/);
   assert.match(optScript, /iptables -t mangle -C FORWARD -i wg1/);
   assert.match(optScript, /ip6tables -t mangle -C FORWARD -o wg1/);
@@ -1042,4 +1043,92 @@ FIREWALL_PORT=ufw_open
   assert.equal(parseTransferBytes(undefined), 0);
   assert.equal(formatBytes(0), '0 B');
   assert.equal(formatBytes(2048), '2.00 KiB');
+});
+
+test('regression guards: awk escapes, tar link blocking, POSIX health check, delete/update safety, and client mode', () => {
+  const pkA = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+  const pkB = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=';
+
+  // No raw CR/TAB bytes emitted inside awk scripts
+  const scripts = [
+    buildOptimizeWireguardNetworkScript({ interfaceName: 'wg0', mtu: 1380, isolateClients: true }, false),
+    buildDeletePeerCommand(pkA, 'alice', false, undefined, 'wg0'),
+    buildTogglePeerEnabledCommand(pkA, false, false, undefined, 'wg0'),
+    buildTogglePeerEnabledCommand(pkA, true, false, undefined, 'wg0'),
+    buildUpdatePeerCommand({ interfaceName: 'wg0', publicKey: pkB, name: 'bob-new', allowedIps: '10.99.0.3/32' }, false),
+    buildRotatePeerKeyCommand({ interfaceName: 'wg0', publicKey: pkA, name: 'alice', allowedIps: '10.99.0.2/32' }, false),
+  ];
+  for (const s of scripts) {
+    assert.equal(s.includes('\r'), false, 'Emitted script must not contain raw CR byte');
+    assert.equal(s.includes('\t'), false, 'Emitted script must not contain raw TAB byte');
+  }
+
+  // Restore commands block symlinks/hardlinks/device nodes/FIFOs and validate temp path
+  assert.match(buildRestoreBackupCommand('wg-backup-20270101.tar.gz', false, undefined, 'wg0'), /tar -tvzf.*grep -Eq '\^\[lhcbps\]'/);
+  assert.match(buildRestoreFromBase64Command('H4sIAA==', false, undefined, 'wg0'), /tar -tvzf.*grep -Eq '\^\[lhcbps\]'/);
+  const fileRestore = buildRestoreFromFileCommand('/tmp/boba-wg-restore-12345.tar.gz', false, undefined, 'wg0');
+  assert.match(fileRestore, /tar -tvzf.*grep -Eq '\^\[lhcbps\]'/);
+  assert.throws(() => buildRestoreFromFileCommand('/etc/passwd', false));
+
+  // Delete peer named like interface must not blindly rm /etc/wireguard/wg0.conf
+  const delWg0 = buildDeletePeerCommand(pkA, 'wg0', false, undefined, 'wg0');
+  assert.match(delWg0, /ListenPort/);
+  assert.doesNotMatch(delWg0, /rm -f "\/root\/wg0\.conf" "\/etc\/wireguard\/clients\/wg0\.conf" "\/etc\/wireguard\/wg0\.conf"/);
+
+  // Health check uses POSIX-safe regexes (no GNU \b)
+  const hc = buildHealthCheckCommand(false, undefined, 'wg0', 51820, true);
+  assert.equal(hc.includes('\\b'), false, 'Health check must not contain GNU-only \\b');
+  assert.match(hc, /TCPMSS_RULE_V6=/);
+  assert.match(hc, /netstat -uln/);
+
+  // Install script handles point-to-point routes (`default dev ppp0 scope link`)
+  const inst = buildInstallWireguardScript({
+    interfaceName: 'wg0',
+    serverAddress: '10.8.0.1/24',
+    listenPort: 51820,
+    publicIpOrDomain: '1.2.3.4',
+    dns: '1.1.1.1',
+  }, false);
+  assert.match(inst, /\$i=="dev"/);
+  assert.match(inst, /99-wireguard\.conf/);
+
+  // Update peer uses next_comments so renaming peer #2 won't orphan ### Client: bob on peer #1
+  const upd = buildUpdatePeerCommand({ interfaceName: 'wg0', publicKey: pkB, name: 'bob-renamed', allowedIps: '10.99.0.3/32' }, false);
+  assert.match(upd, /next_comments/);
+
+  // parseWireguardStatus: ignore [Interface] comment, don't bleed bob's name into unnamed peer #1
+  const parsed = parseWireguardStatus(`
+HAS_CONFIG=1
+---WG_CONF_START---
+[Interface]
+# Auto generated server
+Address = 10.99.0.1/24
+ListenPort = 51820
+[Peer]
+PublicKey = ${pkA}
+AllowedIPs = 10.99.0.2/32
+### Client: bob
+[Peer]
+PublicKey = ${pkB}
+AllowedIPs = 10.99.0.3/32
+---WG_CHECK_END---
+  `);
+  assert.equal(parsed.peers.length, 2);
+  assert.equal(parsed.peers[0]?.name.startsWith('User-1'), true);
+  assert.equal(parsed.peers[1]?.name, 'bob');
+
+  // Client-mode stopped config without ListenPort reports listenPort = 0
+  const clientParsed = parseWireguardStatus(`
+HAS_CONFIG=1
+---WG_CONF_START---
+[Interface]
+Address = 10.7.0.4/24
+[Peer]
+PublicKey = ${pkA}
+Endpoint = 198.51.100.10:51820
+AllowedIPs = 10.7.0.0/24
+---WG_CHECK_END---
+  `);
+  assert.equal(clientParsed.mode, 'client');
+  assert.equal(clientParsed.listenPort, 0);
 });
