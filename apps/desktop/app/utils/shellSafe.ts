@@ -219,3 +219,55 @@ export function isValidSystemdUnitSafe(value: string): boolean {
   if (!v || v.startsWith('-') || v.includes('\\') || v.length > 256) return false;
   return /^[a-zA-Z0-9_@.\-:]+$/.test(v);
 }
+
+/**
+ * Validates a domain name (FQDN). Optionally allows leading wildcard (`*.example.com`)
+ * or single-label `localhost`. Rejects shell metacharacters, leading dashes, and `..`.
+ */
+export function isValidDomainName(
+  value: string,
+  options?: { allowWildcard?: boolean; allowLocalhost?: boolean },
+): boolean {
+  const v = value.trim().toLowerCase();
+  if (!v || v.length > 253 || v.startsWith('-') || v.endsWith('.')) return false;
+  if (/[\s'"`;|&<>(){}$\\!\r\n/]/.test(v) || v.includes('..')) return false;
+
+  if (options?.allowLocalhost && v === 'localhost') return true;
+
+  let target = v;
+  if (v.startsWith('*.')) {
+    if (!options?.allowWildcard) return false;
+    target = v.slice(2);
+    if (!target.includes('.')) return false;
+  } else if (v.includes('*')) {
+    return false;
+  }
+
+  const labels = target.split('.');
+  if (labels.length < 2) return false;
+  return labels.every(
+    (label) => label.length >= 1 && label.length <= 63 && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label),
+  );
+}
+
+/**
+ * Validates a basename for Nginx site config files (`sites-available` / `conf.d`).
+ */
+export function isValidNginxSiteName(value: string): boolean {
+  const v = value.trim();
+  if (!v || v.length > 128 || v.startsWith('-') || v.startsWith('.')) return false;
+  if (v.includes('..') || v.includes('/') || v.includes('\\')) return false;
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(v);
+}
+
+/**
+ * Validates an absolute POSIX path without `..` traversal or shell metacharacters.
+ */
+export function isValidRemoteAbsPath(value: string): boolean {
+  const v = value.trim();
+  if (!v || v.length > 512 || !v.startsWith('/')) return false;
+  if (/[\r\n\0\s'"`;|&<>(){}$\\]/.test(v)) return false;
+  const segments = v.split('/');
+  if (segments.some((s) => s === '..')) return false;
+  return /^\/[a-zA-Z0-9._\/@:+=-]*$/.test(v);
+}

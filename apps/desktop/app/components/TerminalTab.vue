@@ -188,6 +188,13 @@
               <Icon icon="lucide:network" class="w-3.5 h-3.5 text-cyan-400" />
               <span>Network & SSL Inspector</span>
             </button>
+            <button
+              @click="isReverseProxyModalOpen = true; activeToolMenu = null"
+              class="w-full px-3 py-1.5 hover:bg-[#1e2436] flex items-center space-x-2.5 text-cyan-300 text-left cursor-pointer"
+            >
+              <Icon icon="lucide:globe-lock" class="w-3.5 h-3.5 text-cyan-400" />
+              <span>Reverse Proxy &amp; SSL</span>
+            </button>
           </div>
         </div>
 
@@ -550,6 +557,17 @@
         </div>
       </button>
 
+      <!-- Open Reverse Proxy & SSL Context Menu -->
+      <button
+        @click="closeContextMenu(); isReverseProxyModalOpen = true"
+        class="w-full flex items-center justify-between px-2.5 py-1.5 rounded hover:bg-cyan-600 hover:text-white transition"
+      >
+        <div class="flex items-center space-x-2">
+          <span class="text-xs">🔒</span>
+          <span>Reverse Proxy &amp; SSL</span>
+        </div>
+      </button>
+
       <!-- Open Fail2ban Manager Context Menu -->
       <button
         @click="closeContextMenu(); isFail2banModalOpen = true"
@@ -805,6 +823,17 @@
         :sessionId="tab.id"
         :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
         @close="isNetworkModalOpen = false"
+        @open-reverse-proxy="isNetworkModalOpen = false; isReverseProxyModalOpen = true"
+      />
+
+      <!-- Reverse Proxy & SSL Manager Modal -->
+      <ReverseProxyModal
+        v-if="isReverseProxyModalOpen"
+        :isOpen="isReverseProxyModalOpen"
+        :sessionId="tab.id"
+        :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
+        :initialUseSudo="tab.sessionConfig.username !== 'root'"
+        @close="isReverseProxyModalOpen = false"
       />
 
       <!-- Fail2ban Manager Modal -->
@@ -860,6 +889,7 @@ import CronManagerModal from './CronManagerModal.vue';
 import FirewallPortsModal from './FirewallPortsModal.vue';
 import Fail2banManagerModal from './Fail2banManagerModal.vue';
 import NetworkSslModal from './NetworkSslModal.vue';
+import ReverseProxyModal from './ReverseProxyModal.vue';
 import SecurityAuditorModal from './SecurityAuditorModal.vue';
 import ServerInstallerModal from './ServerInstallerModal.vue';
 
@@ -908,6 +938,9 @@ const isFail2banModalOpen = ref(false);
 // Network & SSL Inspector State
 const isNetworkModalOpen = ref(false);
 
+// Reverse Proxy & SSL Manager State
+const isReverseProxyModalOpen = ref(false);
+
 // Security & Hardening Auditor State
 const isSecurityModalOpen = ref(false);
 
@@ -927,6 +960,7 @@ const isAnyModalOpen = computed(() =>
   isFirewallModalOpen.value ||
   isFail2banModalOpen.value ||
   isNetworkModalOpen.value ||
+  isReverseProxyModalOpen.value ||
   isSecurityModalOpen.value ||
   isInstallerModalOpen.value
 );

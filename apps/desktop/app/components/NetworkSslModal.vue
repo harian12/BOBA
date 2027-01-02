@@ -194,6 +194,14 @@
                     <span>Auto-Scan Server</span>
                   </button>
                   <button
+                    @click="emit('open-reverse-proxy')"
+                    class="px-3 py-2 bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-700/50 text-cyan-300 hover:text-cyan-100 rounded-lg text-xs transition flex items-center space-x-1.5 cursor-pointer"
+                    title="Kelola virtual host Nginx/Caddy dan terbitkan SSL Certbot"
+                  >
+                    <Icon icon="lucide:globe-lock" class="w-4 h-4" />
+                    <span>Kelola Vhost</span>
+                  </button>
+                  <button
                     @click="refreshAllSsl"
                     :disabled="isSslScanning || sslItems.length === 0"
                     class="p-2 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded-lg transition disabled:opacity-50 cursor-pointer"
@@ -730,6 +738,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'open-reverse-proxy'): void;
 }>();
 
 const dialogStore = useDialogStore();
