@@ -366,21 +366,23 @@ export function buildSafeAiEnvLintPrompt(remotePath: string, issues: EnvLintIssu
   return `Berikan saran perbaikan konfigurasi untuk file ${remotePath} berdasarkan hasil audit statis berikut (nilai rahasia sengaja tidak dikirim):\n\n${lines.join('\n')}`;
 }
 
+export const DEFAULT_ENV_SCAN_ROOTS = ['/var/www', '/srv', '/opt', '/app', '/root', '/home'];
+
 export function buildDetectEnvFilesCommand(knownPaths: string[] = [], useSudo = false): string {
   const s = useSudo ? 'sudo -n ' : '';
   const searchRoots = Array.from(
-    new Set(['/var/www', '/srv', '/opt', ...knownPaths.filter((p) => isValidRemoteAbsPath(p))]),
+    new Set([...DEFAULT_ENV_SCAN_ROOTS, ...knownPaths.filter((p) => isValidRemoteAbsPath(p))]),
   );
   const quoted = searchRoots.map((p) => shellQuote(p)).join(' ');
   return [
     'export LC_ALL=C',
     `for _r in ${quoted}; do`,
     `  if ${s}test -d "$_r" 2>/dev/null; then`,
-    `    ${s}find "$_r" -maxdepth 3 -type f \\( -name '.env' -o -name '.env.local' -o -name '.env.production' -o -name '.env.staging' \\) 2>/dev/null`,
+    `    ${s}find "$_r" -maxdepth 4 \\( -name node_modules -o -name .git -o -name .cache -o -name .npm -o -name .bun -o -name .cargo -o -name .venv -o -name vendor -o -name .nuxt -o -name .output -o -name dist \\) -prune -o -type f \\( -name '.env' -o -name '.env.*' \\) ! -name '*.example' ! -name '*.sample' ! -name '*.dist' ! -name '*.template' ! -name '*.boba.bak*' -print 2>/dev/null`,
     `  elif ${s}test -f "$_r" 2>/dev/null; then`,
     `    echo "$_r"`,
     `  fi`,
-    'done | sort -u | head -n 80',
+    'done | sort -u | head -n 120',
   ].join('\n');
 }
 
@@ -400,6 +402,10 @@ export function buildReadEnvPairCommand(
     'set -u',
     'command -v base64 >/dev/null 2>&1 || { echo "BASE64_MISSING"; exit 1; }',
     `echo "---NONCE:${nonce}---"`,
+    `if ${s}test -d ${qEnv}; then`,
+    '  echo "ENV_IS_DIR=1"',
+    '  exit 0',
+    'fi',
     `if ${s}test -f ${qEnv}; then`,
     `  _sz="$(${s}wc -c ${qEnv} | awk '{print $1}')"`,
     `  echo "ENV_EXISTS=1"`,
@@ -409,9 +415,14 @@ export function buildReadEnvPairCommand(
     'else',
     '  echo "ENV_EXISTS=0"',
     'fi',
-    `if ${s}test -f ${qEx}; then`,
-    `  _esz="$(${s}wc -c ${qEx} | awk '{print $1}')"`,
-    `  if [ "$_esz" -le ${MAX_ENV_FILE_BYTES} ]; then echo "---EX_B64_${nonce}---"; ${s}base64 ${qEx} | tr -d '\\r\\n'; echo ""; echo "---EX_END_${nonce}---"; fi`,
+    `_ex=${qEx}`,
+    `if ! ${s}test -f "$_ex"; then`,
+    `  _dir_ex="$(dirname ${qEnv})/.env.example"`,
+    `  if ${s}test -f "$_dir_ex"; then _ex="$_dir_ex"; fi`,
+    'fi',
+    `if ${s}test -f "$_ex"; then`,
+    `  _esz="$(${s}wc -c "$_ex" | awk '{print $1}')"`,
+    `  if [ "$_esz" -le ${MAX_ENV_FILE_BYTES} ]; then echo "---EX_B64_${nonce}---"; ${s}base64 "$_ex" | tr -d '\\r\\n'; echo ""; echo "---EX_END_${nonce}---"; fi`,
     'fi',
   ].join('\n');
 }
@@ -429,12 +440,14 @@ function decodeBase64Utf8(b64: string): string {
 }
 
 export function parseReadEnvPairOutput(raw: string): {
+  isDir: boolean;
   exists: boolean;
   truncated: boolean;
   mode: string;
   content: string;
   exampleContent: string;
 } {
+  const isDir = /^ENV_IS_DIR=1$/m.test(raw);
   const exists = /^ENV_EXISTS=1$/m.test(raw);
   const truncated = /^ENV_TRUNC=1$/m.test(raw);
   const mode = raw.match(/^ENV_MODE=([0-7]{3,4})$/m)?.[1] || '600';
@@ -450,11 +463,12 @@ export function parseReadEnvPairOutput(raw: string): {
     return decodeBase64Utf8(raw.slice(s + startTok.length, e));
   };
   return {
-    exists,
-    truncated,
+    isDir,
+    exists: !isDir && exists,
+    truncated: !isDir && truncated,
     mode,
-    content: exists && !truncated ? grab('ENV') : '',
-    exampleContent: grab('EX'),
+    content: !isDir && exists && !truncated ? grab('ENV') : '',
+    exampleContent: !isDir ? grab('EX') : '',
   };
 }
 

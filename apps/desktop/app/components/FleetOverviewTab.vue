@@ -26,6 +26,19 @@
         </select>
 
         <button
+          @click="isGuideOpen = !isGuideOpen"
+          :class="[
+            'h-8 px-2.5 border rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer',
+            isGuideOpen
+              ? 'bg-cyan-600/20 border-cyan-500/60 text-cyan-200'
+              : 'bg-[#1a2234] hover:bg-[#24304a] border-[#2f3c5c] text-slate-300'
+          ]"
+        >
+          <Icon icon="lucide:book-open" class="w-3.5 h-3.5" />
+          <span class="hidden sm:inline">Panduan</span>
+        </button>
+
+        <button
           @click="isBroadcastOpen = true"
           class="h-8 px-3 rounded-lg bg-[#1a2234] hover:bg-[#24304a] border border-[#2f3c5c] text-cyan-300 text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer"
         >
@@ -70,6 +83,37 @@
         </button>
       </div>
     </header>
+
+    <!-- Beginner Guide Panel -->
+    <div
+      v-if="isGuideOpen"
+      class="bg-[#0e1320] border-b border-cyan-800/40 px-4 py-3 text-[11px] text-slate-300 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 shrink-0"
+    >
+      <div class="bg-[#12192b] border border-[#22304c] rounded-lg p-2.5 space-y-1">
+        <div class="font-semibold text-white">1. Cara Pakai (Langkah Cepat)</div>
+        <p class="text-slate-400 leading-relaxed">
+          Klik <strong>Pindai Semua</strong> untuk mengecek status online, CPU, RAM, Disk, Load, dan masa berlaku SSL seluruh server Vault sekaligus (memakai ulang tab SSH aktif agar tidak membuka koneksi dobel).
+        </p>
+      </div>
+      <div class="bg-[#12192b] border border-[#22304c] rounded-lg p-2.5 space-y-1">
+        <div class="font-semibold text-cyan-300">2. Filter &amp; Tampilan</div>
+        <p class="text-slate-400 leading-relaxed">
+          Gunakan kolom pencarian, filter folder, chip status (<strong>Online</strong>, <strong>Offline</strong>, <strong>Perlu Perhatian</strong>), serta tombol Grid/Tabel. Aktifkan <strong>Auto: 30d/60d</strong> bila ingin scan berkala otomatis.
+        </p>
+      </div>
+      <div class="bg-[#12192b] border border-[#22304c] rounded-lg p-2.5 space-y-1">
+        <div class="font-semibold text-emerald-300">3. Broadcast Command</div>
+        <p class="text-slate-400 leading-relaxed">
+          Centang kotak pada kartu atau baris server yang ingin dituju, lalu klik <strong>Broadcast (N)</strong> untuk menjalankan satu perintah non-interaktif ke banyak server secara paralel.
+        </p>
+      </div>
+      <div class="bg-[#12192b] border border-[#22304c] rounded-lg p-2.5 space-y-1">
+        <div class="font-semibold text-amber-300">4. ProxyJump &amp; Alert</div>
+        <p class="text-slate-400 leading-relaxed">
+          Server berlabel <code class="font-mono text-cyan-300">JUMP</code> otomatis terhubung lewat bastion yang dipilih di form Edit Sesi SSH. Klik <strong>Alert</strong> untuk mengatur notifikasi Telegram, Discord, atau Slack.
+        </p>
+      </div>
+    </div>
 
     <!-- Summary KPI Strip -->
     <div class="px-4 py-3 border-b border-[#1c2233] bg-[#0c1018] grid grid-cols-2 md:grid-cols-5 gap-2.5 shrink-0">
@@ -362,6 +406,7 @@ const folderFilter = ref('__all__');
 const statusFilter = ref<'all' | 'online' | 'offline' | 'attention'>('all');
 const viewMode = ref<'grid' | 'table'>('grid');
 const autoScanSec = ref(0);
+const isGuideOpen = ref(false);
 const isScanning = ref(false);
 const isBroadcastOpen = ref(false);
 const isAlertModalOpen = ref(false);

@@ -209,8 +209,11 @@
           <span>Memindai log keamanan server...</span>
         </div>
 
-        <div v-else-if="!analysis" class="h-full flex items-center justify-center text-slate-500 text-xs">
-          Klik tombol Pindai untuk menganalisis log keamanan.
+        <div v-else-if="!analysis" class="h-full flex flex-col items-center justify-center text-slate-400 text-xs text-center space-y-2 p-6">
+          <div class="font-semibold text-slate-200">Belum Ada Hasil Pemindaian Log</div>
+          <p class="max-w-md text-[11px] text-slate-500 leading-relaxed">
+            Pilih rentang waktu di atas lalu klik <strong class="text-rose-300">Pindai</strong> untuk menganalisis percobaan brute-force SSH, web probe (<code class="font-mono">/.env</code>, <code class="font-mono">/wp-login.php</code>), blokir UFW, dan kernel OOM. Aktifkan <strong>sudo</strong> bila akun SSH bukan root.
+          </p>
         </div>
 
         <!-- Tab 1: Top Attackers -->

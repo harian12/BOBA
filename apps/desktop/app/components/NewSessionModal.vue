@@ -231,7 +231,7 @@
                 {{ jumpChainPreviewText }}
               </p>
               <p v-else class="text-[10px] text-slate-500">
-                Gunakan jika server berada di jaringan privat (mis. di belakang VPN WireGuard atau bastion). Maksimal 3 hop, host key diverifikasi di setiap hop.
+                Gunakan jika server berada di jaringan privat (mis. di belakang VPN WireGuard atau bastion). Contoh: pilih server publik sebagai Jump Host agar BOBA otomatis menembus ke server privat (maksimal 3 hop, host key diverifikasi di setiap hop).
               </p>
             </div>
           </div>

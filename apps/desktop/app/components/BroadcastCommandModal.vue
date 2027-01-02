@@ -53,22 +53,28 @@
         <!-- Beginner Guide Panel -->
         <div
           v-if="isGuideOpen"
-          class="bg-[#0e1320] border-b border-cyan-800/40 px-4 py-3 text-[11px] text-slate-300 grid grid-cols-1 md:grid-cols-3 gap-3 shrink-0"
+          class="bg-[#0e1320] border-b border-cyan-800/40 px-4 py-3 text-[11px] text-slate-300 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 shrink-0"
         >
           <div class="bg-[#12192b] border border-[#22304c] rounded-lg p-2.5 space-y-1">
-            <div class="font-semibold text-cyan-300">1. Selalu Pakai Flag Non-Interaktif</div>
+            <div class="font-semibold text-white">1. Cara Pakai (Langkah Cepat)</div>
+            <p class="text-slate-400 leading-relaxed">
+              Pilih server di panel kiri (atau pakai filter <strong>Tab Aktif</strong> / <strong>Online</strong>), ketik perintah atau sisipkan dari Snippet Vault, lalu jalankan dan periksa output serta status exit tiap host.
+            </p>
+          </div>
+          <div class="bg-[#12192b] border border-[#22304c] rounded-lg p-2.5 space-y-1">
+            <div class="font-semibold text-cyan-300">2. Selalu Pakai Flag Non-Interaktif</div>
             <p class="text-slate-400 leading-relaxed">
               Broadcast memakai channel <code class="font-mono text-slate-200">exec</code> terisolasi (bukan PTY interaktif). Tambahkan flag seperti <code class="font-mono text-amber-300">-y</code> atau <code class="font-mono text-amber-300">DEBIAN_FRONTEND=noninteractive</code> agar perintah tidak menggantung menunggu konfirmasi.
             </p>
           </div>
           <div class="bg-[#12192b] border border-[#22304c] rounded-lg p-2.5 space-y-1">
-            <div class="font-semibold text-amber-300">2. Sudo Aman Lewat Stdin</div>
+            <div class="font-semibold text-amber-300">3. Sudo Aman Lewat Stdin</div>
             <p class="text-slate-400 leading-relaxed">
               Jika mengaktifkan mode sudo, password hanya dikirim lewat stdin (<code class="font-mono text-slate-200">sudo -S -p ''</code>), tidak disimpan di disk/log, dan otomatis dihapus saat modal ditutup.
             </p>
           </div>
           <div class="bg-[#12192b] border border-[#22304c] rounded-lg p-2.5 space-y-1">
-            <div class="font-semibold text-rose-300">3. Proteksi Perintah Berisiko</div>
+            <div class="font-semibold text-rose-300">4. Proteksi Perintah Berisiko</div>
             <p class="text-slate-400 leading-relaxed">
               Perintah berbahaya (<code class="font-mono text-rose-200">rm -rf</code>, <code class="font-mono text-rose-200">reboot</code>, <code class="font-mono text-rose-200">ufw disable</code>, dll.) akan meminta ketik kata <code class="font-mono text-white">JALANKAN</code> sebelum dieksekusi ke banyak server.
             </p>

@@ -68,9 +68,18 @@
         <!-- Left: Detected Files & Vault Snapshots -->
         <aside class="w-full md:w-72 border-b md:border-b-0 md:border-r border-[#262c3d] bg-[#0e1119] flex flex-col min-h-[160px] shrink-0">
           <div class="p-3 border-b border-[#1f2638] space-y-2">
+            <label class="block text-[10px] uppercase tracking-wider text-slate-400">Path File .env atau Folder Proyek</label>
             <div class="flex gap-1.5">
-              <input v-model="remotePathInput" placeholder="/var/www/app/.env" class="flex-1 bg-[#151a27] border border-[#2a334a] rounded-lg px-2 py-1 text-[11px] font-mono text-slate-100" />
-              <button @click="loadRemoteEnv(remotePathInput)" :disabled="isLoading" class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold cursor-pointer">Baca</button>
+              <input
+                v-model="remotePathInput"
+                placeholder="/var/www/app/.env"
+                @keyup.enter="loadRemoteEnv(remotePathInput)"
+                title="Ketik path lengkap file .env lalu klik Baca, atau ketik folder proyek lalu klik Scan"
+                class="flex-1 bg-[#151a27] border border-[#2a334a] rounded-lg px-2 py-1 text-[11px] font-mono text-slate-100"
+              />
+              <button @click="loadRemoteEnv(remotePathInput)" :disabled="isLoading" class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer">
+                {{ isLoading ? '...' : 'Baca' }}
+              </button>
             </div>
             <div class="flex items-center justify-between gap-2">
               <select v-model="environment" class="flex-1 bg-[#151a27] border border-[#2a334a] rounded px-2 py-1 text-[11px] text-slate-200">
@@ -79,21 +88,39 @@
                 <option value="development">Environment: development</option>
                 <option value="other">Environment: other</option>
               </select>
-              <button @click="detectEnvFiles" :disabled="isDetecting" class="px-2 py-1 rounded bg-[#182135] hover:bg-[#22304c] text-[10px] text-cyan-300 cursor-pointer">Scan</button>
+              <button @click="detectEnvFiles()" :disabled="isDetecting" class="px-2 py-1 rounded bg-[#182135] hover:bg-[#22304c] disabled:opacity-50 text-[10px] text-cyan-300 cursor-pointer">
+                {{ isDetecting ? 'Scan...' : 'Scan' }}
+              </button>
             </div>
           </div>
 
           <div class="flex-1 overflow-y-auto p-2 space-y-3">
             <div>
-              <div class="text-[10px] uppercase tracking-wider text-slate-400 px-2 mb-1">File Terdeteksi di Server</div>
-              <button
-                v-for="p in detectedPaths"
-                :key="p"
-                @click="loadRemoteEnv(p)"
-                class="w-full text-left px-2 py-1.5 rounded text-[11px] font-mono truncate hover:bg-[#182032] cursor-pointer"
-                :class="activePath === p ? 'bg-teal-950/50 text-teal-200 border border-teal-800/50' : 'text-slate-300'"
-              >{{ p }}</button>
-              <div v-if="detectedPaths.length === 0" class="text-[11px] text-slate-500 px-2">Klik Scan atau ketik path di atas.</div>
+              <div class="text-[10px] uppercase tracking-wider text-slate-400 px-2 mb-1">
+                File Terdeteksi di Server ({{ detectedPaths.length }})
+              </div>
+              <div v-if="isDetecting" class="flex items-center gap-2 text-[11px] text-cyan-300 px-2 py-2">
+                <Icon icon="lucide:loader-2" class="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>Memindai file .env...</span>
+              </div>
+              <template v-else-if="detectedPaths.length > 0">
+                <button
+                  v-for="p in detectedPaths"
+                  :key="p"
+                  @click="loadRemoteEnv(p)"
+                  class="w-full text-left px-2 py-1.5 rounded text-[11px] font-mono truncate hover:bg-[#182032] cursor-pointer"
+                  :class="activePath === p ? 'bg-teal-950/50 text-teal-200 border border-teal-800/50' : 'text-slate-300'"
+                >{{ p }}</button>
+              </template>
+              <div v-else-if="scanError" class="text-[11px] text-rose-300 bg-rose-950/30 border border-rose-800/40 rounded-lg px-2.5 py-2 leading-relaxed">
+                Gagal memindai: {{ scanError }}
+              </div>
+              <div v-else-if="hasScanned" class="text-[11px] text-slate-400 bg-[#121725] border border-[#1f293f] rounded-lg px-2.5 py-2 leading-relaxed space-y-1">
+                <div class="font-medium text-slate-300">Belum ada file .env ditemukan.</div>
+                <div>Area scan: <span class="font-mono text-[10px] text-slate-300">{{ lastScanSummary }}</span> (kedalaman 4).</div>
+                <div>Ketik folder proyek di kotak atas lalu klik <strong class="text-cyan-300">Scan</strong>, atau ketik path lengkap file (mis. <code class="font-mono text-slate-200">/path/app/.env</code>) lalu klik <strong class="text-teal-300">Baca</strong>.</div>
+              </div>
+              <div v-else class="text-[11px] text-slate-500 px-2 leading-relaxed">Klik Scan atau ketik path file/folder di atas.</div>
             </div>
 
             <div class="border-t border-[#1e2638] pt-2">
@@ -137,42 +164,67 @@
 
           <!-- Diff Tab -->
           <div v-if="activeTab === 'diff'" class="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
-            <div class="flex flex-wrap items-center gap-2">
-              <select v-model="compareSource" class="bg-[#151a27] border border-[#2a334a] rounded-lg px-2 py-1 text-slate-200">
-                <option value="example">Bandingkan vs .env.example (Server)</option>
-                <option v-for="sn in sessionSnapshots" :key="'cmp_' + sn.id" :value="`snap:${sn.id}`">
-                  Snapshot: {{ sn.label }}
-                </option>
-              </select>
-              <label class="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
-                <input type="checkbox" v-model="diffChangedOnly" class="rounded" />
-                <span>Hanya berbeda</span>
-              </label>
+            <div v-if="!activePath" class="border border-dashed border-[#26324b] bg-[#0f1420] rounded-xl p-6 max-w-2xl mx-auto my-6 space-y-4">
+              <div class="flex items-start gap-3">
+                <div class="w-9 h-9 rounded-lg bg-teal-950/70 border border-teal-700/50 text-teal-300 flex items-center justify-center shrink-0">
+                  <Icon icon="lucide:file-search" class="w-5 h-5" />
+                </div>
+                <div class="space-y-1">
+                  <h3 class="text-sm font-bold text-slate-100">Belum Ada File .env yang Dimuat</h3>
+                  <p class="text-[11px] text-slate-400 leading-relaxed">
+                    Fitur ini dipakai untuk membandingkan perbedaan konfigurasi <code class="font-mono text-slate-200">.env</code>, mengaudit kesalahan umum lewat linter, menyimpan snapshot terenkripsi di Vault, dan mengedit file secara aman.
+                  </p>
+                </div>
+              </div>
+              <ol class="list-decimal pl-5 space-y-1.5 text-[11px] text-slate-300 leading-relaxed">
+                <li>Pilih file dari daftar hasil <strong>Scan</strong> di panel kiri, atau ketik path lengkap (contoh: <code class="font-mono text-teal-300">/var/www/app/.env</code>) lalu klik <strong>Baca</strong>.</li>
+                <li>Jika file berada di luar <code class="font-mono text-slate-200">/var/www, /srv, /opt, /app, /root, /home</code>, ketik folder proyeknya di kotak kiri atas lalu klik <strong>Scan</strong>.</li>
+                <li>Setelah terbuka, tab <strong>Diff</strong> membandingkan isi server dengan <code class="font-mono text-slate-200">.env.example</code> atau Snapshot Vault, sedangkan tab <strong>Linter</strong> &amp; <strong>Edit &amp; Push</strong> siap dipakai.</li>
+              </ol>
             </div>
 
-            <div class="overflow-x-auto border border-[#1e2638] rounded-xl">
-              <table class="w-full text-left font-mono text-[11px]">
-                <thead class="bg-[#121725] text-[10px] uppercase text-slate-400 border-b border-[#20293e]">
-                  <tr>
-                    <th class="px-3 py-2">Status</th>
-                    <th class="px-3 py-2">Key</th>
-                    <th class="px-3 py-2">Pembanding</th>
-                    <th class="px-3 py-2">Server Live</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-[#181f30]">
-                  <tr v-for="row in visibleDiffRows" :key="row.key" :class="diffRowBg(row.kind)">
-                    <td class="px-3 py-1.5 uppercase text-[10px]">{{ row.kind }}</td>
-                    <td class="px-3 py-1.5 text-slate-100">{{ row.key }}</td>
-                    <td class="px-3 py-1.5 text-slate-400">{{ formatDiffValue(row.leftValue, row.isSensitive) }}</td>
-                    <td class="px-3 py-1.5 text-slate-200">{{ formatDiffValue(row.rightValue, row.isSensitive) }}</td>
-                  </tr>
-                  <tr v-if="visibleDiffRows.length === 0">
-                    <td colspan="4" class="px-3 py-8 text-center text-slate-500 font-sans">Tidak ada perbedaan yang cocok dengan filter.</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+            <template v-else>
+              <div class="flex flex-wrap items-center gap-2">
+                <select v-model="compareSource" class="bg-[#151a27] border border-[#2a334a] rounded-lg px-2 py-1 text-slate-200">
+                  <option value="example">Bandingkan vs .env.example (Server)</option>
+                  <option v-for="sn in sessionSnapshots" :key="'cmp_' + sn.id" :value="`snap:${sn.id}`">
+                    Snapshot: {{ sn.label }}
+                  </option>
+                </select>
+                <label class="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                  <input type="checkbox" v-model="diffChangedOnly" class="rounded" />
+                  <span>Hanya berbeda</span>
+                </label>
+              </div>
+
+              <div v-if="compareSource === 'example' && !exampleContent" class="px-3 py-2 rounded-lg bg-[#12192a] border border-cyan-800/40 text-[11px] text-cyan-200">
+                File <code class="font-mono">.env.example</code> tidak ditemukan di folder yang sama dengan <code class="font-mono">{{ activePath }}</code>. Semua key di server ditampilkan sebagai <strong>added</strong>; Anda dapat menyimpan Snapshot Vault di tab <strong>Edit &amp; Push</strong> untuk pembanding berikutnya.
+              </div>
+
+              <div class="overflow-x-auto border border-[#1e2638] rounded-xl">
+                <table class="w-full text-left font-mono text-[11px]">
+                  <thead class="bg-[#121725] text-[10px] uppercase text-slate-400 border-b border-[#20293e]">
+                    <tr>
+                      <th class="px-3 py-2">Status</th>
+                      <th class="px-3 py-2">Key</th>
+                      <th class="px-3 py-2">Pembanding</th>
+                      <th class="px-3 py-2">Server Live</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[#181f30]">
+                    <tr v-for="row in visibleDiffRows" :key="row.key" :class="diffRowBg(row.kind)">
+                      <td class="px-3 py-1.5 uppercase text-[10px]">{{ row.kind }}</td>
+                      <td class="px-3 py-1.5 text-slate-100">{{ row.key }}</td>
+                      <td class="px-3 py-1.5 text-slate-400">{{ formatDiffValue(row.leftValue, row.isSensitive) }}</td>
+                      <td class="px-3 py-1.5 text-slate-200">{{ formatDiffValue(row.rightValue, row.isSensitive) }}</td>
+                    </tr>
+                    <tr v-if="visibleDiffRows.length === 0">
+                      <td colspan="4" class="px-3 py-8 text-center text-slate-500 font-sans">Tidak ada perbedaan yang cocok dengan filter.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </template>
           </div>
 
           <!-- Linter Tab -->
@@ -283,6 +335,7 @@ import {
   buildReadEnvPairCommand,
   parseReadEnvPairOutput,
   buildWriteEnvAtomicCommand,
+  DEFAULT_ENV_SCAN_ROOTS,
   sha256Hex,
   type EnvStage,
   type EnvSnapshotItem,
@@ -315,7 +368,12 @@ const activePath = ref('');
 const remoteMode = ref('600');
 const environment = ref<EnvStage>('production');
 const detectedPaths = ref<string[]>([]);
+const hasScanned = ref(false);
+const scanError = ref('');
+const lastScanRoots = ref<string[]>([...DEFAULT_ENV_SCAN_ROOTS]);
 const activeTab = ref<'diff' | 'lint' | 'edit'>('diff');
+
+const lastScanSummary = computed(() => lastScanRoots.value.join(', '));
 
 const remoteContent = ref('');
 const exampleContent = ref('');
@@ -427,15 +485,31 @@ async function execSudo(cmd: string) {
   );
 }
 
-async function detectEnvFiles() {
+async function detectEnvFiles(customRoot?: string) {
   isDetecting.value = true;
+  scanError.value = '';
+  const candidate = (customRoot ?? remotePathInput.value).trim();
+  const extraRoots: string[] = [];
+  if (candidate.startsWith('/')) {
+    extraRoots.push(candidate);
+    const baseName = candidate.split('/').pop() || '';
+    if (baseName.startsWith('.env')) {
+      const parent = candidate.slice(0, candidate.lastIndexOf('/')) || '/';
+      extraRoots.push(parent);
+    }
+  }
+  const uniqueRoots = Array.from(new Set([...DEFAULT_ENV_SCAN_ROOTS, ...extraRoots]));
+  lastScanRoots.value = uniqueRoots;
   try {
-    const out = await execSudo(buildDetectEnvFilesCommand([], useSudo.value && !sudoPass.value));
+    const out = await execSudo(buildDetectEnvFilesCommand(extraRoots, useSudo.value && !sudoPass.value));
     detectedPaths.value = out.split('\n').map((s) => s.trim()).filter(Boolean);
+    hasScanned.value = true;
     if (detectedPaths.value.length > 0 && !activePath.value) {
       remotePathInput.value = detectedPaths.value[0]!;
     }
   } catch (err: any) {
+    scanError.value = String(err);
+    hasScanned.value = true;
     dialogStore.showToast(`Gagal memindai file .env: ${err}`, 'error');
   } finally {
     isDetecting.value = false;
@@ -470,6 +544,11 @@ async function loadRemoteEnv(path: string) {
       throw new Error('Utilitas base64 tidak tersedia di server.');
     }
     const parsed = parseReadEnvPairOutput(out);
+    if (parsed.isDir) {
+      dialogStore.showToast(`"${clean}" adalah folder — memindai file .env di dalamnya...`, 'info');
+      void detectEnvFiles(clean);
+      return;
+    }
     activePath.value = clean;
     remotePathInput.value = clean;
     remoteMode.value = parsed.mode;

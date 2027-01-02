@@ -90,8 +90,11 @@
             <div class="text-[11px] text-slate-400">Job berjalan lewat cron server (24/7 meski laptop mati) dengan file secret mode 0600.</div>
             <button @click="openNewJob" class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer">+ Tambah Job Backup</button>
           </div>
-          <div v-if="!status || status.jobs.length === 0" class="text-center text-slate-500 py-12 border border-dashed border-[#232b3e] rounded-xl">
-            Belum ada job backup terjadwal. Klik "+ Tambah Job Backup".
+          <div v-if="!status || status.jobs.length === 0" class="text-center text-slate-400 py-12 px-4 border border-dashed border-[#232b3e] rounded-xl space-y-2">
+            <div class="font-semibold text-slate-200">Belum Ada Job Backup Terjadwal</div>
+            <p class="max-w-lg mx-auto text-[11px] text-slate-500 leading-relaxed">
+              Klik <strong class="text-amber-300">+ Tambah Job Backup</strong> untuk menjadwalkan backup otomatis file/folder atau database (SQLite, MySQL, PostgreSQL) via cron server. Bila ingin menyimpan salinan ke cloud, tambahkan target S3 atau Cloudflare R2 di tab <strong>Storage</strong> terlebih dahulu.
+            </p>
           </div>
           <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div v-for="job in status.jobs" :key="job.id" class="bg-[#111622] border border-[#222b40] rounded-xl p-3.5 space-y-2.5">

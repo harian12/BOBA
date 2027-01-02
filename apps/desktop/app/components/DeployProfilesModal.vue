@@ -66,8 +66,18 @@
 
         <!-- Main Workspace -->
         <section class="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#0b0e15]">
-          <div v-if="!activeProfile" class="h-full flex items-center justify-center text-slate-500 text-xs p-6 text-center">
-            Pilih atau buat profil deploy di panel kiri. Profil disimpan terenkripsi di Vault dan ikut Cloud Sync.
+          <div v-if="!activeProfile" class="h-full flex items-center justify-center p-6">
+            <div class="max-w-lg border border-dashed border-[#26324b] bg-[#0f1420] rounded-xl p-6 space-y-3 text-xs">
+              <div class="font-bold text-slate-100">Belum Ada Profil Deploy Dipilih</div>
+              <p class="text-[11px] text-slate-400 leading-relaxed">
+                Profil Deploy menyimpan langkah <code class="font-mono text-slate-200">git pull</code>, build, migrasi, reload service, dan health check terenkripsi di Vault (ikut Cloud Sync).
+              </p>
+              <ol class="list-decimal pl-5 space-y-1 text-[11px] text-slate-300 leading-relaxed">
+                <li>Klik <strong>+ Profil Baru</strong> atau <strong>Deteksi dari Aplikasi</strong> di panel kiri.</li>
+                <li>Pilih preset stack (Node/PM2, Bun, Laravel, Docker Compose, dll.) dan branch Git.</li>
+                <li>Klik <strong>Pre-flight</strong> sebelum <strong>Deploy Sekarang</strong>, dan gunakan tab <strong>Riwayat &amp; Rollback</strong> bila perlu kembali ke commit sebelumnya.</li>
+              </ol>
+            </div>
           </div>
 
           <template v-else>

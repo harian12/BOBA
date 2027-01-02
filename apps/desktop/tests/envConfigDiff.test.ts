@@ -9,6 +9,7 @@ import {
   maskEnvValue,
   buildWriteEnvAtomicCommand,
   buildReadEnvPairCommand,
+  buildDetectEnvFilesCommand,
   parseReadEnvPairOutput,
   buildSafeAiEnvLintPrompt,
   isWebrootExposedEnvPath,
@@ -73,11 +74,26 @@ describe('envConfigDiff parser, linter, diff, and atomic commands', () => {
     const readCmd = buildReadEnvPairCommand('/var/www/app/.env', { useSudo: true, nonce: 'ev1' });
     execFileSync('bash', ['-n'], { input: readCmd });
     assert.ok(readCmd.includes('command -v base64'));
+    assert.ok(readCmd.includes('ENV_IS_DIR=1'));
+    assert.ok(readCmd.includes('.env.example'));
+
+    const detectCmd = buildDetectEnvFilesCommand(['/custom/projects'], true);
+    execFileSync('bash', ['-n'], { input: detectCmd });
+    assert.ok(detectCmd.includes("'/custom/projects'"));
+    assert.ok(detectCmd.includes("'/home'"));
+    assert.ok(detectCmd.includes("'/root'"));
+    assert.ok(detectCmd.includes("'/app'"));
+    assert.ok(detectCmd.includes('*.boba.bak*'));
+
+    const dirParsed = parseReadEnvPairOutput('---NONCE:ev1---\nENV_IS_DIR=1\n');
+    assert.equal(dirParsed.isDir, true);
+    assert.equal(dirParsed.exists, false);
 
     const envB64 = Buffer.from('APP_ENV=production\nSECRET=abc\n', 'utf8').toString('base64');
     const parsed = parseReadEnvPairOutput(
       `---NONCE:ev1---\nENV_EXISTS=1\nENV_SIZE=29\nENV_MODE=640\nENV_TRUNC=0\n---ENV_B64_ev1---\n${envB64}\n---ENV_END_ev1---\n`,
     );
+    assert.equal(parsed.isDir, false);
     assert.equal(parsed.exists, true);
     assert.equal(parsed.mode, '640');
     assert.ok(parsed.content.includes('APP_ENV=production'));
