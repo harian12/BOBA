@@ -115,27 +115,35 @@
         <div class="space-y-1">
           <label class="block text-[11px] font-medium text-slate-300">
             Logpath
-            <span class="text-slate-500 font-normal">(opsional jika backend = systemd)</span>
+            <span class="text-slate-500 font-normal">(opsional jika backend = systemd · 1 path per baris)</span>
           </label>
-          <input
+          <textarea
             v-model="form.logpath"
-            list="f2b-logpath-options"
-            placeholder="/var/log/nginx/error.log"
-            class="w-full h-9 px-3 rounded-lg bg-[#0d1017] border border-[#2a3145] text-slate-100 font-mono text-xs focus:outline-none focus:border-emerald-500"
+            :rows="logpathRows"
+            spellcheck="false"
+            placeholder="/var/log/nginx/access.log&#10;/var/log/nginx/app.access.log"
+            class="w-full min-h-[2.75rem] px-3 py-2 rounded-lg bg-[#0d1017] border border-[#2a3145] text-slate-100 font-mono text-xs leading-relaxed focus:outline-none focus:border-emerald-500 resize-y"
           />
-          <datalist id="f2b-logpath-options">
-            <option v-for="lp in existingLogPaths" :key="lp" :value="lp" />
-          </datalist>
+          <p class="text-[10px] text-slate-500">
+            Jika lebih dari 1 file log, pisahkan dengan baris baru (Enter). Klik saran di bawah untuk menambah/menghapus cepat.
+          </p>
           <div v-if="suggestedLogPaths.length > 0" class="flex flex-wrap items-center gap-1.5 pt-1">
             <span class="text-[10px] text-slate-500">Saran cepat:</span>
             <button
               v-for="lp in suggestedLogPaths"
               :key="lp"
               type="button"
-              @click="form.logpath = lp"
-              class="px-2 py-0.5 rounded bg-[#1b2131] hover:bg-[#242c42] border border-[#2d364d] text-[10px] font-mono text-slate-300 cursor-pointer"
+              @click="toggleSuggestedLogPath(lp)"
+              :class="[
+                'px-2 py-0.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 transition cursor-pointer',
+                selectedLogPaths.includes(lp)
+                  ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300 hover:bg-emerald-900/60'
+                  : 'bg-[#1b2131] hover:bg-[#242c42] border-[#2d364d] text-slate-300'
+              ]"
+              :title="selectedLogPaths.includes(lp) ? 'Klik untuk menghapus dari daftar logpath' : 'Klik untuk menambahkan ke baris baru'"
             >
-              {{ lp }}
+              <Icon :icon="selectedLogPaths.includes(lp) ? 'lucide:check' : 'lucide:plus'" class="w-2.5 h-2.5 shrink-0" />
+              <span>{{ lp }}</span>
             </button>
           </div>
         </div>
@@ -198,22 +206,26 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div class="space-y-1">
             <label class="block text-[11px] font-medium text-slate-300">
-              Ignore IP khusus jail <span class="text-slate-500 font-normal">(opsional)</span>
+              Ignore IP khusus jail <span class="text-slate-500 font-normal">(opsional · spasi / baris baru)</span>
             </label>
-            <input
+            <textarea
               v-model="form.ignoreip"
+              :rows="ignoreipRows"
+              spellcheck="false"
               placeholder="Kosongkan untuk ikut [DEFAULT]"
-              class="w-full h-9 px-3 rounded-lg bg-[#0d1017] border border-[#2a3145] text-slate-100 font-mono text-xs focus:outline-none focus:border-emerald-500"
+              class="w-full min-h-[2.75rem] px-3 py-2 rounded-lg bg-[#0d1017] border border-[#2a3145] text-slate-100 font-mono text-xs leading-relaxed focus:outline-none focus:border-emerald-500 resize-y"
             />
           </div>
           <div class="space-y-1">
             <label class="block text-[11px] font-medium text-slate-300">
-              Action khusus <span class="text-slate-500 font-normal">(opsional, mahir)</span>
+              Action khusus <span class="text-slate-500 font-normal">(opsional, mahir · 1 action/baris)</span>
             </label>
-            <input
+            <textarea
               v-model="form.action"
+              :rows="actionRows"
+              spellcheck="false"
               placeholder="Kosongkan untuk ikut banaction global"
-              class="w-full h-9 px-3 rounded-lg bg-[#0d1017] border border-[#2a3145] text-slate-100 font-mono text-xs focus:outline-none focus:border-emerald-500"
+              class="w-full min-h-[2.75rem] px-3 py-2 rounded-lg bg-[#0d1017] border border-[#2a3145] text-slate-100 font-mono text-xs leading-relaxed focus:outline-none focus:border-emerald-500 resize-y"
             />
           </div>
         </div>
@@ -260,7 +272,9 @@ import {
   isValidJailName,
   isValidFilterName,
   isValidPortSpec,
-  isValidLogPath,
+  isValidLogPathList,
+  normalizeLogPathLines,
+  normalizeIniLines,
   isValidDuration,
   validateIgnoreIpList,
   isIpCoveredByIgnoreList,
@@ -311,12 +325,12 @@ watch(
         filter: props.initialJail.filter || props.initialJail.name,
         port: props.initialJail.port || '',
         backend: props.initialJail.backend || '',
-        logpath: props.initialJail.logpath || '',
+        logpath: normalizeLogPathLines(props.initialJail.logpath || ''),
         maxretry: props.initialJail.maxretry || 5,
         findtime: props.initialJail.findtime || '10m',
         bantime: props.initialJail.bantime || '1h',
-        ignoreip: props.initialJail.ignoreip || '',
-        action: props.initialJail.action || '',
+        ignoreip: normalizeIniLines(props.initialJail.ignoreip || ''),
+        action: normalizeIniLines(props.initialJail.action || ''),
       };
     } else if (props.preset) {
       const matchedLog = props.preset.logpathCandidates.find((c) => props.existingLogPaths.includes(c));
@@ -333,7 +347,7 @@ watch(
         findtime: props.preset.findtime,
         bantime: props.preset.bantime,
         ignoreip: '',
-        action: props.preset.action || '',
+        action: normalizeIniLines(props.preset.action || ''),
       };
     } else {
       form.value = {
@@ -360,6 +374,37 @@ const isFilterMissing = computed(() => {
   if (props.availableFilters.length === 0) return false;
   return !props.availableFilters.some((item) => item.name === f);
 });
+
+const selectedLogPaths = computed(() =>
+  form.value.logpath
+    .split(/\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+);
+
+const logpathRows = computed(() => {
+  const lineCount = form.value.logpath ? form.value.logpath.split(/\r?\n/).length : 1;
+  return Math.min(8, Math.max(2, lineCount));
+});
+
+const ignoreipRows = computed(() => {
+  const lineCount = form.value.ignoreip ? form.value.ignoreip.split(/\r?\n/).length : 1;
+  return Math.min(6, Math.max(2, lineCount));
+});
+
+const actionRows = computed(() => {
+  const lineCount = form.value.action ? form.value.action.split(/\r?\n/).length : 1;
+  return Math.min(6, Math.max(2, lineCount));
+});
+
+function toggleSuggestedLogPath(lp: string) {
+  const current = selectedLogPaths.value;
+  if (current.includes(lp)) {
+    form.value.logpath = current.filter((item) => item !== lp).join('\n');
+    return;
+  }
+  form.value.logpath = [...current, lp].join('\n');
+}
 
 const suggestedLogPaths = computed(() => {
   const list = props.preset?.logpathCandidates || [];
@@ -391,9 +436,9 @@ function submit() {
     validationError.value = 'Format port tidak valid (contoh: ssh, http,https, 8080, all).';
     return;
   }
-  const logpath = form.value.logpath.trim();
-  if (logpath && !isValidLogPath(logpath)) {
-    validationError.value = 'Logpath harus berupa path absolut yang aman (diawali /).';
+  const logpath = normalizeLogPathLines(form.value.logpath);
+  if (logpath && !isValidLogPathList(logpath)) {
+    validationError.value = 'Logpath harus berupa path absolut yang aman (diawali /, pisahkan dengan baris baru jika lebih dari 1).';
     return;
   }
   if (!isValidDuration(form.value.findtime)) {
@@ -404,8 +449,10 @@ function submit() {
     validationError.value = 'Format bantime tidak valid (contoh: 10m, 1h, 1d, -1).';
     return;
   }
-  if (form.value.ignoreip.trim()) {
-    const ig = validateIgnoreIpList(form.value.ignoreip);
+  const ignoreip = normalizeIniLines(form.value.ignoreip);
+  const action = normalizeIniLines(form.value.action);
+  if (ignoreip) {
+    const ig = validateIgnoreIpList(ignoreip);
     if (!ig.valid) {
       validationError.value = `ignoreip tidak valid: ${ig.invalidEntries.join(', ')}`;
       return;
@@ -422,8 +469,8 @@ function submit() {
     maxretry: form.value.maxretry && form.value.maxretry > 0 ? Math.floor(form.value.maxretry) : undefined,
     findtime: form.value.findtime.trim(),
     bantime: form.value.bantime.trim(),
-    ignoreip: form.value.ignoreip.trim() || undefined,
-    action: form.value.action.trim() || undefined,
+    ignoreip: ignoreip || undefined,
+    action: action || undefined,
   });
 }
 </script>

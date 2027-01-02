@@ -11,6 +11,9 @@ import {
   isValidDuration,
   isValidPortSpec,
   isValidLogPath,
+  isValidLogPathList,
+  normalizeLogPathLines,
+  normalizeIniLines,
   validateIgnoreIpList,
   isValidConfigFilePath,
   isValidBackupFilename,
@@ -86,6 +89,18 @@ test('validates durations, ports, logpaths, ignoreip, and config paths', () => {
   assert.equal(isValidLogPath('relative.log'), false);
   assert.equal(isValidLogPath('/var/log/../etc/shadow'), false);
   assert.equal(isValidLogPath('/var/log/a.log;id'), false);
+  assert.equal(isValidLogPath('/var/log/a.log\n/var/log/b.log'), false);
+
+  assert.equal(isValidLogPathList('/var/log/nginx/access.log\n/var/log/nginx/app.access.log'), true);
+  assert.equal(isValidLogPathList('/var/log/nginx/access.log\r\n/var/log/nginx/app.access.log'), true);
+  assert.equal(isValidLogPathList('/var/log/nginx/access.log /var/log/nginx/app.access.log %(sshd_log)s'), true);
+  assert.equal(isValidLogPathList('/var/log/nginx/access.log\n/var/log/../etc/shadow'), false);
+  assert.equal(isValidLogPathList('/var/log/nginx/access.log\n;id'), false);
+  assert.equal(isValidLogPathList('   '), false);
+  assert.equal(
+    normalizeLogPathLines('  /var/log/nginx/a.log \r\n\r\n  /var/log/nginx/b.log   /var/log/nginx/c.log  '),
+    '/var/log/nginx/a.log\n/var/log/nginx/b.log\n/var/log/nginx/c.log'
+  );
 
   assert.equal(validateIgnoreIpList('127.0.0.1/8 ::1 10.7.0.0/24 localhost').valid, true);
   assert.equal(validateIgnoreIpList('127.0.0.1 bad$(id)').valid, false);
@@ -356,13 +371,35 @@ Enabled = true # active
     serializeDefaultConfigToJailLocal({ ...DEFAULT_FAIL2BAN_CONFIG, destemail: 'a@b.com\nevil = 1' })
   );
 
-  // Multi-line drop-in re-indentation
+  // Multi-line drop-in re-indentation & empty first line parsing
+  const emptyFirst = parseIniSections(`[nginx-multi]\nlogpath =\n    /var/log/nginx/a.log\n    /var/log/nginx/b.log\n`);
+  assert.equal(emptyFirst['nginx-multi']?.['logpath'], '/var/log/nginx/a.log\n/var/log/nginx/b.log');
+
   const dropin = serializeJailDropIn({
     name: 'nginx-multi',
     enabled: true,
-    logpath: '/var/log/nginx/a.log\n/var/log/nginx/b.log',
+    logpath: '/var/log/nginx/a.log\n\n/var/log/nginx/b.log',
+    ignoreip: '127.0.0.1/8\n\n10.7.0.0/24',
+    action: '%(action_mwl)s\n\ncloudflare',
   });
   assert.ok(dropin.includes('logpath = /var/log/nginx/a.log\n    /var/log/nginx/b.log'));
+  assert.ok(dropin.includes('ignoreip = 127.0.0.1/8\n    10.7.0.0/24'));
+  assert.ok(dropin.includes('action = %(action_mwl)s\n    cloudflare'));
+  assert.equal(dropin.includes('\n    \n'), false);
+  assert.equal(normalizeIniLines('  a \r\n\r\n  b  '), 'a\nb');
+
+  // buildSaveJailConfigCommand accepts multi-line logpath cleanly
+  const multiSaveCmd = buildSaveJailConfigCommand(
+    {
+      name: 'nginx-multi',
+      enabled: true,
+      port: 'http,https',
+      filter: 'nginx-botsearch',
+      logpath: '/var/log/nginx/access.log\n/var/log/nginx/santara-service-api.access.log',
+    },
+    false
+  );
+  assert.ok(multiSaveCmd.includes('CONFIG_SAVED_OK'));
 
   // Safe write uses set -e and && chaining
   const writeCmd = buildSafeWriteConfigCommand('/etc/fail2ban/jail.local', '[DEFAULT]\n', false);

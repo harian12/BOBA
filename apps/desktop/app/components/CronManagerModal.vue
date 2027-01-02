@@ -176,9 +176,9 @@
                 <div class="font-mono text-sm text-slate-200 break-all select-text bg-[#0d0f16] px-2 py-1 rounded border border-[#1e2333]">
                   {{ job.command }}
                 </div>
-                <div v-if="job.comment" class="mt-2 text-xs text-slate-500 italic flex items-center space-x-1">
-                  <Icon icon="lucide:message-square" class="w-3.5 h-3.5 shrink-0" />
-                  <span>{{ job.comment }}</span>
+                <div v-if="job.comment" class="mt-2 text-xs text-slate-500 italic flex items-start space-x-1">
+                  <Icon icon="lucide:message-square" class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span class="whitespace-pre-line">{{ job.comment }}</span>
                 </div>
               </div>
             </div>
@@ -305,13 +305,13 @@
 
           <!-- Comment -->
           <div>
-            <label class="block text-xs font-medium text-slate-400 mb-1.5">Catatan / Komentar (Opsional)</label>
-            <input
+            <label class="block text-xs font-medium text-slate-400 mb-1.5">Catatan / Komentar (Opsional · dukung multi-baris)</label>
+            <textarea
               v-model="formComment"
-              type="text"
-              class="w-full bg-[#12151e] border border-[#2e374d] rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-amber-500/50 placeholder-slate-600"
+              :rows="commentRows"
+              class="w-full min-h-[2.75rem] bg-[#12151e] border border-[#2e374d] rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-amber-500/50 placeholder-slate-600 resize-y"
               placeholder="Backup database harian"
-            />
+            ></textarea>
           </div>
         </div>
 
@@ -525,9 +525,14 @@ const editJob = (job: CronJobItem) => {
     formDow.value = job.dayOfWeek || '*';
   }
   formCommand.value = job.command;
-  formComment.value = job.comment || '';
+  formComment.value = (job.comment || '').replace(/\r\n/g, '\n');
   showForm.value = true;
 };
+
+const commentRows = computed(() => {
+  const lineCount = formComment.value ? formComment.value.split(/\r?\n/).length : 1;
+  return Math.min(6, Math.max(2, lineCount));
+});
 
 const saveForm = async () => {
   const cleanCmd = formCommand.value.replace(/[\r\n]+/g, ' ').trim();
@@ -550,7 +555,7 @@ const saveForm = async () => {
     month: formMonth.value,
     dayOfWeek: formDow.value,
     command: cleanCmd,
-    comment: formComment.value.trim() || undefined,
+    comment: formComment.value.replace(/\r\n/g, '\n').trim() || undefined,
     enabled: editingJob.value ? editingJob.value.enabled : true,
     humanDescription: humanSchedule.value,
     source: activeTab.value

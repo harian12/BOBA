@@ -190,12 +190,32 @@ export function isValidPortSpec(value: string): boolean {
   return /^[a-zA-Z0-9,:-]+$/.test(v);
 }
 
+export function normalizeLogPathLines(value: string): string {
+  return (value ?? '')
+    .split(/\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
 export function isValidLogPath(value: string): boolean {
   const v = (value ?? '').trim();
   if (!v) return false;
   if (/['"`;|&<>{}$\\!\r\n]/.test(v)) return false;
   const parts = v.split(/\s+/).filter(Boolean);
   // Allow absolute paths or Fail2ban interpolation vars like `%(sshd_log)s`
+  return parts.length > 0 && parts.every((p) => {
+    if (/^%\([a-zA-Z0-9_]+\)s$/.test(p)) return true;
+    return p.startsWith('/') && !p.includes('..') && !/[()]/.test(p);
+  });
+}
+
+export function isValidLogPathList(value: string): boolean {
+  const v = (value ?? '').trim();
+  if (!v) return false;
+  if (/['"`;|&<>{}$\\!]/.test(v)) return false;
+  const parts = v.split(/\s+/).filter(Boolean);
+  // Allow one or more absolute paths or Fail2ban interpolation vars separated by spaces/newlines
   return parts.length > 0 && parts.every((p) => {
     if (/^%\([a-zA-Z0-9_]+\)s$/.test(p)) return true;
     return p.startsWith('/') && !p.includes('..') && !/[()]/.test(p);
@@ -325,11 +345,21 @@ function stripIniInlineComment(val: string): string {
   return val.trim();
 }
 
-function formatIniValue(val: string): string {
-  return val
+export function normalizeIniLines(value: string): string {
+  return (value ?? '')
     .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
     .split('\n')
-    .map((line, idx) => (idx === 0 ? line.trim() : `    ${line.trim()}`))
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+function formatIniValue(val: string): string {
+  return normalizeIniLines(val)
+    .split('\n')
+    .filter(Boolean)
+    .map((line, idx) => (idx === 0 ? line : `    ${line}`))
     .join('\n');
 }
 
@@ -353,7 +383,8 @@ export function parseIniSections(content: string): Record<string, Record<string,
     if ((rawLine.startsWith(' ') || rawLine.startsWith('\t')) && currentSection && lastKey) {
       const cont = stripIniInlineComment(trimmed);
       if (cont) {
-        result[currentSection]![lastKey] = `${result[currentSection]![lastKey]}\n${cont}`;
+        const prevVal = result[currentSection]![lastKey] || '';
+        result[currentSection]![lastKey] = prevVal ? `${prevVal}\n${cont}` : cont;
       }
       continue;
     }
@@ -539,7 +570,10 @@ export function serializeJailDropIn(jail: Fail2banJailConfig): string {
   if (jail.protocol && jail.protocol.trim()) lines.push(`protocol = ${jail.protocol.trim()}`);
   if (jail.filter && jail.filter.trim()) lines.push(`filter = ${jail.filter.trim()}`);
   if (jail.backend && jail.backend.trim()) lines.push(`backend = ${jail.backend.trim()}`);
-  if (jail.logpath && jail.logpath.trim()) lines.push(`logpath = ${formatIniValue(jail.logpath.trim())}`);
+  if (jail.logpath && jail.logpath.trim()) {
+    const normalizedLogpath = normalizeLogPathLines(jail.logpath);
+    if (normalizedLogpath) lines.push(`logpath = ${formatIniValue(normalizedLogpath)}`);
+  }
   if (jail.maxretry !== undefined && jail.maxretry > 0) lines.push(`maxretry = ${Math.floor(jail.maxretry)}`);
   if (jail.findtime && jail.findtime.trim()) lines.push(`findtime = ${jail.findtime.trim()}`);
   if (jail.bantime && jail.bantime.trim()) lines.push(`bantime = ${jail.bantime.trim()}`);
@@ -929,7 +963,7 @@ export function buildSaveJailConfigCommand(
   if (!isValidJailName(jail.name)) throw new Error('Nama jail tidak valid.');
   if (jail.port && !isValidPortSpec(jail.port)) throw new Error('Format port tidak valid.');
   if (jail.filter && !isValidFilterName(jail.filter)) throw new Error('Nama filter tidak valid.');
-  if (jail.logpath && !isValidLogPath(jail.logpath)) throw new Error('Format logpath harus path absolut yang aman.');
+  if (jail.logpath && !isValidLogPathList(jail.logpath)) throw new Error('Format logpath harus path absolut yang aman.');
   if (jail.bantime && !isValidDuration(jail.bantime)) throw new Error('Format bantime tidak valid.');
   if (jail.findtime && !isValidDuration(jail.findtime)) throw new Error('Format findtime tidak valid.');
   if (jail.ignoreip) {
