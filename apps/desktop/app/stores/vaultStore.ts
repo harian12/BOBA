@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import type { VaultData, Folder, SshSessionConfig, SshKeyItem, SnippetItem } from '../types/index.js';
+import type { VaultData, Folder, SshSessionConfig, SshKeyItem, SnippetItem, DeployProfile, EnvSnapshotItem } from '../types/index.js';
 import { tauriBridge } from '../services/tauriBridge.js';
 import { useSyncStore } from './syncStore.js';
 import { safeSetItem } from '../utils/safeStorage';
@@ -34,6 +34,8 @@ export const useVaultStore = defineStore('vault', () => {
           description: 'View mounted disks',
         }
       ],
+      deploy_profiles: [],
+      env_snapshots: [],
     };
   }
 
@@ -65,6 +67,12 @@ export const useVaultStore = defineStore('vault', () => {
             f.type = 'db';
           }
         }
+      }
+      if (!Array.isArray(vault.value.deploy_profiles)) {
+        vault.value.deploy_profiles = [];
+      }
+      if (!Array.isArray(vault.value.env_snapshots)) {
+        vault.value.env_snapshots = [];
       }
 
       masterPassword.value = password;
@@ -225,6 +233,8 @@ export const useVaultStore = defineStore('vault', () => {
 
   async function removeSession(sessionId: string) {
     vault.value.sessions = vault.value.sessions.filter(s => s.id !== sessionId);
+    // Clear dangling jump_host_id references safely so UI warns cleanly instead of dead IDs
+    // (kept? Actually plan 3 says: bila jump host yang dipilih dihapus di Vault, tampilkan badge peringatan "Jump host tidak ditemukan" alih-alih crash!)
     await persist(true);
   }
 
@@ -298,6 +308,46 @@ export const useVaultStore = defineStore('vault', () => {
     await persist(true);
   }
 
+  // Deploy Profiles CRUD (Plan 06)
+  async function saveDeployProfile(profile: DeployProfile) {
+    if (!Array.isArray(vault.value.deploy_profiles)) {
+      vault.value.deploy_profiles = [];
+    }
+    const idx = vault.value.deploy_profiles.findIndex(p => p.id === profile.id);
+    if (idx >= 0) {
+      vault.value.deploy_profiles[idx] = { ...profile };
+    } else {
+      vault.value.deploy_profiles.push({ ...profile });
+    }
+    await persist(true);
+  }
+
+  async function removeDeployProfile(profileId: string) {
+    if (!Array.isArray(vault.value.deploy_profiles)) return;
+    vault.value.deploy_profiles = vault.value.deploy_profiles.filter(p => p.id !== profileId);
+    await persist(true);
+  }
+
+  // Encrypted .env Snapshots CRUD (Plan 07)
+  async function saveEnvSnapshot(snapshot: EnvSnapshotItem) {
+    if (!Array.isArray(vault.value.env_snapshots)) {
+      vault.value.env_snapshots = [];
+    }
+    const idx = vault.value.env_snapshots.findIndex(s => s.id === snapshot.id);
+    if (idx >= 0) {
+      vault.value.env_snapshots[idx] = { ...snapshot };
+    } else {
+      vault.value.env_snapshots.unshift({ ...snapshot });
+    }
+    await persist(true);
+  }
+
+  async function removeEnvSnapshot(snapshotId: string) {
+    if (!Array.isArray(vault.value.env_snapshots)) return;
+    vault.value.env_snapshots = vault.value.env_snapshots.filter(s => s.id !== snapshotId);
+    await persist(true);
+  }
+
   return {
     isUnlocked,
     masterPassword,
@@ -319,5 +369,9 @@ export const useVaultStore = defineStore('vault', () => {
     removeKey,
     saveSnippet,
     removeSnippet,
+    saveDeployProfile,
+    removeDeployProfile,
+    saveEnvSnapshot,
+    removeEnvSnapshot,
   };
 });

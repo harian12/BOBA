@@ -57,6 +57,14 @@
 
           <div class="flex items-center gap-2 shrink-0">
             <button
+              @click="$emit('open-security-log')"
+              class="h-8 px-2.5 bg-[#1e2333] hover:bg-rose-950/60 border border-[#2e374d] hover:border-rose-700/60 text-rose-300 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              title="Investigasi log serangan & brute-force"
+            >
+              <Icon icon="lucide:radar" class="w-3.5 h-3.5" />
+              <span class="hidden md:inline">Log Serangan</span>
+            </button>
+            <button
               @click="isGuideOpen = !isGuideOpen"
               :class="[
                 'h-8 px-2.5 border rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer',
@@ -1082,6 +1090,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'open-security-log'): void;
 }>();
 
 const dialogStore = useDialogStore();

@@ -192,6 +192,35 @@ BOBA adalah aplikasi remote terminal & SFTP manager modern untuk Windows dengan 
 - **Logs & Analisa AI Tersanitasi**: Viewer log error/akses yang mengirimkan cuplikan log ke AI Copilot setelah disanitasi oleh `sanitizeLogsForAi()`.
 - **Backup & Restore Aman**: Snapshot konfigurasi di `/var/backups/boba-proxy` (catatan: direktori `/etc/letsencrypt` tidak termasuk di dalam arsip backup) dengan validasi ketat arsip `tar` yang memblokir file spesial dan mengizinkan hanya symlink sah Nginx (`sites-enabled/` dan `modules-enabled/`).
 
+### 15. ProxyJump, Fleet Overview & Broadcast Command (v0.2.81)
+- **ProxyJump / Bastion Host (Maksimal 3 Hop)**: Setiap sesi SSH di `NewSessionModal.vue` dapat memilih jump host dari Vault. Mendukung deteksi siklus/loop, preview rantai koneksi, verifikasi host key di setiap hop, serta resolusi otomatis di terminal, SFTP dua panel, AI background SSH, dan DB tunnel.
+- **Tab Fleet Overview (`FleetOverviewTab.vue`)**: Menampilkan status online/offline/auth error, latency, CPU, RAM, Disk, Load, dan sisa hari SSL (dari cache lokal) lintas server dengan pemindaian paralel terbatas (maksimal 4 koneksi, 2 per bastion), opsi auto-scan, filter folder/status, dan ekspor CSV.
+- **Broadcast Command Multi-Exec (`BroadcastCommandModal.vue`)**: Menjalankan satu perintah non-interaktif ke banyak server sekaligus melalui channel `exec` terisolasi dengan batas konkurensi (`1-5`), timeout (`10-300` detik), mode sudo lewat stdin (`sudo -S -p ''`), opsi `Stop saat error`, ulangi host yang gagal, deteksi perintah berisiko yang meminta ketik `JALANKAN`, serta salin laporan Markdown.
+
+### 16. Security Log Analyzer & Timeline (v0.2.81)
+- **Analisis Log Multi-Sumber (`SecurityLogAnalyzerModal.vue`)**: Memindai log SSH Auth, Web Access, Web Error, Fail2ban, UFW, dan Kernel (OOM Kill) untuk rentang `1 Jam`, `24 Jam`, atau `7 Hari` (`1000`/`2000`/`5000` baris per sumber) dengan normalisasi alamat IPv4-mapped IPv6 (`::ffff:`).
+- **Ringkasan Ancaman, Timeline & Audit Login**: Menghitung skor ancaman per IP penyerang, menampilkan timeline kejadian terfilter per sumber/level, daftar login SSH sukses (password vs publickey), serta path web probe/error teratas beserta saran preset Fail2ban.
+- **Aksi Cepat & Proteksi Anti-Lockout**: Mendukung ban/unban Fail2ban per IP, ban batch risiko tinggi (skor >= 40, publik, bukan IP Anda/whitelist) dengan progres real-time dan pencegahan klik ganda, blokir UFW, ekspor CSV/Markdown, serta analisa AI.
+
+### 17. Pusat Backup & Restore Terjadwal (v0.2.81)
+- **Backup Otomatis 24/7 via Cron Server (`BackupCenterModal.vue`)**: Mendukung sumber `Files / Folder`, `MySQL / MariaDB`, `PostgreSQL`, dan `SQLite` dengan penjadwalan cron server, lock anti-overlap (`flock` atau fallback `mkdir`), serta dukungan path non-root (`$HOME/.boba-backup`) maupun root (`/var/backups/boba-center`).
+- **Enkripsi, Target Storage & Secret Aman**: Enkripsi opsional `AES-256-CBC PBKDF2` lewat `openssl`, target penyimpanan lokal atau **S3 / Cloudflare R2** (`rclone` / `aws` CLI), serta penyimpanan password DB/passphrase/`rclone.conf` di file mode `0600` (tidak pernah lewat argumen CLI). Retensi otomatis (`keepLast` / `keepDays`) hanya dijalankan setelah backup dan upload selesai sukses.
+- **Arsip, Verifikasi & Restore Staging**: Menampilkan daftar arsip lokal/remote, uji koneksi target, verifikasi integritas arsip (`tar -tvzf` dengan pemblokiran path traversal/symlink/device node), dan restore aman ke folder staging acak di `/tmp/boba-restore-<jobId>-XXXXXX` tanpa menimpa file produksi.
+
+### 18. App Deploy Profiles (v0.2.81)
+- **Profil Deploy Terenkripsi di Vault (`DeployProfilesModal.vue`)**: Menyimpan profil deploy per server di Vault E2EE (ikut Cloud Sync) dengan 7 preset stack: `Laravel`, `Next.js`, `Nuxt`, `Node.js / Bun API`, `Django`, `Docker Compose`, dan `Custom`, plus fitur deteksi otomatis dari aplikasi yang berjalan.
+- **Pre-flight & Pipeline Live Stream**: Memeriksa keberadaan folder, ruang disk, status repo Git, dan working tree kotor sebelum deploy. Eksekusi script dibungkus *chunked base64 staging* dengan lock per UID + cek symlink, tracker status per step lintas chunk PTY, health check HTTP opsional, peringatan perintah berisiko, dan analisa log error via AI tersanitasi.
+- **Riwayat & Rollback Git**: Menyimpan riwayat deploy lokal per sesi dan menyediakan rollback ke commit SHA tertentu (melewati step `git pull` dan `migrate`) dengan konfirmasi eksplisit terkait skema database.
+
+### 19. Encrypted `.env` & Config Diff (v0.2.81)
+- **Safe Mode Masked & Verifikasi Vault (`EnvConfigDiffModal.vue`)**: Nilai sensitif `.env` selalu disamarkan secara default. Membuka nilai asli atau editor memerlukan verifikasi Master Password / PIN Vault terlebih dahulu dan otomatis dibersihkan saat modal ditutup atau Vault terkunci.
+- **Scan, Diff, Linter & Snapshot Vault**: Memindai file `.env*` di server, membandingkan live `.env` terhadap `.env.example` atau snapshot terenkripsi di Vault, menjalankan audit statis (`WEBROOT_EXPOSURE`, `PROD_DEBUG_ENABLED`, key duplikat, key kurang, dll.), serta mengirim hanya metadata lint ke AI Copilot (tanpa nilai rahasia).
+- **Penulisan Atomik Aman**: Batas ukuran file 128 KB dengan peringatan pemotongan, deteksi perubahan belum di-push saat menutup/berpindah file, konfirmasi khusus bila mengosongkan file atau menghapus >5 key, backup `.boba.bak` mode `0600`, dan pelestarian permission/owner file asli.
+
+### 20. Alerting Webhook & Server Watcher 24/7 (v0.2.81)
+- **Desktop Relay dengan OS Keyring (`AlertWebhookModal.vue`)**: Mendukung channel `Telegram Bot`, `Discord Webhook`, `Slack Webhook`, dan `Generic JSON Webhook` dengan secret tersimpan di **OS Keyring** (bukan plaintext di disk). Terintegrasi dengan notifikasi eskalasi dan recovery di jendela Server Monitoring dengan cache konfigurasi 15 detik.
+- **Server Watcher 24/7 via Cron**: Memasang script `/bin/sh` mandiri (`/usr/local/lib/boba-watcher/watch.sh`) di server yang memantau Disk, RAM, CPU, Load Ratio, lonjakan banned Fail2ban, kegagalan terakhir Backup Center, service systemd, container Docker, dan masa berlaku SSL (dengan dukungan BusyBox `timeout -t 5` dan fallback Python untuk tanggal sertifikat). Token/URL dibaca dari `/etc/boba-watcher/secret.env` mode `0600` dan diteruskan ke `curl -K -` lewat stdin sehingga tidak tampil di `ps aux` maupun crontab.
+
 ---
 
 ## Arsitektur & Teknologi

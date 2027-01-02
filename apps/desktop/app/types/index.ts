@@ -27,6 +27,98 @@ export interface SshSessionConfig {
   snippets?: SnippetItem[];
   sftp_sudo?: boolean;
   sftp_sudo_command?: string;
+  jump_host_id?: string;
+}
+
+export interface JumpHop {
+  host: string;
+  port: number;
+  username: string;
+  password?: string | null;
+  private_key?: string | null;
+  passphrase?: string | null;
+}
+
+export interface EphemeralExecResult {
+  stdout: string;
+  stderr: string;
+  exit_code: number;
+  timed_out: boolean;
+  duration_ms: number;
+}
+
+export interface ServerMetricsFullLike {
+  cpu_usage: number;
+  cpu_iowait?: number;
+  cpu_cores: number;
+  ram_used_mb: number;
+  ram_available_mb?: number;
+  ram_total_mb: number;
+  ram_percent: number;
+  swap_used_mb?: number;
+  swap_total_mb?: number;
+  swap_percent?: number;
+  disk_used: string;
+  disk_total: string;
+  disk_avail?: string;
+  disk_percent: number;
+  uptime: string;
+  load_avg: string;
+}
+
+export interface FleetProbeResult {
+  metrics: ServerMetricsFullLike;
+  latency_ms: number;
+  reused_active: boolean;
+}
+
+export type DeployStackPreset =
+  | 'laravel'
+  | 'nextjs'
+  | 'nuxt'
+  | 'node'
+  | 'django'
+  | 'docker_compose'
+  | 'custom';
+
+export interface DeployStep {
+  id: string;
+  label: string;
+  command: string;
+  enabled: boolean;
+  continue_on_error?: boolean;
+  use_sudo?: boolean;
+}
+
+export interface DeployProfile {
+  id: string;
+  session_id: string;
+  name: string;
+  preset: DeployStackPreset;
+  app_path: string;
+  branch: string;
+  lock_timeout_sec?: number;
+  use_flock?: boolean;
+  health_check_url?: string;
+  health_check_expect_status?: number;
+  steps: DeployStep[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type EnvStage = 'development' | 'staging' | 'production' | 'other';
+
+export interface EnvSnapshotItem {
+  id: string;
+  session_id: string;
+  label: string;
+  remote_path: string;
+  environment: EnvStage;
+  content: string;
+  key_count: number;
+  sha256: string;
+  created_at: string;
+  restart_hint?: string;
 }
 
 export interface SshKeyItem {
@@ -103,6 +195,8 @@ export interface VaultData {
   snippets: SnippetItem[];
   databases?: DbConnectionConfig[];
   db_snippets?: DbSavedQuery[];
+  deploy_profiles?: DeployProfile[];
+  env_snapshots?: EnvSnapshotItem[];
 }
 
 export interface DbConnectionConfig {
@@ -412,8 +506,8 @@ export interface ServerMetrics {
 }
 
 export interface ActiveTab {
-  id: string; // session ID or editor/sftp/dbms tab ID
-  type?: 'terminal' | 'editor' | 'sftp' | 'dbms';
+  id: string; // session ID or editor/sftp/dbms/fleet tab ID
+  type?: 'terminal' | 'editor' | 'sftp' | 'dbms' | 'fleet';
   title: string;
   sessionConfig: SshSessionConfig;
   connected: boolean;
@@ -446,6 +540,8 @@ export interface VaultSnapshot {
   snippets: SnippetItem[];
   databases?: DbConnectionConfig[];
   db_snippets?: DbSavedQuery[];
+  deploy_profiles?: DeployProfile[];
+  env_snapshots?: EnvSnapshotItem[];
 }
 
 // AI Copilot & Server Agent Types

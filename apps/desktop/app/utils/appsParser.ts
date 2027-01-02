@@ -328,22 +328,19 @@ export function describeTarget(target: LogTarget): string {
 }
 
 /**
- * Wrap a log command in sudo when the user is not in the docker/journal groups.
- * Mirrors buildDockerCommand so the two features behave identically.
+ * Wrap a log command in non-interactive sudo (`sudo -n`) when the user is not in
+ * the docker/journal groups. Passwords must never be embedded in argv; pass stdin
+ * via `sshExecSudoCommand` if interactive sudo password elevation is needed.
  */
 export function buildLogCommandWithSudo(
   target: LogTarget,
   lines: number,
   follow: boolean,
   useSudo: boolean = false,
-  sudoPass?: string
+  _sudoPass?: string
 ): string {
   const base = buildLogCommand(target, lines, follow);
   if (!useSudo) return base;
-  if (sudoPass && sudoPass.trim()) {
-    const escaped = sudoPass.replace(/'/g, "'\\''");
-    return `echo '${escaped}' | sudo -S -p '' ${base}`;
-  }
   return `sudo -n ${base}`;
 }
 

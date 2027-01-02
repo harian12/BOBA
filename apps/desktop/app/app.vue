@@ -396,11 +396,12 @@
                   sessionStore.layoutMode !== '1' && sessionStore.activeTabId === tab.id ? 'border-sky-500/80 ring-1 ring-sky-500/40' : 'border-boba-800/80'
                 ]"
               >
-                <!-- Render Editor Tab, SFTP Manager Tab, DBMS Tab, or Terminal Tab -->
+                <!-- Render Editor Tab, SFTP Manager Tab, DBMS Tab, Fleet Tab, or Terminal Tab -->
                 <div class="flex-1 h-full overflow-hidden">
                   <EditorTab v-if="tab.type === 'editor'" :tab="tab" />
                   <SftpManagerTab v-else-if="tab.type === 'sftp'" :tab="tab" />
                   <DbmsTab v-else-if="tab.type === 'dbms'" :tab="tab" />
+                  <FleetOverviewTab v-else-if="tab.type === 'fleet'" />
                   <TerminalTab v-else :tab="tab" />
                 </div>
 
@@ -630,6 +631,7 @@ import TerminalTab from './components/TerminalTab.vue';
 import EditorTab from './components/EditorTab.vue';
 import SftpManagerTab from './components/SftpManagerTab.vue';
 import DbmsTab from './components/DbmsTab.vue';
+import FleetOverviewTab from './components/FleetOverviewTab.vue';
 import SftpDrawer from './components/SftpDrawer.vue';
 import VaultLockModal from './components/VaultLockModal.vue';
 import SyncModal from './components/SyncModal.vue';
@@ -776,6 +778,13 @@ function getTabBadge(tab: ActiveTab) {
       activeBorder: 'border-t-amber-500'
     };
   }
+  if (tab.type === 'fleet') {
+    return {
+      label: 'FLEET',
+      color: 'bg-cyan-950/90 text-cyan-300 border-cyan-700/60',
+      activeBorder: 'border-t-cyan-500'
+    };
+  }
   return {
     label: 'TAB',
     color: 'bg-slate-800 text-slate-300 border-slate-700',
@@ -787,6 +796,7 @@ function getTabIcon(tab: ActiveTab): string {
   if (tab.type === 'terminal') return 'lucide:terminal';
   if (tab.type === 'sftp') return 'lucide:folder-sync';
   if (tab.type === 'editor') return 'lucide:file-code';
+  if (tab.type === 'fleet') return 'lucide:layout-grid';
   if (tab.type === 'dbms') {
     switch (tab.dbConnection?.engine?.toLowerCase()) {
       case 'mysql':

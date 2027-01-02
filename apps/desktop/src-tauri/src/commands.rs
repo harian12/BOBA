@@ -57,6 +57,182 @@ pub fn ai_delete_provider_secret(provider_id: String) -> Result<(), String> {
     }
 }
 
+// --- Webhook Alerting Commands (OS Keyring + reqwest relay, Plan 08) ---
+
+const WEBHOOK_KEYRING_SERVICE: &str = "BOBA Webhook";
+
+fn validate_webhook_channel_id(channel_id: &str) -> Result<String, String> {
+    let trimmed = channel_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 80
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Channel ID webhook tidak valid.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_telegram_chat_id(chat_id: &str) -> Result<String, String> {
+    let trimmed = chat_id.trim();
+    let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if digits.len() < 5 || digits.len() > 20 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Telegram Chat ID harus berupa angka (5-20 digit, opsional diawali '-').".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_webhook_error(msg: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return msg.to_string();
+    }
+    msg.replace(secret, "***")
+}
+
+#[tauri::command]
+pub fn webhook_set_secret(channel_id: String, secret: String) -> Result<(), String> {
+    let id = validate_webhook_channel_id(&channel_id)?;
+    let val = secret.trim();
+    if val.is_empty() {
+        return Err("Secret / URL webhook kosong.".to_string());
+    }
+    if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+        return Err("Secret / URL webhook mengandung karakter kontrol tidak valid.".to_string());
+    }
+    keyring::Entry::new(WEBHOOK_KEYRING_SERVICE, &id)
+        .map_err(|e| e.to_string())?
+        .set_password(val)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn webhook_get_secret(channel_id: String) -> Result<Option<String>, String> {
+    let id = validate_webhook_channel_id(&channel_id)?;
+    let entry = keyring::Entry::new(WEBHOOK_KEYRING_SERVICE, &id).map_err(|e| e.to_string())?;
+    match entry.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn webhook_has_secret(channel_id: String) -> Result<bool, String> {
+    Ok(webhook_get_secret(channel_id)?.is_some())
+}
+
+#[tauri::command]
+pub fn webhook_delete_secret(channel_id: String) -> Result<(), String> {
+    let id = validate_webhook_channel_id(&channel_id)?;
+    let entry = keyring::Entry::new(WEBHOOK_KEYRING_SERVICE, &id).map_err(|e| e.to_string())?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn webhook_send_alert(
+    channel_id: String,
+    kind: String,
+    telegram_chat_id: Option<String>,
+    payload_json: String,
+) -> Result<String, String> {
+    let id = validate_webhook_channel_id(&channel_id)?;
+    let kind_norm = kind.trim().to_lowercase();
+    if !matches!(kind_norm.as_str(), "telegram" | "discord" | "slack" | "generic") {
+        return Err("Tipe webhook tidak didukung.".to_string());
+    }
+
+    let secret = webhook_get_secret(id)?
+        .ok_or_else(|| "Secret webhook belum tersimpan di OS Keyring.".to_string())?;
+    let secret = secret.trim().to_string();
+
+    let target_url = if kind_norm == "telegram" {
+        if secret.chars().any(|c| c.is_whitespace() || c == '/' || c == '?' || c == '#') {
+            return Err("Format bot token Telegram tidak valid.".to_string());
+        }
+        let chat_id = validate_telegram_chat_id(telegram_chat_id.as_deref().unwrap_or(""))?;
+        let mut parsed: serde_json::Value = serde_json::from_str(&payload_json)
+            .map_err(|e| format!("Payload Telegram tidak valid: {}", e))?;
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("chat_id".to_string(), serde_json::Value::String(chat_id));
+        }
+        let body = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
+        let url = format!("https://api.telegram.org/bot{}/sendMessage", secret);
+        return send_webhook_http(&url, &body, &secret).await;
+    } else {
+        let parsed_url = reqwest::Url::parse(&secret)
+            .map_err(|_| "URL webhook tidak valid.".to_string())?;
+        let scheme = parsed_url.scheme();
+        if kind_norm == "generic" {
+            if scheme != "https" && scheme != "http" {
+                return Err("URL webhook harus menggunakan http:// atau https://.".to_string());
+            }
+        } else if scheme != "https" {
+            return Err(format!("Webhook {} wajib menggunakan https://.", kind_norm));
+        }
+        secret.clone()
+    };
+
+    send_webhook_http(&target_url, &payload_json, &secret).await
+}
+
+async fn send_webhook_http(url: &str, body_json: &str, secret_to_redact: &str) -> Result<String, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let next_scheme = attempt.url().scheme();
+        if next_scheme != "https" && next_scheme != "http" {
+            return attempt.stop();
+        }
+        if let Some(prev) = attempt.previous().last() {
+            if prev.scheme() == "https" && next_scheme == "http" {
+                return attempt.stop();
+            }
+        }
+        attempt.follow()
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| sanitize_webhook_error(&e.to_string(), secret_to_redact))?;
+
+    let mut resp = client
+        .post(url)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .header("User-Agent", "BOBA-Desktop-Alert/1.0")
+        .body(body_json.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("Gagal mengirim webhook: {}", sanitize_webhook_error(&e.to_string(), secret_to_redact)))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(format!("HTTP {}", status.as_u16()));
+    }
+
+    let mut err_bytes = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if err_bytes.len() >= 4096 {
+            break;
+        }
+        let rem = 4096 - err_bytes.len();
+        err_bytes.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+    }
+    let err_body = sanitize_webhook_error(&String::from_utf8_lossy(&err_bytes), secret_to_redact);
+    let trimmed = err_body.trim();
+    if trimmed.is_empty() {
+        Err(format!("Webhook menolak dengan HTTP {}", status.as_u16()))
+    } else {
+        Err(format!("Webhook HTTP {}: {}", status.as_u16(), trimmed))
+    }
+}
+
 // --- E2EE Local Vault & Auth Commands ---
 
 fn local_vault_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
@@ -395,6 +571,7 @@ pub async fn ssh_connect(
     rows: u32,
     sftp_sudo: Option<bool>,
     sftp_sudo_command: Option<String>,
+    jump_hops: Option<Vec<crate::ssh_session::JumpHop>>,
 ) -> Result<(), String> {
     state.ssh_manager.connect_async(
         app,
@@ -409,6 +586,7 @@ pub async fn ssh_connect(
         rows,
         sftp_sudo,
         sftp_sudo_command,
+        jump_hops,
     ).await
 }
 
@@ -1192,6 +1370,70 @@ pub async fn ssh_get_server_metrics_full(
     session_id: String,
 ) -> Result<crate::ssh_session::ServerMetricsFull, String> {
     state.ssh_manager.get_metrics_full(&session_id).await
+}
+
+#[tauri::command]
+pub async fn ssh_fleet_probe(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    active_session_id: Option<String>,
+    host: String,
+    port: u16,
+    username: String,
+    password: Option<String>,
+    private_key: Option<String>,
+    passphrase: Option<String>,
+    jump_hops: Option<Vec<crate::ssh_session::JumpHop>>,
+) -> Result<crate::ssh_session::FleetProbeResult, String> {
+    state
+        .ssh_manager
+        .fleet_probe(
+            &app,
+            active_session_id.as_deref(),
+            &host,
+            port,
+            &username,
+            password.as_deref(),
+            private_key.as_deref(),
+            passphrase.as_deref(),
+            jump_hops.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn ssh_exec_ephemeral(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    active_session_id: Option<String>,
+    host: String,
+    port: u16,
+    username: String,
+    password: Option<String>,
+    private_key: Option<String>,
+    passphrase: Option<String>,
+    jump_hops: Option<Vec<crate::ssh_session::JumpHop>>,
+    command: String,
+    stdin_data: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<crate::ssh_session::EphemeralExecResult, String> {
+    state
+        .ssh_manager
+        .exec_ephemeral(
+            &app,
+            active_session_id.as_deref(),
+            &host,
+            port,
+            &username,
+            password.as_deref(),
+            private_key.as_deref(),
+            passphrase.as_deref(),
+            jump_hops.as_deref(),
+            &command,
+            stdin_data.as_deref(),
+            timeout_secs.unwrap_or(30),
+        )
+        .await
 }
 
 #[tauri::command]
@@ -2353,7 +2595,7 @@ async fn resolve_db_config_with_tunnel_shared(
     }
 
     if !ssh_manager.has_active_session(&tunnel_sess_id) {
-        let (sess_cfg, key_opt) = {
+        let (sess_cfg, key_opt, jump_hops) = {
             let vault = current_vault.lock();
             let sess = vault
                 .sessions
@@ -2368,7 +2610,50 @@ async fn resolve_db_config_with_tunnel_shared(
             } else {
                 None
             };
-            (sess, key)
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(sess.id.clone());
+            let mut rev_hops = Vec::new();
+            let mut cur_jump = sess.jump_host_id.clone();
+            while let Some(jid) = cur_jump {
+                if !visited.insert(jid.clone()) {
+                    return Err("Terdeteksi loop pada konfigurasi ProxyJump SSH.".to_string());
+                }
+                if rev_hops.len() >= crate::ssh_session::MAX_JUMP_HOPS {
+                    return Err("Rantai ProxyJump melebihi batas maksimal 3 hop.".to_string());
+                }
+                let j_sess = vault
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == jid)
+                    .ok_or_else(|| "Jump host pada sesi SSH tunnel tidak ditemukan di Vault.".to_string())?;
+                let j_key = if j_sess.auth_type == "key" {
+                    let kid = j_sess.key_id.as_ref().ok_or_else(|| {
+                        format!(
+                            "Jump host \"{}\" memakai auth key tetapi belum memiliki SSH Key.",
+                            j_sess.name
+                        )
+                    })?;
+                    Some(vault.keys.iter().find(|k| &k.id == kid).ok_or_else(|| {
+                        format!(
+                            "SSH Key untuk jump host \"{}\" tidak ditemukan di Vault.",
+                            j_sess.name
+                        )
+                    })?)
+                } else {
+                    None
+                };
+                rev_hops.push(crate::ssh_session::JumpHop {
+                    host: j_sess.host.clone(),
+                    port: j_sess.port,
+                    username: j_sess.username.clone(),
+                    password: if j_sess.auth_type == "password" { j_sess.password.clone() } else { None },
+                    private_key: j_key.map(|k| k.private_key.clone()),
+                    passphrase: j_key.and_then(|k| k.passphrase.clone()),
+                });
+                cur_jump = j_sess.jump_host_id.clone();
+            }
+            rev_hops.reverse();
+            (sess, key, if rev_hops.is_empty() { None } else { Some(rev_hops) })
         };
 
         ssh_manager
@@ -2385,6 +2670,7 @@ async fn resolve_db_config_with_tunnel_shared(
                 24,
                 sess_cfg.sftp_sudo,
                 sess_cfg.sftp_sudo_command,
+                jump_hops,
             )
             .await
             .map_err(|e| format!("Gagal membuka koneksi SSH untuk tunnel database: {}", e))?;

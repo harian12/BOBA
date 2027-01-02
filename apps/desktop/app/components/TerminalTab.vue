@@ -142,6 +142,34 @@
               <Icon icon="lucide:calendar-clock" class="w-3.5 h-3.5 text-amber-400" />
               <span>Cron Job Manager</span>
             </button>
+            <button
+              @click="isBackupModalOpen = true; activeToolMenu = null"
+              class="w-full px-3 py-1.5 hover:bg-[#1e2436] flex items-center space-x-2.5 text-amber-200 text-left cursor-pointer"
+            >
+              <Icon icon="lucide:archive-restore" class="w-3.5 h-3.5 text-amber-400" />
+              <span>Backup &amp; Restore Center</span>
+            </button>
+            <button
+              @click="isDeployModalOpen = true; activeToolMenu = null"
+              class="w-full px-3 py-1.5 hover:bg-[#1e2436] flex items-center space-x-2.5 text-indigo-300 text-left cursor-pointer"
+            >
+              <Icon icon="lucide:rocket" class="w-3.5 h-3.5 text-indigo-400" />
+              <span>Deploy Profiles</span>
+            </button>
+            <button
+              @click="isEnvDiffModalOpen = true; activeToolMenu = null"
+              class="w-full px-3 py-1.5 hover:bg-[#1e2436] flex items-center space-x-2.5 text-teal-300 text-left cursor-pointer"
+            >
+              <Icon icon="lucide:file-diff" class="w-3.5 h-3.5 text-teal-400" />
+              <span>Env &amp; Config Diff</span>
+            </button>
+            <button
+              @click="isAlertWebhookModalOpen = true; activeToolMenu = null"
+              class="w-full px-3 py-1.5 hover:bg-[#1e2436] flex items-center space-x-2.5 text-amber-300 text-left cursor-pointer"
+            >
+              <Icon icon="lucide:bell-ring" class="w-3.5 h-3.5 text-amber-400" />
+              <span>Alert &amp; Webhook Watcher</span>
+            </button>
           </div>
         </div>
 
@@ -233,6 +261,13 @@
             >
               <Icon icon="lucide:shield-ban" class="w-3.5 h-3.5 text-emerald-400" />
               <span>Fail2ban Manager</span>
+            </button>
+            <button
+              @click="isSecurityLogModalOpen = true; activeToolMenu = null"
+              class="w-full px-3 py-1.5 hover:bg-[#1e2436] flex items-center space-x-2.5 text-rose-300 text-left cursor-pointer"
+            >
+              <Icon icon="lucide:radar" class="w-3.5 h-3.5 text-rose-400" />
+              <span>Analisis Log &amp; Ancaman</span>
             </button>
             <button
               @click="isSecurityModalOpen = true; activeToolMenu = null"
@@ -579,6 +614,17 @@
         </div>
       </button>
 
+      <!-- Open Security Log Analyzer Context Menu -->
+      <button
+        @click="closeContextMenu(); isSecurityLogModalOpen = true"
+        class="w-full flex items-center justify-between px-2.5 py-1.5 rounded hover:bg-rose-600 hover:text-white transition"
+      >
+        <div class="flex items-center space-x-2">
+          <span class="text-xs">📡</span>
+          <span>Analisis Log &amp; Ancaman</span>
+        </div>
+      </button>
+
       <!-- Open Security Auditor Context Menu -->
       <button
         @click="closeContextMenu(); isSecurityModalOpen = true"
@@ -844,6 +890,59 @@
         :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
         :initialUseSudo="tab.sessionConfig.username !== 'root'"
         @close="isFail2banModalOpen = false"
+        @open-security-log="isFail2banModalOpen = false; isSecurityLogModalOpen = true"
+      />
+
+      <!-- Security Log Analyzer & Timeline Modal (Plan 04) -->
+      <SecurityLogAnalyzerModal
+        v-if="isSecurityLogModalOpen"
+        :isOpen="isSecurityLogModalOpen"
+        :sessionId="tab.id"
+        :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
+        :initialUseSudo="tab.sessionConfig.username !== 'root'"
+        @close="isSecurityLogModalOpen = false"
+        @open-fail2ban="isSecurityLogModalOpen = false; isFail2banModalOpen = true"
+      />
+
+      <!-- Scheduled Backup & Restore Center Modal (Plan 05) -->
+      <BackupCenterModal
+        v-if="isBackupModalOpen"
+        :isOpen="isBackupModalOpen"
+        :sessionId="tab.id"
+        :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
+        :initialUseSudo="tab.sessionConfig.username !== 'root'"
+        @close="isBackupModalOpen = false"
+      />
+
+      <!-- App Deploy Profiles Modal (Plan 06) -->
+      <DeployProfilesModal
+        v-if="isDeployModalOpen"
+        :isOpen="isDeployModalOpen"
+        :sessionId="tab.id"
+        :vaultSessionId="tab.sessionConfig.id"
+        :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
+        @close="isDeployModalOpen = false"
+      />
+
+      <!-- Env & Config Diff Modal (Plan 07) -->
+      <EnvConfigDiffModal
+        v-if="isEnvDiffModalOpen"
+        :isOpen="isEnvDiffModalOpen"
+        :sessionId="tab.id"
+        :vaultSessionId="tab.sessionConfig.id"
+        :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
+        :initialUseSudo="tab.sessionConfig.username !== 'root'"
+        @close="isEnvDiffModalOpen = false"
+      />
+
+      <!-- Alerting Webhook & Watcher 24/7 Modal (Plan 08) -->
+      <AlertWebhookModal
+        v-if="isAlertWebhookModalOpen"
+        :isOpen="isAlertWebhookModalOpen"
+        :sessionId="tab.id"
+        :hostTitle="`${tab.sessionConfig.username}@${tab.sessionConfig.host}`"
+        :initialUseSudo="tab.sessionConfig.username !== 'root'"
+        @close="isAlertWebhookModalOpen = false"
       />
 
       <!-- Security & Hardening Auditor Modal -->
@@ -890,6 +989,11 @@ import FirewallPortsModal from './FirewallPortsModal.vue';
 import Fail2banManagerModal from './Fail2banManagerModal.vue';
 import NetworkSslModal from './NetworkSslModal.vue';
 import ReverseProxyModal from './ReverseProxyModal.vue';
+import SecurityLogAnalyzerModal from './SecurityLogAnalyzerModal.vue';
+import BackupCenterModal from './BackupCenterModal.vue';
+import DeployProfilesModal from './DeployProfilesModal.vue';
+import EnvConfigDiffModal from './EnvConfigDiffModal.vue';
+import AlertWebhookModal from './AlertWebhookModal.vue';
 import SecurityAuditorModal from './SecurityAuditorModal.vue';
 import ServerInstallerModal from './ServerInstallerModal.vue';
 
@@ -941,6 +1045,13 @@ const isNetworkModalOpen = ref(false);
 // Reverse Proxy & SSL Manager State
 const isReverseProxyModalOpen = ref(false);
 
+// Plan 04-08 Modal States
+const isSecurityLogModalOpen = ref(false);
+const isBackupModalOpen = ref(false);
+const isDeployModalOpen = ref(false);
+const isEnvDiffModalOpen = ref(false);
+const isAlertWebhookModalOpen = ref(false);
+
 // Security & Hardening Auditor State
 const isSecurityModalOpen = ref(false);
 
@@ -961,6 +1072,11 @@ const isAnyModalOpen = computed(() =>
   isFail2banModalOpen.value ||
   isNetworkModalOpen.value ||
   isReverseProxyModalOpen.value ||
+  isSecurityLogModalOpen.value ||
+  isBackupModalOpen.value ||
+  isDeployModalOpen.value ||
+  isEnvDiffModalOpen.value ||
+  isAlertWebhookModalOpen.value ||
   isSecurityModalOpen.value ||
   isInstallerModalOpen.value
 );
@@ -1891,13 +2007,24 @@ async function connectSsh() {
       }
     }
 
+    const { resolveJumpChain } = await import('../utils/fleetManager.js');
+    const jumpRes = resolveJumpChain(
+      props.tab.sessionConfig,
+      vaultStore.vault.sessions,
+      vaultStore.vault.keys,
+    );
+    if (jumpRes.error) {
+      throw new Error(jumpRes.error);
+    }
+
     const { cols, rows } = term;
     await tauriBridge.sshConnect(
       props.tab.id,
       props.tab.sessionConfig,
       keyItem,
       cols || 80,
-      rows || 24
+      rows || 24,
+      jumpRes.hops
     );
     if (seq !== connectSeq || isExplicitlyClosed || !term) {
       if (seq === connectSeq) isConnecting = false;

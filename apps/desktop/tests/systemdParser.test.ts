@@ -109,13 +109,12 @@ test('sanitizes unit names preventing command injection', () => {
   assert.equal(safeUnitName(''), '');
 });
 
-test('builds systemd commands with and without sudo', () => {
+test('builds systemd commands with non-interactive sudo without embedding password in argv', () => {
   assert.equal(buildSystemdCommand('systemctl status nginx'), 'systemctl status nginx');
-  assert.equal(buildSystemdCommand('systemctl restart nginx', true), 'sudo systemctl restart nginx');
-  assert.equal(
-    buildSystemdCommand('systemctl restart nginx', true, 'secret123'),
-    "echo 'secret123' | sudo -S systemctl restart nginx"
-  );
+  assert.equal(buildSystemdCommand('systemctl restart nginx', true), 'sudo -n systemctl restart nginx');
+  const withIgnoredPass = buildSystemdCommand('systemctl restart nginx', true, 'secret123');
+  assert.equal(withIgnoredPass, 'sudo -n systemctl restart nginx');
+  assert.ok(!withIgnoredPass.includes('secret123'));
 });
 
 test('correctly parses combined multi-section systemd output', () => {

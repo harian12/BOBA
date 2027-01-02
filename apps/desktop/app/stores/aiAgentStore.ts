@@ -414,6 +414,12 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
       keyItem = vaultStore.vault.keys.find(k => k.id === config.key_id);
     }
 
+    const { resolveJumpChain } = await import('../utils/fleetManager.js');
+    const jumpRes = resolveJumpChain(config, vaultStore.vault.sessions, vaultStore.vault.keys);
+    if (jumpRes.error) {
+      throw new Error(jumpRes.error);
+    }
+
     dialogStore.showToast(`Menghubungkan background SSH: ${config.name || config.host} (${config.host})...`, 'info', 2000);
     try {
       await tauriBridge.sshConnect(
@@ -421,7 +427,8 @@ export const useAiAgentStore = defineStore('aiAgent', () => {
         config,
         keyItem,
         80,
-        24
+        24,
+        jumpRes.hops
       );
       connectedAiSessions.add(aiSessId);
       return aiSessId;

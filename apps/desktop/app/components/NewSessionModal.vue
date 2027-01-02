@@ -195,6 +195,45 @@
                 />
               </div>
             </div>
+
+            <!-- ProxyJump / Bastion Host (Plan 3A) -->
+            <div class="pt-2 border-t border-boba-800/60 space-y-1.5">
+              <div class="flex items-center justify-between">
+                <label class="text-xs font-medium text-slate-300 flex items-center space-x-1.5">
+                  <Icon icon="lucide:route" class="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Jump Host / Bastion (ProxyJump, Opsional)</span>
+                </label>
+                <span
+                  v-if="missingJumpHost"
+                  class="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-700/60 text-rose-300 text-[10px]"
+                >
+                  Jump host tidak ditemukan
+                </span>
+              </div>
+              <select
+                v-model="form.jump_host_id"
+                class="w-full bg-boba-950 border border-boba-700 focus:border-boba-accent rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none"
+              >
+                <option value="">Koneksi langsung (tanpa bastion)</option>
+                <option
+                  v-for="cand in availableJumpHosts"
+                  :key="cand.id"
+                  :value="cand.id"
+                  :disabled="wouldCreateJumpCycle(form.id, cand.id, vaultStore.vault.sessions)"
+                >
+                  {{ cand.name || cand.host }} ({{ cand.username }}@{{ cand.host }}:{{ cand.port }}){{ wouldCreateJumpCycle(form.id, cand.id, vaultStore.vault.sessions) ? ' [loop / >3 hop]' : '' }}
+                </option>
+              </select>
+              <p v-if="jumpChainResolution?.error" class="text-[10px] text-rose-300">
+                {{ jumpChainResolution.error }}
+              </p>
+              <p v-else-if="jumpChainPreviewText" class="text-[10px] font-mono text-cyan-300/90 bg-cyan-950/30 border border-cyan-800/40 rounded px-2 py-1 break-all">
+                {{ jumpChainPreviewText }}
+              </p>
+              <p v-else class="text-[10px] text-slate-500">
+                Gunakan jika server berada di jaringan privat (mis. di belakang VPN WireGuard atau bastion). Maksimal 3 hop, host key diverifikasi di setiap hop.
+              </p>
+            </div>
           </div>
         </form>
 
@@ -347,6 +386,7 @@ import { ref, watch, computed, nextTick } from 'vue';
 import { Icon } from '@iconify/vue';
 import { useVaultStore } from '../stores/vaultStore.js';
 import { useDialogStore } from '../stores/dialogStore.js';
+import { resolveJumpChain, wouldCreateJumpCycle, formatJumpChainPreview } from '../utils/fleetManager.js';
 import type { SshSessionConfig } from '../types/index.js';
 
 const props = defineProps<{
@@ -387,7 +427,28 @@ const form = ref<SshSessionConfig>({
   sftp_auto_open: false,
   sftp_sudo: false,
   sftp_sudo_command: '',
+  jump_host_id: '',
   snippets: [],
+});
+
+const availableJumpHosts = computed(() => {
+  return vaultStore.vault.sessions.filter((s) => s.id !== form.value.id);
+});
+
+const missingJumpHost = computed(() => {
+  const jid = form.value.jump_host_id?.trim();
+  if (!jid) return false;
+  return !vaultStore.vault.sessions.some((s) => s.id === jid);
+});
+
+const jumpChainResolution = computed(() => {
+  if (!form.value.jump_host_id?.trim()) return null;
+  return resolveJumpChain(form.value, vaultStore.vault.sessions, vaultStore.vault.keys);
+});
+
+const jumpChainPreviewText = computed(() => {
+  if (!jumpChainResolution.value || jumpChainResolution.value.error) return '';
+  return formatJumpChainPreview(form.value, jumpChainResolution.value.chainSessions);
 });
 
 watch(
@@ -404,6 +465,7 @@ watch(
         if (!form.value.snippets) form.value.snippets = [];
         if (form.value.sftp_sudo === undefined) form.value.sftp_sudo = false;
         if (!form.value.sftp_sudo_command) form.value.sftp_sudo_command = '';
+        if (!form.value.jump_host_id) form.value.jump_host_id = '';
       } else {
         form.value = {
           id: `sess_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -532,6 +594,16 @@ async function handleSubmit() {
     return;
   }
 
+  if (jumpChainResolution.value?.error && !missingJumpHost.value) {
+    activeTab.value = 'general';
+    await dialogStore.alert({
+      title: 'Konfigurasi ProxyJump Tidak Valid',
+      description: jumpChainResolution.value.error,
+      variant: 'warning',
+    });
+    return;
+  }
+
   // If using key auth and inputted raw key, save key to vault first
   if (form.value.auth_type === 'key' && !form.value.key_id && rawKeyInput.value.trim()) {
     const keyId = `key_${Date.now()}`;
@@ -553,7 +625,10 @@ async function handleSubmit() {
     });
   }
 
-  await vaultStore.saveSession({ ...form.value });
+  await vaultStore.saveSession({
+    ...form.value,
+    jump_host_id: form.value.jump_host_id || undefined,
+  });
   emit('close');
 }
 </script>

@@ -144,9 +144,37 @@ export const useSessionStore = defineStore('session', () => {
     activeTabId.value = newTab.id;
   }
 
+  function openFleetTab() {
+    const existing = tabs.value.find(t => t.type === 'fleet');
+    if (existing) {
+      activeTabId.value = existing.id;
+      return;
+    }
+    const fleetTab: ActiveTab = {
+      id: 'fleet_overview',
+      type: 'fleet',
+      title: 'Fleet Overview',
+      sessionConfig: {
+        id: 'fleet_overview',
+        folder_id: null,
+        name: 'Fleet Overview',
+        host: 'multi-server',
+        port: 22,
+        username: '',
+        auth_type: 'password',
+        sftp_auto_open: false,
+      },
+      connected: true,
+      sftpOpen: false,
+      currentRemotePath: '',
+    };
+    tabs.value.push(fleetTab);
+    activeTabId.value = fleetTab.id;
+  }
+
   function duplicateTab(tabId: string) {
     const sourceTab = tabs.value.find(t => t.id === tabId);
-    if (!sourceTab) return;
+    if (!sourceTab || sourceTab.type === 'fleet') return;
 
     if (sourceTab.type === 'dbms' && sourceTab.dbConnection) {
       openDbmsTab(sourceTab.dbConnection);
@@ -271,6 +299,7 @@ export const useSessionStore = defineStore('session', () => {
     openSession,
     openEditorTab,
     openSftpTab,
+    openFleetTab,
     openDbmsTab,
     duplicateTab,
     closeTab,

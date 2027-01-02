@@ -94,14 +94,13 @@ test('quotes names so spaces and quotes cannot break out of the shell', () => {
   assert.equal(injected, "tail -n 10 'x.log; rm -rf /'");
 });
 
-test('wraps log commands in sudo consistently with the docker feature', () => {
+test('wraps log commands in non-interactive sudo without embedding password in argv', () => {
   const target = { kind: 'docker', name: 'web' } as const;
   assert.equal(buildLogCommandWithSudo(target, 200, false, false), "docker logs --tail 200 'web'");
   assert.equal(buildLogCommandWithSudo(target, 200, false, true), "sudo -n docker logs --tail 200 'web'");
-  assert.equal(
-    buildLogCommandWithSudo(target, 200, false, true, "s3cr3t"),
-    "echo 's3cr3t' | sudo -S -p '' docker logs --tail 200 'web'"
-  );
+  const withIgnoredPass = buildLogCommandWithSudo(target, 200, false, true, "s3cr3t");
+  assert.equal(withIgnoredPass, "sudo -n docker logs --tail 200 'web'");
+  assert.ok(!withIgnoredPass.includes('s3cr3t'));
 });
 
 test('pm2 log path helper points at the pm2 out log', () => {

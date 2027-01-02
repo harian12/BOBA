@@ -50,6 +50,21 @@
         >
           <Icon icon="lucide:folder-sync" class="w-5 h-5" />
         </button>
+
+        <!-- Mode 4: Fleet / Multi-Server Overview & Broadcast -->
+        <button
+          @click="sessionStore.openFleetTab()"
+          :class="[
+            'w-9 h-9 flex items-center justify-center rounded-lg transition relative',
+            sessionStore.activeTab?.type === 'fleet'
+              ? 'bg-boba-800 text-cyan-300 shadow-md border border-cyan-500/30'
+              : 'text-slate-400 hover:text-cyan-300 hover:bg-boba-850'
+          ]"
+          title="Fleet Overview & Broadcast Command (Multi-Server)"
+        >
+          <Icon icon="lucide:layout-grid" class="w-5 h-5" />
+          <span v-if="sessionStore.activeTab?.type === 'fleet'" class="absolute left-0 top-2 bottom-2 w-1 bg-cyan-400 rounded-r"></span>
+        </button>
       </div>
 
       <!-- Bottom Tools: Keys, Security, Sync, Lock, Update -->

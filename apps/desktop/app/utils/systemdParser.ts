@@ -246,15 +246,12 @@ export function parseCombinedSystemdOutput(output: string): SystemdAllData {
 }
 
 /**
- * Builds systemd execution command with optional sudo support.
+ * Builds non-interactive systemd execution command with optional `sudo -n`.
+ * Passwords must never be embedded in argv; use `sshExecSudoCommand` for stdin sudo.
  */
-export function buildSystemdCommand(baseCmd: string, useSudo: boolean = false, sudoPass?: string): string {
+export function buildSystemdCommand(baseCmd: string, useSudo: boolean = false, _sudoPass?: string): string {
   if (!useSudo) {
     return baseCmd;
   }
-  if (sudoPass && sudoPass.trim()) {
-    const escaped = sudoPass.replace(/'/g, "'\\''");
-    return `echo '${escaped}' | sudo -S ${baseCmd}`;
-  }
-  return `sudo ${baseCmd}`;
+  return `sudo -n ${baseCmd}`;
 }

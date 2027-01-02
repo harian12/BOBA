@@ -37,6 +37,14 @@
       </div>
     </div>
 
+    <AlertWebhookModal
+      v-if="isAlertModalOpen"
+      :is-open="isAlertModalOpen"
+      :session-id="currentSessionId"
+      :host-title="currentHostTitle"
+      @close="isAlertModalOpen = false; webhookChannelsCacheTs = 0"
+    />
+
     <!-- Apps & Logs Tab -->
     <div v-if="activeTab === 'apps'" class="flex-1 min-h-0 flex flex-col">
       <AppLogViewer
@@ -152,6 +160,16 @@
               aria-label="Kosongkan riwayat grafik"
             >
               <Icon icon="lucide:rotate-ccw" class="w-3.5 h-3.5" />
+            </button>
+
+            <!-- Alert & Webhook Settings -->
+            <button
+              @click="isAlertModalOpen = true"
+              class="px-2.5 py-1.5 bg-amber-950/50 hover:bg-amber-900/60 border border-amber-700/50 text-amber-200 rounded-lg text-[12px] font-medium transition-colors flex items-center gap-1.5"
+              title="Konfigurasi Alert Webhook & Watcher 24/7"
+            >
+              <Icon icon="lucide:bell-ring" class="w-3.5 h-3.5 text-amber-300" />
+              <span class="hidden sm:inline">Alert</span>
             </button>
 
             <!-- AI Diagnosis -->
@@ -524,6 +542,8 @@ import MetricKpiCard from './MetricKpiCard.vue';
 import MetricChartCard, { type ChartSeriesInput, type ChartReferenceLine } from './MetricChartCard.vue';
 import AiDiagnosisPanel from './AiDiagnosisPanel.vue';
 import WindowControls from './WindowControls.vue';
+import AlertWebhookModal from './AlertWebhookModal.vue';
+import { formatWebhookPayload, shouldDispatchLevel, type WebhookChannelMeta } from '../utils/alertWebhooks';
 import type { ServerMetricsFull } from '../utils/monitoringParser';
 import {
   assessThresholds,
@@ -554,6 +574,7 @@ const aiAgentStore = useAiAgentStore();
 
 const currentSessionId = ref(props.sessionId);
 const currentHostTitle = ref(props.hostTitle);
+const isAlertModalOpen = ref(false);
 const effectiveWindowLabel = computed(
   () => props.windowLabel || `monitoring-${props.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
 );
@@ -712,6 +733,21 @@ function formatClock(date: Date): string {
   return `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}:${date.getSeconds().toString().padStart(2, '0')}`;
 }
 
+let webhookChannelsCache: WebhookChannelMeta[] = [];
+let webhookChannelsCacheTs = 0;
+const WEBHOOK_CACHE_TTL_MS = 15_000;
+
+async function getCachedWebhookChannels(): Promise<WebhookChannelMeta[]> {
+  const now = Date.now();
+  if (now - webhookChannelsCacheTs < WEBHOOK_CACHE_TTL_MS) {
+    return webhookChannelsCache;
+  }
+  const rawChannels = await tauriBridge.localStateLoad('alert_channels.json');
+  webhookChannelsCache = rawChannels ? (JSON.parse(rawChannels) as WebhookChannelMeta[]) : [];
+  webhookChannelsCacheTs = now;
+  return webhookChannelsCache;
+}
+
 async function pushAlertEvents(events: AlertEvent[]) {
   if (!events.length) return;
   const at = formatClock(new Date());
@@ -733,6 +769,37 @@ async function pushAlertEvents(events: AlertEvent[]) {
     } catch {
       /* in-window log already records it */
     }
+  }
+
+  // Relay alerts to enabled desktop webhook channels (Plan 08A)
+  try {
+    const channels = await getCachedWebhookChannels();
+    for (const ch of channels) {
+      if (!ch.enabled) continue;
+      for (const e of events) {
+        if (!shouldDispatchLevel(e.to, ch.minLevel, e.kind, ch.sendRecovery)) continue;
+        const payloadJson = formatWebhookPayload(ch.kind, {
+          hostTitle: currentHostTitle.value,
+          kind: e.kind,
+          level: e.to,
+          title: e.title,
+          body: e.body,
+          timestampIso: new Date().toISOString(),
+        });
+        tauriBridge
+          .webhookSendAlert({
+            channelId: ch.id,
+            kind: ch.kind,
+            telegramChatId: ch.telegramChatId || null,
+            payloadJson,
+          })
+          .catch(() => {
+            /* do not interrupt monitoring UI on webhook failure */
+          });
+      }
+    }
+  } catch {
+    /* ignore missing channel config */
   }
 }
 

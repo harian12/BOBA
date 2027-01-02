@@ -3863,12 +3863,18 @@ async function ensureLeftConnected(): Promise<string> {
   if (config.auth_type === 'key' && config.key_id) {
     keyItem = vaultStore.vault.keys.find(k => k.id === config.key_id);
   }
+  const { resolveJumpChain } = await import('../utils/fleetManager.js');
+  const leftJump = resolveJumpChain(config, vaultStore.vault.sessions, vaultStore.vault.keys);
+  if (leftJump.error) {
+    throw new Error(leftJump.error);
+  }
   await tauriBridge.sshConnect(
     sftpLeftId,
     config,
     keyItem,
     80,
-    24
+    24,
+    leftJump.hops
   );
   backgroundConnectedSessions.value.add(sftpLeftId);
   return sftpLeftId;
@@ -4098,12 +4104,19 @@ async function ensureConnected(): Promise<string> {
     keyItem = vaultStore.vault.keys.find(k => k.id === config.key_id);
   }
 
+  const { resolveJumpChain } = await import('../utils/fleetManager.js');
+  const rightJump = resolveJumpChain(config, vaultStore.vault.sessions, vaultStore.vault.keys);
+  if (rightJump.error) {
+    throw new Error(rightJump.error);
+  }
+
   await tauriBridge.sshConnect(
     activeId,
     config,
     keyItem,
     80,
-    24
+    24,
+    rightJump.hops
   );
   backgroundConnectedSessions.value.add(activeId);
   return activeId;

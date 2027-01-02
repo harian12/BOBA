@@ -444,12 +444,64 @@ impl Handler for ClientHandler {
     }
 }
 
+pub const MAX_JUMP_HOPS: usize = 3;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct JumpHop {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EphemeralExecResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FleetProbeResult {
+    pub metrics: ServerMetricsFull,
+    pub latency_ms: u64,
+    pub reused_active: bool,
+}
+
+pub fn validate_jump_hops(hops: &[JumpHop]) -> Result<(), String> {
+    if hops.len() > MAX_JUMP_HOPS {
+        return Err(format!(
+            "Rantai ProxyJump terlalu panjang ({} hop, maksimal {} hop).",
+            hops.len(),
+            MAX_JUMP_HOPS
+        ));
+    }
+    for (idx, hop) in hops.iter().enumerate() {
+        if hop.host.trim().is_empty() {
+            return Err(format!("Host pada jump hop #{} kosong.", idx + 1));
+        }
+        if hop.port == 0 {
+            return Err(format!("Port pada jump hop #{} tidak valid.", idx + 1));
+        }
+        if hop.username.trim().is_empty() {
+            return Err(format!("Username pada jump hop #{} kosong.", idx + 1));
+        }
+    }
+    Ok(())
+}
+
 pub struct ActiveSession {
     pub conn_id: u64,
     pub session_id: String,
     pub input_tx: mpsc::UnboundedSender<Vec<u8>>,
     pub resize_tx: mpsc::UnboundedSender<(u32, u32)>,
     pub session_handle: Arc<TokioMutex<client::Handle<ClientHandler>>>,
+    /// Intermediate ProxyJump handles kept alive for the lifetime of this session.
+    pub _jump_handles: Vec<Arc<TokioMutex<client::Handle<ClientHandler>>>>,
     /// Dedicated SFTP channel for browsing/metadata/editor (kept separate from bulk transfers)
     pub sftp: Option<Arc<SftpSession>>,
     /// Dedicated pool of pipelined `RawSftpSession` channels for bulk file/folder transfers
@@ -637,21 +689,7 @@ impl SshManager {
 
     pub const DEFAULT_SUDO_SFTP_CMD: &'static str = "sudo -n sh -c 'for p in /usr/libexec/openssh/sftp-server /usr/lib/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do [ -x \"$p\" ] && exec \"$p\"; done; exec sftp-server'";
 
-    pub async fn connect_async(
-        &self,
-        app: AppHandle,
-        session_id: String,
-        host: String,
-        port: u16,
-        username: String,
-        password: Option<String>,
-        private_key: Option<String>,
-        passphrase: Option<String>,
-        cols: u32,
-        rows: u32,
-        sftp_sudo: Option<bool>,
-        sftp_sudo_command: Option<String>,
-    ) -> Result<(), String> {
+    fn build_ssh_client_config() -> Arc<client::Config> {
         let mut ssh_config = client::Config::default();
         ssh_config.keepalive_interval = Some(std::time::Duration::from_secs(15));
         ssh_config.keepalive_max = 4;
@@ -666,57 +704,244 @@ impl SshManager {
             russh::cipher::AES_192_CTR,
             russh::cipher::AES_128_CTR,
         ]);
-        let config = Arc::new(ssh_config);
+        Arc::new(ssh_config)
+    }
+
+    async fn authenticate_handle(
+        session: &mut client::Handle<ClientHandler>,
+        label: &str,
+        username: &str,
+        password: Option<&str>,
+        private_key: Option<&str>,
+        passphrase: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let mut auth_ok = false;
+        if let Some(pk_data) = private_key {
+            let key_pair = Self::parse_private_key(pk_data, passphrase)
+                .map_err(|e| format!("{} — {}", label, e))?;
+            auth_ok = tokio::time::timeout(
+                timeout,
+                session.authenticate_publickey(username.to_string(), Arc::new(key_pair)),
+            )
+            .await
+            .map_err(|_| format!("{} — SSH key auth timed out", label))?
+            .map_err(|e| format!("{} — SSH Key Auth Error: {}", label, e))?;
+        } else if let Some(pass) = password {
+            auth_ok = tokio::time::timeout(
+                timeout,
+                session.authenticate_password(username.to_string(), pass.to_string()),
+            )
+            .await
+            .map_err(|_| format!("{} — Password auth timed out", label))?
+            .map_err(|e| format!("{} — Password auth error: {}", label, e))?;
+        }
+
+        if !auth_ok {
+            return Err(format!(
+                "{} — Authentication failed: invalid credentials or key not accepted",
+                label
+            ));
+        }
+        Ok(())
+    }
+
+    async fn open_and_auth_ssh_session(
+        app: &AppHandle,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: Option<&str>,
+        private_key: Option<&str>,
+        passphrase: Option<&str>,
+        jump_hops: Option<&[JumpHop]>,
+        connect_timeout: std::time::Duration,
+        handshake_timeout: std::time::Duration,
+    ) -> Result<
+        (
+            client::Handle<ClientHandler>,
+            Vec<Arc<TokioMutex<client::Handle<ClientHandler>>>>,
+        ),
+        String,
+    > {
+        let hops = jump_hops.unwrap_or(&[]);
+        validate_jump_hops(hops)?;
+
         let known_hosts_path = app
             .path()
             .app_data_dir()
             .ok()
             .map(|d| d.join("known_hosts.json"));
+        let config = Self::build_ssh_client_config();
+
+        let mut jump_handles: Vec<Arc<TokioMutex<client::Handle<ClientHandler>>>> = Vec::new();
+        let mut prev_handle: Option<client::Handle<ClientHandler>> = None;
+
+        for (idx, hop) in hops.iter().enumerate() {
+            let hop_label = format!("Jump hop {} ({}:{})", idx + 1, hop.host, hop.port);
+            let sh = ClientHandler {
+                host: hop.host.clone(),
+                port: hop.port,
+                known_hosts_path: known_hosts_path.clone(),
+            };
+            let mut handle = if let Some(prev) = prev_handle.take() {
+                let ch = tokio::time::timeout(
+                    connect_timeout,
+                    prev.channel_open_direct_tcpip(&hop.host, hop.port as u32, "127.0.0.1", 0),
+                )
+                .await
+                .map_err(|_| format!("{} — ProxyJump channel timed out", hop_label))?
+                .map_err(|e| format!("{} — ProxyJump channel failed: {}", hop_label, e))?;
+                jump_handles.push(Arc::new(TokioMutex::new(prev)));
+                tokio::time::timeout(
+                    handshake_timeout,
+                    client::connect_stream(config.clone(), ch.into_stream(), sh),
+                )
+                .await
+                .map_err(|_| format!("{} — SSH handshake timed out", hop_label))?
+                .map_err(|e| {
+                    format!(
+                        "{} — Connection error (host key berubah atau jaringan terputus): {}",
+                        hop_label, e
+                    )
+                })?
+            } else {
+                let socket = tokio::time::timeout(
+                    connect_timeout,
+                    tokio::net::TcpStream::connect((hop.host.as_str(), hop.port)),
+                )
+                .await
+                .map_err(|_| format!("{} — Connection timed out", hop_label))?
+                .map_err(|e| format!("{} — Connection error: {}", hop_label, e))?;
+                let _ = socket.set_nodelay(true);
+                tokio::time::timeout(
+                    handshake_timeout,
+                    client::connect_stream(config.clone(), socket, sh),
+                )
+                .await
+                .map_err(|_| format!("{} — SSH handshake timed out", hop_label))?
+                .map_err(|e| {
+                    format!(
+                        "{} — Connection error (host key berubah atau jaringan terputus): {}",
+                        hop_label, e
+                    )
+                })?
+            };
+
+            Self::authenticate_handle(
+                &mut handle,
+                &hop_label,
+                &hop.username,
+                hop.password.as_deref(),
+                hop.private_key.as_deref(),
+                hop.passphrase.as_deref(),
+                connect_timeout,
+            )
+            .await?;
+
+            prev_handle = Some(handle);
+        }
+
+        let target_label = format!("Target {}:{}", host, port);
         let sh = ClientHandler {
-            host: host.clone(),
+            host: host.to_string(),
             port,
             known_hosts_path,
         };
+        let mut target_handle = if let Some(prev) = prev_handle.take() {
+            let ch = tokio::time::timeout(
+                connect_timeout,
+                prev.channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0),
+            )
+            .await
+            .map_err(|_| format!("{} — ProxyJump tunnel timed out", target_label))?
+            .map_err(|e| format!("{} — ProxyJump tunnel failed: {}", target_label, e))?;
+            jump_handles.push(Arc::new(TokioMutex::new(prev)));
+            tokio::time::timeout(
+                handshake_timeout,
+                client::connect_stream(config, ch.into_stream(), sh),
+            )
+            .await
+            .map_err(|_| format!("{} — SSH handshake timed out", target_label))?
+            .map_err(|e| {
+                format!(
+                    "Connection error (kemungkinan host key berubah atau jaringan terputus): {}",
+                    e
+                )
+            })?
+        } else {
+            let socket = tokio::time::timeout(
+                connect_timeout,
+                tokio::net::TcpStream::connect((host, port)),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "Connection timed out to {}:{} after {}s",
+                    host,
+                    port,
+                    connect_timeout.as_secs()
+                )
+            })?
+            .map_err(|e| format!("Connection error: {}", e))?;
+            let _ = socket.set_nodelay(true);
+            tokio::time::timeout(
+                handshake_timeout,
+                client::connect_stream(config, socket, sh),
+            )
+            .await
+            .map_err(|_| format!("SSH handshake timed out after {}s", handshake_timeout.as_secs()))?
+            .map_err(|e| {
+                format!(
+                    "Connection error (kemungkinan host key berubah atau jaringan terputus): {}",
+                    e
+                )
+            })?
+        };
 
-        let socket = tokio::time::timeout(
+        Self::authenticate_handle(
+            &mut target_handle,
+            &target_label,
+            username,
+            password,
+            private_key,
+            passphrase,
+            connect_timeout,
+        )
+        .await?;
+
+        Ok((target_handle, jump_handles))
+    }
+
+    pub async fn connect_async(
+        &self,
+        app: AppHandle,
+        session_id: String,
+        host: String,
+        port: u16,
+        username: String,
+        password: Option<String>,
+        private_key: Option<String>,
+        passphrase: Option<String>,
+        cols: u32,
+        rows: u32,
+        sftp_sudo: Option<bool>,
+        sftp_sudo_command: Option<String>,
+        jump_hops: Option<Vec<JumpHop>>,
+    ) -> Result<(), String> {
+        let (session, jump_handles) = Self::open_and_auth_ssh_session(
+            &app,
+            &host,
+            port,
+            &username,
+            password.as_deref(),
+            private_key.as_deref(),
+            passphrase.as_deref(),
+            jump_hops.as_deref(),
             std::time::Duration::from_secs(20),
-            tokio::net::TcpStream::connect((host.as_str(), port)),
-        )
-        .await
-        .map_err(|_| format!("Connection timed out to {}:{} after 20s", host, port))?
-        .map_err(|e| format!("Connection error: {}", e))?;
-        let _ = socket.set_nodelay(true);
-        let mut session = tokio::time::timeout(
             std::time::Duration::from_secs(25),
-            client::connect_stream(config, socket, sh),
         )
-        .await
-        .map_err(|_| "SSH handshake timed out after 25s".to_string())?
-        .map_err(|e| format!("Connection error (kemungkinan host key berubah atau jaringan terputus): {}", e))?;
-
-        let mut auth_ok = false;
-        if let Some(pk_data) = private_key {
-            let key_pair = Self::parse_private_key(&pk_data, passphrase.as_deref())?;
-            auth_ok = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                session.authenticate_publickey(username.clone(), Arc::new(key_pair)),
-            )
-            .await
-            .map_err(|_| "SSH key auth timed out after 20s".to_string())?
-            .map_err(|e| format!("SSH Key Auth Error: {}", e))?;
-        } else if let Some(ref pass) = password {
-            auth_ok = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                session.authenticate_password(username.clone(), pass.clone()),
-            )
-            .await
-            .map_err(|_| "Password auth timed out after 20s".to_string())?
-            .map_err(|e| format!("Password auth error: {}", e))?;
-        }
-
-        if !auth_ok {
-            return Err("Authentication failed: invalid credentials or key not accepted".into());
-        }
+        .await?;
 
         // Try early open SFTP channel
         let mut sftp_client_opt = None;
@@ -770,6 +995,7 @@ impl SshManager {
             input_tx,
             resize_tx,
             session_handle: Arc::new(TokioMutex::new(session)),
+            _jump_handles: jump_handles,
             sftp: sftp_client_opt,
             transfer_pool: Vec::new(),
             transfer_rr: Arc::new(AtomicUsize::new(0)),
@@ -1278,17 +1504,7 @@ fi
         Ok(metrics)
     }
 
-    /// Fetch full server metrics with delta-based CPU/iowait & network throughput,
-    /// /proc/meminfo RAM/Swap accuracy, root disk availability, and Top 10 processes.
-    pub async fn get_metrics_full(&self, session_id: &str) -> Result<ServerMetricsFull, String> {
-        let prev_cache = self
-            .metrics_cache
-            .lock()
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
-        let need_cpu_sample = prev_cache.cpu.is_none();
-
+    fn build_metrics_full_script(need_cpu_sample: bool) -> String {
         let sleep_block = if need_cpu_sample {
             r#"
 if [ -r /proc/stat ]; then
@@ -1301,7 +1517,7 @@ fi
             ""
         };
 
-        let script = format!(
+        format!(
             r#"
 export LC_ALL=C
 if [ -r /proc/stat ]; then
@@ -1340,12 +1556,17 @@ echo "---TOPPROC---"
 (ps -eo pid,user,%cpu,%mem,args --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm 2>/dev/null) | awk 'NR>1 && NR<=11{{print}}'
 "#,
             sleep_block
-        );
+        )
+    }
 
-        let output = self
-            .exec_command_timeout(session_id, &script, std::time::Duration::from_secs(15))
-            .await?;
-        let now = Instant::now();
+    fn parse_metrics_full_output(
+        output: &str,
+    ) -> (
+        ServerMetricsFull,
+        Option<CpuCounterSample>,
+        Option<CpuCounterSample>,
+        Option<(u64, u64)>,
+    ) {
         let mut metrics = ServerMetricsFull::default();
 
         let mut procstat1: Option<CpuCounterSample> = None;
@@ -1510,20 +1731,45 @@ echo "---TOPPROC---"
             }
         }
 
+        if let (Some(p1), Some(p2)) = (procstat1, procstat2) {
+            if let Some((usage, iowait)) = compute_cpu_delta(p1, p2) {
+                metrics.cpu_usage = usage;
+                metrics.cpu_iowait = iowait;
+            }
+        }
+
+        (metrics, procstat1, procstat2, current_net)
+    }
+
+    /// Fetch full server metrics with delta-based CPU/iowait & network throughput,
+    /// /proc/meminfo RAM/Swap accuracy, root disk availability, and Top 10 processes.
+    pub async fn get_metrics_full(&self, session_id: &str) -> Result<ServerMetricsFull, String> {
+        let prev_cache = self
+            .metrics_cache
+            .lock()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        let need_cpu_sample = prev_cache.cpu.is_none();
+        let script = Self::build_metrics_full_script(need_cpu_sample);
+
+        let output = self
+            .exec_command_timeout(session_id, &script, std::time::Duration::from_secs(15))
+            .await?;
+        let now = Instant::now();
+        let (mut metrics, procstat1, procstat2, current_net) = Self::parse_metrics_full_output(&output);
+
         // Update cached delta counters for accurate instantaneous CPU & network rates.
         let mut cache = self.metrics_cache.lock();
         let entry = cache.entry(session_id.to_string()).or_default();
 
         if let Some(curr) = procstat2.or(procstat1) {
-            if let (Some(p1), Some(p2)) = (procstat1, procstat2) {
-                if let Some((usage, iowait)) = compute_cpu_delta(p1, p2) {
-                    metrics.cpu_usage = usage;
-                    metrics.cpu_iowait = iowait;
-                }
-            } else if let Some(prev) = entry.cpu {
-                if let Some((usage, iowait)) = compute_cpu_delta(prev, curr) {
-                    metrics.cpu_usage = usage;
-                    metrics.cpu_iowait = iowait;
+            if procstat1.is_none() || procstat2.is_none() {
+                if let Some(prev) = entry.cpu {
+                    if let Some((usage, iowait)) = compute_cpu_delta(prev, curr) {
+                        metrics.cpu_usage = usage;
+                        metrics.cpu_iowait = iowait;
+                    }
                 }
             }
             entry.cpu = Some(curr);
@@ -1546,6 +1792,259 @@ echo "---TOPPROC---"
         }
 
         Ok(metrics)
+    }
+
+    async fn open_ephemeral_channel(
+        handle: &client::Handle<ClientHandler>,
+        command: &str,
+    ) -> Result<russh::Channel<client::Msg>, String> {
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("Failed to open exec channel: {}", e))?;
+        channel
+            .exec(true, command.to_string())
+            .await
+            .map_err(|e| format!("Failed to exec command: {}", e))?;
+        Ok(channel)
+    }
+
+    async fn await_ephemeral_channel(
+        mut channel: russh::Channel<client::Msg>,
+        started: Instant,
+        stdin_data: Option<&str>,
+        timeout: std::time::Duration,
+        max_stdout: usize,
+        max_stderr: usize,
+    ) -> Result<EphemeralExecResult, String> {
+        let stdin_owned = stdin_data.map(|s| s.to_string());
+
+        let fut = async move {
+            if let Some(input) = stdin_owned {
+                let _ = channel.data(input.as_bytes()).await;
+                let _ = channel.eof().await;
+            }
+
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_code: i32 = 0;
+            let mut saw_exit = false;
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if stdout.len() < max_stdout {
+                            let rem = max_stdout - stdout.len();
+                            stdout.extend_from_slice(&data[..data.len().min(rem)]);
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, .. } => {
+                        if stderr.len() < max_stderr {
+                            let rem = max_stderr - stderr.len();
+                            stderr.extend_from_slice(&data[..data.len().min(rem)]);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => {
+                        exit_code = exit_status as i32;
+                        saw_exit = true;
+                    }
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+
+            Ok::<EphemeralExecResult, String>(EphemeralExecResult {
+                stdout: String::from_utf8_lossy(&stdout).to_string(),
+                stderr: String::from_utf8_lossy(&stderr).to_string(),
+                exit_code: if saw_exit { exit_code } else { 0 },
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            })
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Ok(EphemeralExecResult {
+                stdout: String::new(),
+                stderr: format!("Perintah timeout setelah {} detik", timeout.as_secs()),
+                exit_code: 124,
+                timed_out: true,
+                duration_ms: started.elapsed().as_millis() as u64,
+            }),
+        }
+    }
+
+    async fn run_ephemeral_channel_command(
+        handle: &client::Handle<ClientHandler>,
+        command: &str,
+        stdin_data: Option<&str>,
+        timeout: std::time::Duration,
+        max_stdout: usize,
+        max_stderr: usize,
+    ) -> Result<EphemeralExecResult, String> {
+        let started = Instant::now();
+        let channel = Self::open_ephemeral_channel(handle, command).await?;
+        Self::await_ephemeral_channel(channel, started, stdin_data, timeout, max_stdout, max_stderr)
+            .await
+    }
+
+    async fn disconnect_ephemeral_handles(
+        target: client::Handle<ClientHandler>,
+        jump_handles: Vec<Arc<TokioMutex<client::Handle<ClientHandler>>>>,
+        reason: &str,
+    ) {
+        let _ = target
+            .disconnect(russh::Disconnect::ByApplication, reason, "en")
+            .await;
+        for jh in jump_handles.into_iter().rev() {
+            let guard = jh.lock().await;
+            let _ = guard
+                .disconnect(russh::Disconnect::ByApplication, reason, "en")
+                .await;
+        }
+    }
+
+    pub async fn fleet_probe(
+        &self,
+        app: &AppHandle,
+        active_session_id: Option<&str>,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: Option<&str>,
+        private_key: Option<&str>,
+        passphrase: Option<&str>,
+        jump_hops: Option<&[JumpHop]>,
+    ) -> Result<FleetProbeResult, String> {
+        let started = Instant::now();
+        if let Some(sid) = active_session_id {
+            if self.has_active_session(sid) {
+                if let Ok(metrics) = self.get_metrics_full(sid).await {
+                    return Ok(FleetProbeResult {
+                        metrics,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        reused_active: true,
+                    });
+                }
+            }
+        }
+
+        let (handle, jump_handles) = Self::open_and_auth_ssh_session(
+            app,
+            host,
+            port,
+            username,
+            password,
+            private_key,
+            passphrase,
+            jump_hops,
+            std::time::Duration::from_secs(8),
+            std::time::Duration::from_secs(10),
+        )
+        .await?;
+
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let script = Self::build_metrics_full_script(true);
+        let res = Self::run_ephemeral_channel_command(
+            &handle,
+            &script,
+            None,
+            std::time::Duration::from_secs(10),
+            512 * 1024,
+            128 * 1024,
+        )
+        .await;
+
+        Self::disconnect_ephemeral_handles(handle, jump_handles, "probe complete").await;
+
+        let exec_res = res?;
+        if exec_res.timed_out {
+            return Err("Timeout mengambil metrik server".to_string());
+        }
+        let (metrics, _, _, _) = Self::parse_metrics_full_output(&exec_res.stdout);
+        Ok(FleetProbeResult {
+            metrics,
+            latency_ms,
+            reused_active: false,
+        })
+    }
+
+    pub async fn exec_ephemeral(
+        &self,
+        app: &AppHandle,
+        active_session_id: Option<&str>,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: Option<&str>,
+        private_key: Option<&str>,
+        passphrase: Option<&str>,
+        jump_hops: Option<&[JumpHop]>,
+        command: &str,
+        stdin_data: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<EphemeralExecResult, String> {
+        let clamped_secs = timeout_secs.clamp(5, 300);
+        let timeout = std::time::Duration::from_secs(clamped_secs);
+
+        if let Some(sid) = active_session_id {
+            let handle_opt = {
+                let sessions = self.sessions.lock();
+                sessions.get(sid).map(|s| s.session_handle.clone())
+            };
+            if let Some(handle_arc) = handle_opt {
+                let started = Instant::now();
+                // Lock ONLY while opening the channel and sending exec; drop the handle mutex
+                // immediately so long-running broadcast commands never block SFTP/exec/tunnels.
+                let opened_opt = {
+                    let handle = handle_arc.lock().await;
+                    if handle.is_closed() {
+                        None
+                    } else {
+                        Some(Self::open_ephemeral_channel(&handle, command).await?)
+                    }
+                };
+                if let Some(channel) = opened_opt {
+                    return Self::await_ephemeral_channel(
+                        channel,
+                        started,
+                        stdin_data,
+                        timeout,
+                        4 * 1024 * 1024,
+                        1 * 1024 * 1024,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let (handle, jump_handles) = Self::open_and_auth_ssh_session(
+            app,
+            host,
+            port,
+            username,
+            password,
+            private_key,
+            passphrase,
+            jump_hops,
+            std::time::Duration::from_secs(12),
+            std::time::Duration::from_secs(15),
+        )
+        .await?;
+
+        let res = Self::run_ephemeral_channel_command(
+            &handle,
+            command,
+            stdin_data,
+            timeout,
+            4 * 1024 * 1024,
+            1 * 1024 * 1024,
+        )
+        .await;
+
+        Self::disconnect_ephemeral_handles(handle, jump_handles, "broadcast complete").await;
+
+        res
     }
 
     /// Enumerate running applications from the three log-capable runtimes.
@@ -6738,5 +7237,43 @@ echo "---END---"
                 notify.notify_waiters();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod jump_hop_tests {
+    use super::*;
+
+    fn mk_hop(host: &str, port: u16, user: &str) -> JumpHop {
+        JumpHop {
+            host: host.into(),
+            port,
+            username: user.into(),
+            password: None,
+            private_key: None,
+            passphrase: None,
+        }
+    }
+
+    #[test]
+    fn test_validate_jump_hops_limits() {
+        assert!(validate_jump_hops(&[]).is_ok());
+        assert!(validate_jump_hops(&[mk_hop("b1", 22, "root")]).is_ok());
+        assert!(validate_jump_hops(&[
+            mk_hop("b1", 22, "root"),
+            mk_hop("b2", 22, "root"),
+            mk_hop("b3", 22, "root"),
+        ])
+        .is_ok());
+        assert!(validate_jump_hops(&[
+            mk_hop("b1", 22, "root"),
+            mk_hop("b2", 22, "root"),
+            mk_hop("b3", 22, "root"),
+            mk_hop("b4", 22, "root"),
+        ])
+        .is_err());
+        assert!(validate_jump_hops(&[mk_hop("", 22, "root")]).is_err());
+        assert!(validate_jump_hops(&[mk_hop("b1", 0, "root")]).is_err());
+        assert!(validate_jump_hops(&[mk_hop("b1", 22, "")]).is_err());
     }
 }

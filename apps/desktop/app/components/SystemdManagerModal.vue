@@ -1834,11 +1834,11 @@ function analyzeCatWithAI() {
   aiAgentStore.sendPromptWithContext(prompt, props.sessionId);
 }
 
-// LIVE TAIL TERMINAL
+// LIVE TAIL TERMINAL (interactive PTY may prompt for sudo password normally)
 async function openLiveTailTerminal(u: SystemdUnit) {
   const safe = safeUnitName(u.unit);
   if (!safe) return;
-  const cmd = buildSystemdCommand(`journalctl -fu '${safe}'`, useSudo.value);
+  const cmd = `${useSudo.value ? 'sudo ' : ''}journalctl -fu '${safe}'`;
   await tauriBridge.sshWrite(props.sessionId, `${cmd}\n`);
   emit('close');
 }

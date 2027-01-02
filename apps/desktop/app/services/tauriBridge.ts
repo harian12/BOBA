@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { VaultSnapshot, SshSessionConfig, SshKeyItem, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbImportRequest, DbImportProgressEvent, DbImportWindowContext, DbImportJobInfo, ScannedImportFile, CsvImportPreview, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, DbMigrateObjectsSummary, DbMigrateRequest, DbMigrateWindowContext, DbMigrateProgressEvent, DbMigrateJobInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
+import type { VaultSnapshot, SshSessionConfig, SshKeyItem, JumpHop, FleetProbeResult, EphemeralExecResult, RemoteFileItem, LocalFileItem, LocalDriveItem, AppUpdateInfo, DbConnectionConfig, DbTableMeta, DbSchemaOverview, DbQueryResult, DbServerMetrics, DbExplainResult, DbProcessItem, DbForeignKeyRelation, DbUserItem, DbDumpRequest, DbDumpProgressEvent, DbImportRequest, DbImportProgressEvent, DbImportWindowContext, DbImportJobInfo, ScannedImportFile, CsvImportPreview, DbDumpSummary, DbDumpWindowContext, DbDumpJobInfo, DbCheckpointInfo, DbMigrateObjectsSummary, DbMigrateRequest, DbMigrateWindowContext, DbMigrateProgressEvent, DbMigrateJobInfo, ActiveTunnelInfo, AiProviderConfig } from '../types/index.js';
 
 export const tauriBridge = {
   async getAppDataDir(): Promise<string> {
@@ -439,7 +439,8 @@ export const tauriBridge = {
     config: SshSessionConfig,
     key?: SshKeyItem,
     cols: number = 80,
-    rows: number = 24
+    rows: number = 24,
+    jumpHops?: JumpHop[]
   ): Promise<void> {
     return await invoke('ssh_connect', {
       sessionId,
@@ -453,6 +454,87 @@ export const tauriBridge = {
       rows,
       sftpSudo: config.sftp_sudo ?? false,
       sftpSudoCommand: config.sftp_sudo_command || null,
+      jumpHops: jumpHops && jumpHops.length > 0 ? jumpHops : null,
+    });
+  },
+
+  async sshFleetProbe(params: {
+    activeSessionId?: string | null;
+    host: string;
+    port: number;
+    username: string;
+    password?: string | null;
+    privateKey?: string | null;
+    passphrase?: string | null;
+    jumpHops?: JumpHop[];
+  }): Promise<FleetProbeResult> {
+    return await invoke('ssh_fleet_probe', {
+      activeSessionId: params.activeSessionId || null,
+      host: params.host,
+      port: params.port,
+      username: params.username,
+      password: params.password ?? null,
+      privateKey: params.privateKey ?? null,
+      passphrase: params.passphrase ?? null,
+      jumpHops: params.jumpHops && params.jumpHops.length > 0 ? params.jumpHops : null,
+    });
+  },
+
+  async sshExecEphemeral(params: {
+    activeSessionId?: string | null;
+    host: string;
+    port: number;
+    username: string;
+    password?: string | null;
+    privateKey?: string | null;
+    passphrase?: string | null;
+    jumpHops?: JumpHop[];
+    command: string;
+    stdinData?: string | null;
+    timeoutSecs?: number;
+  }): Promise<EphemeralExecResult> {
+    return await invoke('ssh_exec_ephemeral', {
+      activeSessionId: params.activeSessionId || null,
+      host: params.host,
+      port: params.port,
+      username: params.username,
+      password: params.password ?? null,
+      privateKey: params.privateKey ?? null,
+      passphrase: params.passphrase ?? null,
+      jumpHops: params.jumpHops && params.jumpHops.length > 0 ? params.jumpHops : null,
+      command: params.command,
+      stdinData: params.stdinData ?? null,
+      timeoutSecs: params.timeoutSecs ?? 30,
+    });
+  },
+
+  async webhookSetSecret(channelId: string, secret: string): Promise<void> {
+    return await invoke('webhook_set_secret', { channelId, secret });
+  },
+
+  async webhookGetSecret(channelId: string): Promise<string | null> {
+    return await invoke('webhook_get_secret', { channelId });
+  },
+
+  async webhookHasSecret(channelId: string): Promise<boolean> {
+    return await invoke('webhook_has_secret', { channelId });
+  },
+
+  async webhookDeleteSecret(channelId: string): Promise<void> {
+    return await invoke('webhook_delete_secret', { channelId });
+  },
+
+  async webhookSendAlert(params: {
+    channelId: string;
+    kind: 'telegram' | 'discord' | 'slack' | 'generic';
+    telegramChatId?: string | null;
+    payloadJson: string;
+  }): Promise<string> {
+    return await invoke('webhook_send_alert', {
+      channelId: params.channelId,
+      kind: params.kind,
+      telegramChatId: params.telegramChatId || null,
+      payloadJson: params.payloadJson,
     });
   },
 

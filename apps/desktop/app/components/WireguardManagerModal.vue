@@ -902,7 +902,7 @@
     <!-- Sub-Modal: Tambah User Baru -->
     <div
       v-if="isAddUserModalOpen"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
       @click.self="isAddUserModalOpen = false"
     >
       <form
@@ -1045,7 +1045,7 @@
     <!-- Sub-Modal: Config Viewer / Download Client Config -->
     <div
       v-if="isConfigModalOpen"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
       @click.self="closeConfigModal"
     >
       <div class="bg-[#141824] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-lg p-5 text-slate-200 text-xs space-y-4">
@@ -1158,7 +1158,7 @@
     <!-- Sub-Modal: Optimasi Jaringan Server -->
     <div
       v-if="isOptimizeModalOpen"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
       @click.self="closeOptimizeModal"
     >
       <div class="bg-[#141824] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-lg p-5 text-slate-200 text-xs space-y-4">
@@ -1308,7 +1308,7 @@
     <!-- Sub-Modal: Edit Peer -->
     <div
       v-if="isEditPeerModalOpen && editingPeer"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
       @click.self="closeEditPeerModal"
     >
       <form
@@ -1382,7 +1382,7 @@
     <!-- Sub-Modal: Health Check / Diagnostik Koneksi -->
     <div
       v-if="isHealthModalOpen"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
       @click.self="closeHealthModal"
     >
       <div class="bg-[#141824] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[85vh] p-5 text-slate-200 text-xs space-y-4">
@@ -1463,7 +1463,7 @@
     <!-- Sub-Modal: Backup & Restore -->
     <div
       v-if="isBackupModalOpen"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
       @click.self="closeBackupModal"
     >
       <div class="bg-[#141824] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[85vh] p-5 text-slate-200 text-xs space-y-4">
@@ -1566,7 +1566,7 @@
     <!-- Sub-Modal: Log Viewer (journalctl, dmesg, wg show) -->
     <div
       v-if="isLogsModalOpen"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
       @click.self="closeLogsModal"
     >
       <div class="bg-[#141824] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-3xl flex flex-col max-h-[85vh] p-5 text-slate-200 text-xs space-y-3">
@@ -1675,7 +1675,7 @@
     <!-- Sub-Modal: Log & Aktivitas Per User -->
     <div
       v-if="isPeerLogsModalOpen && activeLogPeer"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
       @click.self="closePeerLogsModal"
     >
       <div class="bg-[#141824] border border-[#262c3d] rounded-xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[85vh] p-5 text-slate-200 text-xs space-y-3">
