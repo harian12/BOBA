@@ -1,16 +1,18 @@
 import {
+  encodeUtf8Base64,
   isValidDomainName,
   isValidHttpUrl,
   isValidNginxSiteName,
   isValidRemoteAbsPath,
   shellQuote,
+  splitBase64Chunks,
 } from './shellSafe.ts';
 
 // ==================== TYPES ====================
 
 export type ProxyEngine = 'nginx' | 'caddy' | 'none';
 export type ProxySiteMode = 'proxy' | 'static' | 'php' | 'redirect';
-export type NginxLayout = 'debian' | 'confd';
+export type NginxLayout = 'debian' | 'confd' | 'http.d';
 export type ProxyServiceAction = 'start' | 'stop' | 'restart' | 'reload' | 'test';
 export type ProxyLogSource =
   | 'nginx_error'
@@ -41,6 +43,7 @@ export interface ReverseProxySite {
   gzipEnabled: boolean;
   securityHeaders: boolean;
   isManagedByBoba: boolean;
+  serverBlockCount?: number;
   rawContent: string;
 }
 
@@ -85,9 +88,14 @@ export interface ReverseProxyStatus {
   certbotInstalled: boolean;
   certbotVersion: string;
   certbotNginxPlugin: boolean;
+  certbotError?: string;
+  certbotSkipped?: boolean;
   renewalTimerActive: boolean;
+  ipv6Available: boolean;
   phpFpmSockets: string[];
   configAccessDenied: boolean;
+  sudoRequired: boolean;
+  sitesTruncated: boolean;
   sites: ReverseProxySite[];
   certificates: CertbotCertificate[];
   upstreamHints: ReverseProxyUpstreamHint[];
@@ -131,28 +139,29 @@ export const NGINX_MAIN_CONF = '/etc/nginx/nginx.conf';
 export const NGINX_SITES_AVAILABLE = '/etc/nginx/sites-available';
 export const NGINX_SITES_ENABLED = '/etc/nginx/sites-enabled';
 export const NGINX_CONF_D = '/etc/nginx/conf.d';
+export const NGINX_HTTP_D = '/etc/nginx/http.d';
 export const CADDYFILE_PATH = '/etc/caddy/Caddyfile';
 export const BOBA_SITE_MARKER = '# Managed by BOBA';
+export const MAX_PROXY_CONFIG_BYTES = 1_048_576; // 1 MiB safety cap
 
 const IGNORED_LISTEN_PORTS = new Set([22, 25, 53, 80, 443, 465, 587, 993, 995]);
 const MAX_CERTBOT_DOMAINS = 50;
+const B64_CHUNK_SIZE = 48_000;
 
 // ==================== SHARED HELPERS ====================
 
+/**
+ * Uses `sudo -n ` for non-interactive commands so password-protected sudo fails fast
+ * instead of stalling on stdin until the 120s SSH timeout.
+ */
 function sudoPrefix(useSudo: boolean): string {
-  return useSudo ? 'sudo ' : '';
+  return useSudo ? 'sudo -n ' : '';
 }
 
-function toBase64Utf8(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  if (typeof btoa === 'function') {
-    return btoa(binary);
-  }
-  return Buffer.from(bytes).toString('base64');
+function getNginxDropInDir(layout: NginxLayout): string {
+  if (layout === 'debian') return NGINX_SITES_AVAILABLE;
+  if (layout === 'http.d') return NGINX_HTTP_D;
+  return NGINX_CONF_D;
 }
 
 function extractSection(raw: string, label: string): string {
@@ -166,6 +175,29 @@ function extractSection(raw: string, label: string): string {
   return raw.slice(bodyStart, endIdx).replace(/\r\n/g, '\n').trim();
 }
 
+function stripInlineComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let backslashes = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === '\\') {
+      backslashes++;
+      continue;
+    }
+    const escaped = backslashes % 2 === 1;
+    backslashes = 0;
+    if (!escaped) {
+      if (ch === "'" && !inDouble) inSingle = !inSingle;
+      else if (ch === '"' && !inSingle) inDouble = !inDouble;
+      else if (ch === '#' && !inSingle && !inDouble) {
+        return line.slice(0, i);
+      }
+    }
+  }
+  return line;
+}
+
 export function isValidMaxBodySize(value: string): boolean {
   const v = value.trim();
   if (!v) return true;
@@ -173,20 +205,20 @@ export function isValidMaxBodySize(value: string): boolean {
 }
 
 export function isValidEmail(value: string): boolean {
-  const v = value.trim();
-  if (!v || v.length > 254 || /[\r\n\0\s'"`;|&<>(){}$\\]/.test(v)) return false;
-  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v);
+  if (!value || value !== value.trim() || /[\r\n\0\s'"`;|&<>(){}$\\]/.test(value)) return false;
+  if (value.length > 254) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(value);
 }
 
 export function isValidProxyBackupFilename(filename: string): boolean {
-  const v = filename.trim();
-  if (!v || v.includes('/') || v.includes('\\') || v.includes('..')) return false;
-  return /^proxy-backup-[a-zA-Z0-9._-]+\.tar\.gz$/.test(v);
+  if (!filename || filename !== filename.trim() || filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
+    return false;
+  }
+  return /^proxy-backup-[a-zA-Z0-9._-]+\.tar\.gz$/.test(filename);
 }
 
 export function isValidProxyConfigPath(targetPath: string, engine?: 'nginx' | 'caddy'): boolean {
   if (!isValidRemoteAbsPath(targetPath)) return false;
-  if (targetPath.includes('//')) return false;
   const isNginx = targetPath.startsWith('/etc/nginx/');
   const isCaddy = targetPath.startsWith('/etc/caddy/');
   if (engine === 'nginx') return isNginx;
@@ -195,13 +227,11 @@ export function isValidProxyConfigPath(targetPath: string, engine?: 'nginx' | 'c
 }
 
 export function isValidPhpSocket(value: string): boolean {
-  const raw = value.trim();
-  if (!raw) return false;
-  const cleaned = raw.startsWith('unix:') ? raw.slice(5) : raw;
+  if (!value || value !== value.trim() || /[\r\n\0]/.test(value)) return false;
+  const cleaned = value.startsWith('unix:') ? value.slice(5) : value;
   if (cleaned.startsWith('/')) {
     return isValidRemoteAbsPath(cleaned);
   }
-  // TCP fastcgi endpoint like 127.0.0.1:9000
   const m = cleaned.match(/^([a-zA-Z0-9.\-]+):(\d{1,5})$/);
   if (!m) return false;
   const port = Number(m[2]);
@@ -209,22 +239,34 @@ export function isValidPhpSocket(value: string): boolean {
 }
 
 export function isValidCaddySiteId(value: string): boolean {
-  return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(value.trim());
+  if (!value || value !== value.trim() || /[\r\n\0]/.test(value)) return false;
+  return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(value);
+}
+
+function shortHash(str: string): string {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) {
+    h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(36).slice(0, 5);
 }
 
 export function makeCaddySiteId(domains: string[], siteName?: string): string {
-  const base = (siteName || domains[0] || 'site')
-    .toLowerCase()
+  const source = (siteName || domains[0] || 'site').trim().toLowerCase();
+  const base = source
     .replace(/^\*\./, 'wildcard-')
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
-  return base || 'site';
+    .slice(0, 42);
+  // Include short hash when punctuation normalization could cause collisions (e.g. app.example.com vs app-example.com)
+  const needsHash = /[.:,*]/.test(source);
+  const suffix = needsHash ? `-${shortHash(source)}` : '';
+  return `${base || 'site'}${suffix}`.slice(0, 63);
 }
 
 export function normalizeNginxFilename(siteName: string, layout: NginxLayout): string {
   const raw = siteName.trim().replace(/\.disabled$/, '');
-  const cleaned = layout === 'confd' && !raw.endsWith('.conf') ? `${raw}.conf` : raw;
+  const cleaned = (layout === 'confd' || layout === 'http.d') && !raw.endsWith('.conf') ? `${raw}.conf` : raw;
   if (!isValidNginxSiteName(cleaned)) {
     throw new Error(`Nama file site tidak valid: ${siteName}`);
   }
@@ -238,7 +280,7 @@ export function validateSiteDraft(draft: ReverseProxySiteDraft): string[] {
     errors.push('Minimal satu domain harus diisi.');
   } else {
     for (const d of draft.domains) {
-      const ok = isValidDomainName(d, {
+      const ok = isValidDomainName(d.trim().toLowerCase(), {
         allowWildcard: draft.engine === 'caddy',
         allowLocalhost: true,
       });
@@ -249,10 +291,11 @@ export function validateSiteDraft(draft: ReverseProxySiteDraft): string[] {
   }
 
   if (draft.engine === 'nginx') {
-    if (!draft.siteName.trim()) {
+    const trimmed = draft.siteName.trim();
+    if (!trimmed) {
       errors.push('Nama file site Nginx wajib diisi.');
-    } else if (!isValidNginxSiteName(draft.siteName.trim())) {
-      errors.push('Nama file site hanya boleh berisi huruf, angka, titik, underscore, atau strip (tanpa ".." atau "/").');
+    } else if (!isValidNginxSiteName(trimmed)) {
+      errors.push('Nama file site hanya boleh berisi huruf, angka, titik, underscore, atau strip (tanpa "..", "/", atau akhiran .boba-bak/.boba-tmp).');
     }
   }
 
@@ -283,7 +326,7 @@ export function validateSiteDraft(draft: ReverseProxySiteDraft): string[] {
   }
 
   if (!isValidMaxBodySize(draft.clientMaxBodySize)) {
-    errors.push('client_max_body_size tidak valid (contoh: 50m, 100M, 1g).');
+    errors.push('Batas ukuran upload tidak valid (contoh: 50m, 100M, 1g).');
   }
 
   if (draft.extraDirectives.includes('\0')) {
@@ -310,8 +353,11 @@ export function createEmptyReverseProxyStatus(): ReverseProxyStatus {
     certbotVersion: '',
     certbotNginxPlugin: false,
     renewalTimerActive: false,
+    ipv6Available: true,
     phpFpmSockets: [],
     configAccessDenied: false,
+    sudoRequired: false,
+    sitesTruncated: false,
     sites: [],
     certificates: [],
     upstreamHints: [],
@@ -322,18 +368,27 @@ export function createEmptyReverseProxyStatus(): ReverseProxyStatus {
 
 // ==================== STATUS COLLECTOR ====================
 
-export function buildProxyStatusCommand(useSudo = false): string {
+export function buildProxyStatusCommand(
+  useSudo = false,
+  options?: { includeCertbot?: boolean },
+): string {
   const s = sudoPrefix(useSudo);
-  return [
+  const includeCertbot = options?.includeCertbot ?? true;
+
+  const lines = [
     'export PATH="$PATH:/usr/sbin:/sbin:/usr/local/sbin:/usr/local/bin:/snap/bin"',
     'echo "---ENGINES---"',
+    ...(useSudo
+      ? ['if sudo -n true 2>/dev/null; then echo "SUDO_REQUIRED=0"; else echo "SUDO_REQUIRED=1"; fi']
+      : ['echo "SUDO_REQUIRED=0"']),
+    'if [ -f /proc/net/if_inet6 ] && [ -s /proc/net/if_inet6 ]; then echo "IPV6_AVAILABLE=1"; else echo "IPV6_AVAILABLE=0"; fi',
     'if command -v nginx >/dev/null 2>&1; then',
     '  echo "NGINX_INSTALLED=1"',
     '  NV=$(nginx -v 2>&1 | head -n 1 | tr -d "\\r")',
     '  echo "NGINX_VERSION=$NV"',
     '  if (command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nginx) || pgrep -x nginx >/dev/null 2>&1; then echo "NGINX_ACTIVE=1"; else echo "NGINX_ACTIVE=0"; fi',
     'else echo "NGINX_INSTALLED=0"; echo "NGINX_ACTIVE=0"; fi',
-    'if [ -d /etc/nginx/sites-available ] && [ -d /etc/nginx/sites-enabled ]; then echo "NGINX_LAYOUT=debian"; else echo "NGINX_LAYOUT=confd"; fi',
+    `if ${s}test -d /etc/nginx/sites-available && ${s}test -d /etc/nginx/sites-enabled; then echo "NGINX_LAYOUT=debian"; elif ${s}test -d /etc/nginx/http.d; then echo "NGINX_LAYOUT=http.d"; else echo "NGINX_LAYOUT=confd"; fi`,
     'if command -v caddy >/dev/null 2>&1; then',
     '  echo "CADDY_INSTALLED=1"',
     '  CV=$(caddy version 2>&1 | head -n 1 | tr -d "\\r")',
@@ -345,12 +400,14 @@ export function buildProxyStatusCommand(useSudo = false): string {
     '  echo "CERTBOT_INSTALLED=1"',
     '  CBV=$(certbot --version 2>&1 | head -n 1 | tr -d "\\r")',
     '  echo "CERTBOT_VERSION=$CBV"',
-    `  if ${s}certbot plugins 2>/dev/null | grep -qi "nginx"; then echo "CERTBOT_NGINX=1"; else echo "CERTBOT_NGINX=0"; fi`,
+    ...(includeCertbot
+      ? [`  if ${s}certbot plugins 2>/dev/null | grep -qi "nginx"; then echo "CERTBOT_NGINX=1"; else echo "CERTBOT_NGINX=0"; fi`]
+      : ['  echo "CERTBOT_SKIPPED=1"']),
     'else echo "CERTBOT_INSTALLED=0"; echo "CERTBOT_NGINX=0"; fi',
     'if (command -v systemctl >/dev/null 2>&1 && (systemctl is-active --quiet certbot.timer || systemctl is-active --quiet certbot-renew.timer)) || ls /etc/cron.d/*certbot* >/dev/null 2>&1; then echo "RENEWAL_TIMER=1"; else echo "RENEWAL_TIMER=0"; fi',
     'ACCESS_DENIED=0',
-    `if [ -d /etc/nginx ] && ! ${s}test -r /etc/nginx/nginx.conf 2>/dev/null; then ACCESS_DENIED=1; fi`,
-    `if [ -f /etc/caddy/Caddyfile ] && ! ${s}test -r /etc/caddy/Caddyfile 2>/dev/null; then ACCESS_DENIED=1; fi`,
+    `if ${s}test -d /etc/nginx && ! ${s}test -r /etc/nginx/nginx.conf 2>/dev/null; then ACCESS_DENIED=1; fi`,
+    `if ${s}test -f /etc/caddy/Caddyfile && ! ${s}test -r /etc/caddy/Caddyfile 2>/dev/null; then ACCESS_DENIED=1; fi`,
     'echo "ACCESS_DENIED=$ACCESS_DENIED"',
     'echo "---END_ENGINES---"',
 
@@ -362,57 +419,71 @@ export function buildProxyStatusCommand(useSudo = false): string {
     'echo "---END_NGINX_TEST---"',
 
     'echo "---NGINX_ENABLED_LIST---"',
-    `if [ -d /etc/nginx/sites-enabled ]; then ${s}ls -1 /etc/nginx/sites-enabled 2>/dev/null || true; fi`,
+    `if ${s}test -d /etc/nginx/sites-enabled; then ${s}ls -1 /etc/nginx/sites-enabled 2>/dev/null || true; fi`,
     'echo "---END_NGINX_ENABLED_LIST---"',
 
+    'SITES_TRUNCATED=0',
     'echo "---NGINX_SITES_AVAILABLE---"',
     'COUNT=0',
-    'if [ -d /etc/nginx/sites-available ]; then',
-    `  for f in $(${s}find /etc/nginx/sites-available -maxdepth 1 \\( -type f -o -type l \\) 2>/dev/null | sort); do`,
-    '    [ "$COUNT" -ge 50 ] && break',
+    `if ${s}test -d /etc/nginx/sites-available; then`,
+    `  ${s}find /etc/nginx/sites-available -maxdepth 1 \\( -type f -o -type l \\) 2>/dev/null | sort > /tmp/.boba-pfiles-$$ || true`,
+    '  while IFS= read -r f; do',
+    '    [ -z "$f" ] && continue',
+    '    if [ "$COUNT" -ge 50 ]; then SITES_TRUNCATED=1; break; fi',
     '    BASE=$(basename "$f")',
-    '    case "$BASE" in *.boba-bak|*.boba-tmp|.*) continue ;; esac',
-    `    SIZE=$(${s}wc -c < "$f" 2>/dev/null || echo 0)`,
+    '    case "$BASE" in *.boba-bak|*.boba-tmp|*.boba.bak|*.boba.tmp|.*) continue ;; esac',
+    `    SIZE=$(${s}wc -c "$f" 2>/dev/null | awk '{print $1}')`,
+    '    [ -z "$SIZE" ] && SIZE=0',
     '    [ "$SIZE" -gt 65536 ] 2>/dev/null && continue',
     '    COUNT=$((COUNT+1))',
     '    echo "<<<FILE:$f>>>"',
     `    ${s}cat "$f" 2>/dev/null || true`,
     '    echo ""',
     '    echo "<<<END_FILE>>>"',
-    '  done',
+    '  done < /tmp/.boba-pfiles-$$',
+    '  rm -f /tmp/.boba-pfiles-$$',
     'fi',
     'echo "---END_NGINX_SITES_AVAILABLE---"',
 
     'echo "---NGINX_CONFD---"',
     'COUNT=0',
-    'if [ -d /etc/nginx/conf.d ]; then',
-    `  for f in $(${s}find /etc/nginx/conf.d -maxdepth 1 -type f \\( -name "*.conf" -o -name "*.conf.disabled" \\) 2>/dev/null | sort); do`,
-    '    [ "$COUNT" -ge 50 ] && break',
-    `    SIZE=$(${s}wc -c < "$f" 2>/dev/null || echo 0)`,
-    '    [ "$SIZE" -gt 65536 ] 2>/dev/null && continue',
-    '    COUNT=$((COUNT+1))',
-    '    echo "<<<FILE:$f>>>"',
-    `    ${s}cat "$f" 2>/dev/null || true`,
-    '    echo ""',
-    '    echo "<<<END_FILE>>>"',
-    '  done',
-    'fi',
+    'for _NGX_DIR in /etc/nginx/conf.d /etc/nginx/http.d; do',
+    `  if ${s}test -d "$_NGX_DIR"; then`,
+    `    ${s}find "$_NGX_DIR" -maxdepth 1 -type f \\( -name "*.conf" -o -name "*.conf.disabled" \\) 2>/dev/null | sort > /tmp/.boba-cfiles-$$ || true`,
+    '    while IFS= read -r f; do',
+    '      [ -z "$f" ] && continue',
+    '      if [ "$COUNT" -ge 50 ]; then SITES_TRUNCATED=1; break; fi',
+    `      SIZE=$(${s}wc -c "$f" 2>/dev/null | awk '{print $1}')`,
+    '      [ -z "$SIZE" ] && SIZE=0',
+    '      [ "$SIZE" -gt 65536 ] 2>/dev/null && continue',
+    '      COUNT=$((COUNT+1))',
+    '      echo "<<<FILE:$f>>>"',
+    `      ${s}cat "$f" 2>/dev/null || true`,
+    '      echo ""',
+    '      echo "<<<END_FILE>>>"',
+    '    done < /tmp/.boba-cfiles-$$',
+    '    rm -f /tmp/.boba-cfiles-$$',
+    '  fi',
+    'done',
+    'echo "SITES_TRUNCATED=$SITES_TRUNCATED"',
     'echo "---END_NGINX_CONFD---"',
 
     'echo "---CADDY_TEST---"',
-    'if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ]; then',
+    `if command -v caddy >/dev/null 2>&1 && ${s}test -f /etc/caddy/Caddyfile; then`,
     `  if OUT=$(${s}caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1); then echo "RC=0"; else echo "RC=1"; fi`,
     '  printf "%s\\n" "$OUT"',
     'fi',
     'echo "---END_CADDY_TEST---"',
 
     'echo "---CADDY_FILE---"',
-    `if [ -f /etc/caddy/Caddyfile ]; then ${s}cat /etc/caddy/Caddyfile 2>/dev/null || true; fi`,
+    `if ${s}test -f /etc/caddy/Caddyfile; then ${s}head -c 262144 /etc/caddy/Caddyfile 2>/dev/null || true; fi`,
     'echo ""',
     'echo "---END_CADDY_FILE---"',
 
     'echo "---CERTBOT---"',
-    `if command -v certbot >/dev/null 2>&1; then ${s}certbot certificates 2>&1 || true; fi`,
+    ...(includeCertbot
+      ? [`if command -v certbot >/dev/null 2>&1; then ${s}certbot certificates 2>&1 || true; fi`]
+      : ['echo "CERTBOT_SKIPPED=1"']),
     'echo "---END_CERTBOT---"',
 
     'echo "---PHP_FPM---"',
@@ -426,12 +497,15 @@ export function buildProxyStatusCommand(useSudo = false): string {
     'echo "---END_PORTS---"',
 
     'echo "---RAW_FILES---"',
-    '[ -f /etc/nginx/nginx.conf ] && echo "/etc/nginx/nginx.conf"',
-    `if [ -d /etc/nginx/sites-available ]; then ${s}find /etc/nginx/sites-available -maxdepth 1 -type f 2>/dev/null | grep -v '\\.boba-' | sort; fi`,
-    `if [ -d /etc/nginx/conf.d ]; then ${s}find /etc/nginx/conf.d -maxdepth 1 -type f \\( -name "*.conf" -o -name "*.conf.disabled" \\) 2>/dev/null | sort; fi`,
-    '[ -f /etc/caddy/Caddyfile ] && echo "/etc/caddy/Caddyfile"',
+    `${s}test -f /etc/nginx/nginx.conf && echo "/etc/nginx/nginx.conf"`,
+    `if ${s}test -d /etc/nginx/sites-available; then ${s}find /etc/nginx/sites-available -maxdepth 1 -type f 2>/dev/null | grep -Ev '\\.boba[-.]' | sort; fi`,
+    `if ${s}test -d /etc/nginx/conf.d; then ${s}find /etc/nginx/conf.d -maxdepth 1 -type f \\( -name "*.conf" -o -name "*.conf.disabled" \\) 2>/dev/null | sort; fi`,
+    `if ${s}test -d /etc/nginx/http.d; then ${s}find /etc/nginx/http.d -maxdepth 1 -type f \\( -name "*.conf" -o -name "*.conf.disabled" \\) 2>/dev/null | sort; fi`,
+    `${s}test -f /etc/caddy/Caddyfile && echo "/etc/caddy/Caddyfile"`,
     'echo "---END_RAW_FILES---"',
-  ].join('\n');
+  ];
+
+  return lines.join('\n');
 }
 
 // ==================== PARSERS ====================
@@ -443,11 +517,10 @@ function splitTopLevelBlocks(content: string): Array<{ header: string; body: str
   let depth = 0;
   let inSingleQuote = false;
   let inDoubleQuote = false;
-  let currentHeader: string[] = [];
+  let headerBuf = '';
+  let bodyBuf = '';
+  let rawBuf = '';
   let pendingComments: string[] = [];
-  let blockStartLine = -1;
-  let bodyLines: string[] = [];
-  let rawLines: string[] = [];
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -455,77 +528,100 @@ function splitTopLevelBlocks(content: string): Array<{ header: string; body: str
 
     if (depth === 0) {
       if (!trimmed) {
-        if (currentHeader.length === 0) pendingComments = [];
+        if (!headerBuf.trim()) pendingComments = [];
         continue;
       }
       if (trimmed.startsWith('#')) {
-        if (currentHeader.length === 0) pendingComments.push(trimmed);
+        if (!headerBuf.trim()) pendingComments.push(trimmed);
         continue;
       }
     }
 
-    let openedThisLine = false;
-    let closedThisLine = false;
+    let backslashes = 0;
     let inComment = false;
-
     for (let c = 0; c < line.length; c++) {
       const ch = line[c]!;
-      const prev = c > 0 ? line[c - 1] : '';
-      if (!inSingleQuote && !inDoubleQuote && ch === '#') {
+      if (ch === '\\') {
+        backslashes++;
+        if (depth > 0) {
+          bodyBuf += ch;
+          rawBuf += ch;
+        } else {
+          headerBuf += ch;
+        }
+        continue;
+      }
+      const escaped = backslashes % 2 === 1;
+      backslashes = 0;
+
+      if (!escaped && !inSingleQuote && !inDoubleQuote && ch === '#') {
+        if (depth > 0) {
+          bodyBuf += line.slice(c);
+          rawBuf += line.slice(c);
+        }
         inComment = true;
         break;
       }
-      if (!inComment && ch === "'" && !inDoubleQuote && prev !== '\\') {
+
+      if (!escaped && ch === "'" && !inDoubleQuote) {
         inSingleQuote = !inSingleQuote;
-      } else if (!inComment && ch === '"' && !inSingleQuote && prev !== '\\') {
+      } else if (!escaped && ch === '"' && !inSingleQuote) {
         inDoubleQuote = !inDoubleQuote;
       } else if (!inSingleQuote && !inDoubleQuote) {
-        if (ch === '{') {
+        if (ch === ';') {
           if (depth === 0) {
-            const beforeBrace = line.slice(0, c).trim();
-            if (beforeBrace) currentHeader.push(beforeBrace);
-            blockStartLine = i;
-            rawLines = [line];
-            bodyLines = [];
-            openedThisLine = true;
+            // Reset accumulated header after top-level semicolon directive (e.g. proxy_cache_path ...;)
+            headerBuf = '';
+            pendingComments = [];
+            continue;
+          }
+        } else if (ch === '{') {
+          if (depth === 0) {
+            rawBuf = `${headerBuf.trim()} {`;
+            bodyBuf = '';
+          } else {
+            bodyBuf += ch;
+            rawBuf += ch;
           }
           depth++;
+          continue;
         } else if (ch === '}') {
           if (depth > 0) {
             depth--;
             if (depth === 0) {
-              closedThisLine = true;
-              if (!openedThisLine) rawLines.push(line);
+              rawBuf += '}';
               blocks.push({
-                header: currentHeader.join(' ').trim(),
-                body: bodyLines.join('\n').trim(),
-                raw: rawLines.join('\n'),
+                header: headerBuf.trim().replace(/\s+/g, ' '),
+                body: bodyBuf.trim(),
+                raw: rawBuf,
                 prefixComment: pendingComments.join('\n'),
               });
-              currentHeader = [];
+              headerBuf = '';
+              bodyBuf = '';
+              rawBuf = '';
               pendingComments = [];
-              bodyLines = [];
-              rawLines = [];
-              blockStartLine = -1;
+              continue;
             }
+            bodyBuf += ch;
+            rawBuf += ch;
+            continue;
           }
         }
       }
+
+      if (depth > 0) {
+        bodyBuf += ch;
+        rawBuf += ch;
+      } else {
+        headerBuf += ch;
+      }
     }
 
-    if (depth === 0 && !closedThisLine && trimmed && !trimmed.startsWith('#')) {
-      currentHeader.push(trimmed);
-    } else if (depth > 0 && !openedThisLine && i > blockStartLine) {
-      rawLines.push(line);
-      bodyLines.push(line);
-    } else if (openedThisLine && closedThisLine) {
-      // single-line block `{ ... }` handled above
-      const openIdx = line.indexOf('{');
-      const closeIdx = line.lastIndexOf('}');
-      const last = blocks[blocks.length - 1];
-      if (last && openIdx !== -1 && closeIdx > openIdx) {
-        last.body = line.slice(openIdx + 1, closeIdx).trim();
-      }
+    if (depth > 0) {
+      bodyBuf += '\n';
+      rawBuf += '\n';
+    } else if (!inComment && headerBuf.trim()) {
+      headerBuf += ' ';
     }
   }
 
@@ -553,13 +649,20 @@ export function parseNginxSiteContent(
   let clientMaxBodySize: string | undefined;
   let forceHttps = false;
 
-  const targetBlocks = serverBlocks.length > 0 ? serverBlocks : [{ header: 'server', body: content, raw: content, prefixComment: '' }];
+  const targetBlocks = serverBlocks.length > 0
+    ? serverBlocks
+    : [{ header: 'server', body: content, raw: content, prefixComment: '' }];
 
   for (const block of targetBlocks) {
+    const cleanBody = block.body
+      .split(/\r?\n/)
+      .map((l) => stripInlineComment(l))
+      .join('\n');
+
     // server_name directive(s)
     const snRegex = /^\s*server_name\s+([^;]+);/gm;
     let m: RegExpExecArray | null;
-    while ((m = snRegex.exec(block.body)) !== null) {
+    while ((m = snRegex.exec(cleanBody)) !== null) {
       const tokens = m[1]!.trim().split(/\s+/);
       for (const tok of tokens) {
         const cleaned = tok.trim();
@@ -567,36 +670,37 @@ export function parseNginxSiteContent(
       }
     }
 
-    if (/^\s*listen\s+[^;]*\b443\b[^;]*\bssl\b/im.test(block.body) || /^\s*ssl_certificate\s+/m.test(block.body)) {
+    // Matches `listen 443 ssl;`, `listen [::]:443 ssl;`, `listen 8443 ssl;`, without crossing comments/newlines
+    if (/^\s*listen\s+[^;#\n]*\bssl\b/im.test(cleanBody) || /^\s*ssl_certificate\s+/m.test(cleanBody)) {
       sslEnabled = true;
     }
 
-    const certMatch = block.body.match(/^\s*ssl_certificate\s+([^;\s]+);/m);
+    const certMatch = cleanBody.match(/^\s*ssl_certificate\s+([^;\s]+);/m);
     if (certMatch && !sslCertPath) sslCertPath = certMatch[1];
 
-    const keyMatch = block.body.match(/^\s*ssl_certificate_key\s+([^;\s]+);/m);
+    const keyMatch = cleanBody.match(/^\s*ssl_certificate_key\s+([^;\s]+);/m);
     if (keyMatch && !sslKeyPath) sslKeyPath = keyMatch[1];
 
-    const proxyMatch = block.body.match(/^\s*proxy_pass\s+([^;\s]+);/m);
+    const proxyMatch = cleanBody.match(/^\s*proxy_pass\s+([^;\s]+);/m);
     if (proxyMatch && !upstreamUrl) upstreamUrl = proxyMatch[1];
 
-    const rootMatch = block.body.match(/^\s*root\s+([^;\s]+);/m);
+    const rootMatch = cleanBody.match(/^\s*root\s+([^;\s]+);/m);
     if (rootMatch && !rootPath) rootPath = rootMatch[1];
 
-    const fcgiMatch = block.body.match(/^\s*fastcgi_pass\s+([^;\s]+);/m);
+    const fcgiMatch = cleanBody.match(/^\s*fastcgi_pass\s+([^;\s]+);/m);
     if (fcgiMatch && !phpSocket) phpSocket = fcgiMatch[1];
 
-    const bodySizeMatch = block.body.match(/^\s*client_max_body_size\s+([^;\s]+);/m);
+    const bodySizeMatch = cleanBody.match(/^\s*client_max_body_size\s+([^;\s]+);/m);
     if (bodySizeMatch && !clientMaxBodySize) clientMaxBodySize = bodySizeMatch[1];
 
-    const redirMatch = block.body.match(/^\s*return\s+(301|302)\s+([^;\s]+);/m);
+    const redirMatch = cleanBody.match(/^\s*return\s+(301|302)\s+([^;\s]+);/m);
     if (redirMatch) {
       const target = redirMatch[2]!;
       if (target.includes('https://$host') || target.includes('https://$server_name')) {
         forceHttps = true;
       } else if (!redirectTarget) {
         redirectCode = Number(redirMatch[1]) as 301 | 302;
-        redirectTarget = target;
+        redirectTarget = target.replace(/\$request_uri$/, '');
       }
     }
   }
@@ -639,6 +743,7 @@ export function parseNginxSiteContent(
     gzipEnabled,
     securityHeaders,
     isManagedByBoba,
+    serverBlockCount: serverBlocks.length || 1,
     rawContent: content,
   };
 }
@@ -648,10 +753,11 @@ export function parseCaddyBlocks(content: string): ReverseProxySite[] {
   if (!content || !content.trim()) return sites;
 
   const blocks = splitTopLevelBlocks(content);
+  const usedIds = new Set<string>();
+
   for (let idx = 0; idx < blocks.length; idx++) {
     const b = blocks[idx]!;
     const header = b.header.trim();
-    // Skip global options `{ ... }`, snippet definitions `(name) { ... }`, and http matcher blocks
     if (!header || header.startsWith('(') || header.startsWith('@')) continue;
 
     const rawTokens = header
@@ -662,24 +768,42 @@ export function parseCaddyBlocks(content: string): ReverseProxySite[] {
 
     const domains = rawTokens.map((t) => t.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')).filter(Boolean);
     const hasHttpOnly = rawTokens.every((t) => /^http:\/\//i.test(t));
+    const hasPortOnly = domains.every((d) => /^:(\d+|80)$/.test(d) || d === 'localhost' || /^127\.0\.0\.1:\d+$/.test(d));
+    const hasTlsInternal = /^\s*tls\s+internal\b/m.test(b.body);
 
-    const markerMatch = b.prefixComment.match(/#\s*BEGIN BOBA SITE\s+([a-z0-9][a-z0-9_-]{0,63})/i);
-    const siteId = markerMatch ? markerMatch[1]! : makeCaddySiteId(domains, `caddy-${idx + 1}`);
+    const markerMatch = b.prefixComment.match(/^#\s*BEGIN BOBA SITE\s+([a-z0-9][a-z0-9_-]{0,63})[ \t]*$/m);
+    let siteId = markerMatch ? markerMatch[1]! : makeCaddySiteId(domains, `caddy-${idx + 1}`);
+    if (usedIds.has(siteId)) {
+      let n = 2;
+      while (usedIds.has(`${siteId}-${n}`)) n++;
+      siteId = `${siteId}-${n}`;
+    }
+    usedIds.add(siteId);
     const isManagedByBoba = Boolean(markerMatch) || b.prefixComment.includes(BOBA_SITE_MARKER);
 
-    const proxyMatch = b.body.match(/^\s*reverse_proxy\s+(?:[^\s]+\s+)?(https?:\/\/[^\s{]+|[^\s{]+:\d{1,5})/m);
+    // Handle optional matcher token on reverse_proxy / php_fastcgi (`reverse_proxy /api/* 127.0.0.1:3000 127.0.0.1:3001`)
+    const rpLineMatch = b.body.match(/^\s*reverse_proxy\s+([^\r\n{]+)/m);
+    let upstreamUrl: string | undefined;
+    if (rpLineMatch) {
+      const tokens = rpLineMatch[1]!.trim().split(/\s+/).filter((t) => t && !t.startsWith('/') && !t.startsWith('@'));
+      if (tokens[0]) {
+        upstreamUrl = /^https?:\/\//i.test(tokens[0]) ? tokens[0] : `http://${tokens[0]}`;
+      }
+    }
+
     const rootMatch = b.body.match(/^\s*root\s+(?:\*\s+)?([^\s{]+)/m);
-    const phpMatch = b.body.match(/^\s*php_fastcgi\s+([^\s{]+)/m);
+    const phpLineMatch = b.body.match(/^\s*php_fastcgi\s+([^\r\n{]+)/m);
+    let phpSocket: string | undefined;
+    if (phpLineMatch) {
+      const tokens = phpLineMatch[1]!.trim().split(/\s+/).filter((t) => t && !t.startsWith('/') && !t.startsWith('@'));
+      if (tokens[0]) phpSocket = tokens[0];
+    }
+
     const redirMatch = b.body.match(/^\s*redir\s+([^\s{]+)(?:\s+(301|302|permanent|temporary))?/m);
     const bodySizeMatch = b.body.match(/max_size\s+([0-9]+[kKmMgG][bB]?)/m);
 
-    let upstreamUrl = proxyMatch ? proxyMatch[1] : undefined;
-    if (upstreamUrl && !/^https?:\/\//i.test(upstreamUrl)) {
-      upstreamUrl = `http://${upstreamUrl}`;
-    }
     const rootPath = rootMatch ? rootMatch[1] : undefined;
-    const phpSocket = phpMatch ? phpMatch[1] : undefined;
-    const redirectTarget = redirMatch ? redirMatch[1] : undefined;
+    const redirectTarget = redirMatch ? redirMatch[1]!.replace(/\{uri\}$/, '') : undefined;
     const redirectCode: 301 | 302 | undefined = redirMatch
       ? redirMatch[2] === '302' || redirMatch[2] === 'temporary'
         ? 302
@@ -691,7 +815,11 @@ export function parseCaddyBlocks(content: string): ReverseProxySite[] {
     else if (phpSocket) mode = 'php';
     else if (redirectTarget && !rootPath) mode = 'redirect';
 
-    const sslEnabled = !hasHttpOnly && domains.some((d) => d !== 'localhost' && !d.startsWith(':'));
+    const sslEnabled =
+      !hasHttpOnly &&
+      !hasPortOnly &&
+      !hasTlsInternal &&
+      domains.some((d) => d !== 'localhost' && !d.startsWith(':') && !/^127\.0\.0\.1(?::\d+)?$/.test(d));
     const gzipEnabled = /^\s*encode\s+.*(gzip|zstd)/m.test(b.body);
     const securityHeaders = /X-Content-Type-Options|X-Frame-Options/i.test(b.body);
 
@@ -710,12 +838,13 @@ export function parseCaddyBlocks(content: string): ReverseProxySite[] {
       redirectTarget,
       redirectCode,
       sslEnabled,
-      websocketSupport: mode === 'proxy', // Caddy handles WebSocket upgrades automatically
+      websocketSupport: mode === 'proxy',
       clientMaxBodySize: bodySizeMatch ? bodySizeMatch[1]!.replace(/[bB]$/, '') : undefined,
       forceHttps: sslEnabled,
       gzipEnabled,
       securityHeaders,
       isManagedByBoba,
+      serverBlockCount: 1,
       rawContent: fullRaw,
     });
   }
@@ -748,7 +877,11 @@ export function parseCertbotCertificates(output: string, nowMs: number = Date.no
 
     let daysLeft: number | null = null;
     if (expiryDate) {
-      const parsed = Date.parse(expiryDate.replace(' ', 'T'));
+      // Handle `2027-03-01 12:00:00+00:00` and `2027-03-01 12:00:00 UTC`
+      const normalized = expiryDate
+        .replace(/^(\d{4}-\d{2}-\d{2})\s+/, '$1T')
+        .replace(/\s+UTC$/i, 'Z');
+      const parsed = Date.parse(normalized);
       if (!Number.isNaN(parsed)) {
         daysLeft = Math.floor((parsed - nowMs) / 86_400_000);
       }
@@ -784,29 +917,38 @@ export function parseCertbotCertificates(output: string, nowMs: number = Date.no
 
 export function parseUpstreamHints(portsOutput: string): ReverseProxyUpstreamHint[] {
   if (!portsOutput || !portsOutput.trim()) return [];
-  const seen = new Set<number>();
-  const hints: ReverseProxyUpstreamHint[] = [];
+  const seen = new Map<number, { isIpv6Only: boolean; procName: string }>();
 
   for (const line of portsOutput.split(/\r?\n/)) {
     if (!/LISTEN/i.test(line)) continue;
-    const addrMatch = line.match(/(?:127\.0\.0\.1|0\.0\.0\.0|\[::\]|\[::1\]|\*|::):(\d{1,5})\b/);
+    const addrMatch = line.match(
+      /(\[::ffff:127\.0\.0\.1\]|127\.0\.0\.1|0\.0\.0\.0|\[::\]|\[::1\]|\*|::):(\d{1,5})\b/,
+    );
     if (!addrMatch) continue;
-    const port = Number(addrMatch[1]);
+    const hostToken = addrMatch[1]!;
+    const port = Number(addrMatch[2]);
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-    if (IGNORED_LISTEN_PORTS.has(port) || seen.has(port)) continue;
-    seen.add(port);
+    if (IGNORED_LISTEN_PORTS.has(port)) continue;
 
     const procMatch = line.match(/users:\(\("([^"]+)"/);
-    const procName = procMatch ? procMatch[1] : 'app';
-    hints.push({
-      label: `${procName} (:${port})`,
-      port,
-      source: 'listening',
-      address: `http://127.0.0.1:${port}`,
-    });
+    const procName = procMatch ? procMatch[1]! : 'app';
+    const isIpv6Only = hostToken === '[::1]';
+    const existing = seen.get(port);
+    if (!existing) {
+      seen.set(port, { isIpv6Only, procName });
+    } else if (!isIpv6Only && existing.isIpv6Only) {
+      seen.set(port, { isIpv6Only: false, procName: procName || existing.procName });
+    }
   }
 
-  return hints.sort((a, b) => a.port - b.port);
+  return Array.from(seen.entries())
+    .map(([port, info]) => ({
+      label: `${info.procName} (:${port})`,
+      port,
+      source: 'listening' as const,
+      address: info.isIpv6Only ? `http://[::1]:${port}` : `http://127.0.0.1:${port}`,
+    }))
+    .sort((a, b) => a.port - b.port);
 }
 
 function parseDelimitedFiles(block: string): Array<{ path: string; content: string }> {
@@ -838,16 +980,20 @@ export function parseProxyStatus(raw: string, nowMs: number = Date.now()): Rever
   status.nginxInstalled = kv.get('NGINX_INSTALLED') === '1';
   status.nginxVersion = kv.get('NGINX_VERSION') || '';
   status.nginxActive = kv.get('NGINX_ACTIVE') === '1';
-  status.nginxLayout = kv.get('NGINX_LAYOUT') === 'debian' ? 'debian' : 'confd';
+  const layoutVal = kv.get('NGINX_LAYOUT');
+  status.nginxLayout = layoutVal === 'debian' ? 'debian' : layoutVal === 'http.d' ? 'http.d' : 'confd';
   status.caddyInstalled = kv.get('CADDY_INSTALLED') === '1';
   status.caddyVersion = kv.get('CADDY_VERSION') || '';
   status.caddyActive = kv.get('CADDY_ACTIVE') === '1';
   status.apacheActive = kv.get('APACHE_ACTIVE') === '1';
   status.certbotInstalled = kv.get('CERTBOT_INSTALLED') === '1';
   status.certbotVersion = kv.get('CERTBOT_VERSION') || '';
+  status.certbotSkipped = kv.get('CERTBOT_SKIPPED') === '1';
   status.certbotNginxPlugin = kv.get('CERTBOT_NGINX') === '1';
   status.renewalTimerActive = kv.get('RENEWAL_TIMER') === '1';
+  status.ipv6Available = kv.get('IPV6_AVAILABLE') !== '0';
   status.configAccessDenied = kv.get('ACCESS_DENIED') === '1';
+  status.sudoRequired = kv.get('SUDO_REQUIRED') === '1';
 
   if (status.nginxInstalled && (status.nginxActive || !status.caddyActive)) {
     status.primaryEngine = 'nginx';
@@ -889,7 +1035,11 @@ export function parseProxyStatus(raw: string, nowMs: number = Date.now()): Rever
     sites.push(parseNginxSiteContent(f.content, f.path, enabledNames.has(base)));
   }
 
-  const confdFiles = parseDelimitedFiles(extractSection(raw, 'NGINX_CONFD'));
+  const confdRaw = extractSection(raw, 'NGINX_CONFD');
+  if (/^SITES_TRUNCATED=1$/m.test(confdRaw)) {
+    status.sitesTruncated = true;
+  }
+  const confdFiles = parseDelimitedFiles(confdRaw);
   for (const f of confdFiles) {
     const base = f.path.split('/').pop() || f.path;
     const isEnabled = !base.endsWith('.disabled');
@@ -903,7 +1053,17 @@ export function parseProxyStatus(raw: string, nowMs: number = Date.now()): Rever
   }
 
   status.sites = sites;
-  status.certificates = parseCertbotCertificates(extractSection(raw, 'CERTBOT'), nowMs);
+
+  const certbotRaw = extractSection(raw, 'CERTBOT');
+  if (certbotRaw.includes('CERTBOT_SKIPPED=1')) {
+    status.certbotSkipped = true;
+  } else {
+    if (/permission denied|must be run as root|sudo/i.test(certbotRaw)) {
+      status.certbotError = certbotRaw.trim().slice(0, 300);
+    }
+    status.certificates = parseCertbotCertificates(certbotRaw, nowMs);
+  }
+
   status.phpFpmSockets = extractSection(raw, 'PHP_FPM')
     .split('\n')
     .map((s) => s.trim())
@@ -919,18 +1079,22 @@ export function parseProxyStatus(raw: string, nowMs: number = Date.now()): Rever
 
 // ==================== CONFIG GENERATORS ====================
 
-export function generateNginxServerBlock(draft: ReverseProxySiteDraft): string {
+export function generateNginxServerBlock(
+  draft: ReverseProxySiteDraft,
+  options?: { ipv6Enabled?: boolean },
+): string {
   const errors = validateSiteDraft({ ...draft, engine: 'nginx' });
   if (errors.length > 0) {
     throw new Error(errors.join(' '));
   }
 
+  const ipv6Enabled = options?.ipv6Enabled ?? true;
   const domains = draft.domains.map((d) => d.trim().toLowerCase()).join(' ');
   const lines: string[] = [
     BOBA_SITE_MARKER,
     'server {',
     '    listen 80;',
-    '    listen [::]:80;',
+    ...(ipv6Enabled ? ['    listen [::]:80;'] : []),
     `    server_name ${domains};`,
     '',
   ];
@@ -957,10 +1121,19 @@ export function generateNginxServerBlock(draft: ReverseProxySiteDraft): string {
 
   if (draft.mode === 'proxy') {
     const upstream = draft.upstreamUrl.trim();
+    const isHttpsUpstream = /^https:\/\//i.test(upstream);
+    lines.push('', '    location / {');
+    if (draft.websocketSupport) {
+      lines.push(
+        '        set $boba_conn "close";',
+        '        if ($http_upgrade != "") {',
+        '            set $boba_conn "upgrade";',
+        '        }',
+      );
+    }
     lines.push(
-      '',
-      '    location / {',
       `        proxy_pass ${upstream};`,
+      ...(isHttpsUpstream ? ['        proxy_ssl_server_name on;'] : []),
       '        proxy_http_version 1.1;',
       '        proxy_set_header Host $host;',
       '        proxy_set_header X-Real-IP $remote_addr;',
@@ -970,7 +1143,7 @@ export function generateNginxServerBlock(draft: ReverseProxySiteDraft): string {
     if (draft.websocketSupport) {
       lines.push(
         '        proxy_set_header Upgrade $http_upgrade;',
-        '        proxy_set_header Connection "upgrade";',
+        '        proxy_set_header Connection $boba_conn;',
       );
     }
     lines.push(
@@ -989,7 +1162,7 @@ export function generateNginxServerBlock(draft: ReverseProxySiteDraft): string {
       '        try_files $uri $uri/ =404;',
       '    }',
       '',
-      '    location ~ /\\. {',
+      '    location ~ /\\.(?!well-known).* {',
       '        deny all;',
       '    }',
     );
@@ -1007,6 +1180,7 @@ export function generateNginxServerBlock(draft: ReverseProxySiteDraft): string {
       '    }',
       '',
       '    location ~ \\.php$ {',
+      '        try_files $fastcgi_script_name =404;',
       '        include fastcgi_params;',
       '        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;',
       `        fastcgi_pass ${fastcgiTarget};`,
@@ -1078,7 +1252,8 @@ export function generateCaddySiteBlock(draft: ReverseProxySiteDraft, siteId?: st
     lines.push(`    root * ${draft.rootPath.trim()}`, `    php_fastcgi ${phpTarget}`, '    file_server');
   } else if (draft.mode === 'redirect') {
     const kind = draft.redirectCode === 302 ? 'temporary' : 'permanent';
-    lines.push(`    redir ${draft.redirectTarget.trim()}{uri} ${kind}`);
+    const target = draft.redirectTarget.trim().replace(/\/+$/, '');
+    lines.push(`    redir ${target}{uri} ${kind}`);
   }
 
   const extra = draft.extraDirectives.trim();
@@ -1098,8 +1273,10 @@ export function upsertCaddySiteInContent(existingContent: string, siteId: string
   }
   const normalized = (existingContent || '').replace(/\r\n/g, '\n');
   const escapedId = siteId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Strict end-of-line anchor so `app` never matches `app-api`
   const markerRe = new RegExp(
-    `#\\s*BEGIN BOBA SITE\\s+${escapedId}[\\s\\S]*?#\\s*END BOBA SITE\\s+${escapedId}`,
+    `^[ \\t]*#\\s*BEGIN BOBA SITE\\s+${escapedId}[ \\t]*$[\\s\\S]*?^[ \\t]*#\\s*END BOBA SITE\\s+${escapedId}[ \\t]*$`,
+    'm',
   );
   if (markerRe.test(normalized)) {
     return `${normalized.replace(markerRe, block).trimEnd()}\n`;
@@ -1115,7 +1292,8 @@ export function removeCaddySiteFromContent(existingContent: string, siteId: stri
   const normalized = (existingContent || '').replace(/\r\n/g, '\n');
   const escapedId = siteId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const markerRe = new RegExp(
-    `\\n?#\\s*BEGIN BOBA SITE\\s+${escapedId}[\\s\\S]*?#\\s*END BOBA SITE\\s+${escapedId}\\n?`,
+    `\\n?^[ \\t]*#\\s*BEGIN BOBA SITE\\s+${escapedId}[ \\t]*$[\\s\\S]*?^[ \\t]*#\\s*END BOBA SITE\\s+${escapedId}[ \\t]*$\\n?`,
+    'm',
   );
   if (!markerRe.test(normalized)) {
     throw new Error(`Blok site "${siteId}" tidak ditemukan dengan marker BOBA. Gunakan editor Raw Config.`);
@@ -1125,7 +1303,7 @@ export function removeCaddySiteFromContent(existingContent: string, siteId: stri
 
 // ==================== ATOMIC COMMAND BUILDERS ====================
 
-function buildValidateAndReloadSnippet(engine: 'nginx' | 'caddy', s: string): string {
+function buildValidateSnippet(engine: 'nginx' | 'caddy', s: string): string {
   if (engine === 'nginx') {
     return `${s}nginx -t 2>&1`;
   }
@@ -1134,56 +1312,232 @@ function buildValidateAndReloadSnippet(engine: 'nginx' | 'caddy', s: string): st
 
 function buildReloadServiceSnippet(engine: 'nginx' | 'caddy', s: string): string {
   if (engine === 'nginx') {
-    return `(${s}systemctl reload nginx 2>&1 || ${s}service nginx reload 2>&1 || ${s}rc-service nginx reload 2>&1 || ${s}nginx -s reload 2>&1 || true)`;
+    return [
+      `if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then`,
+      `  RELOAD_OUT=$(${s}systemctl reload nginx 2>&1) || { echo "PROXY_RELOAD_FAILED"; echo "$RELOAD_OUT"; exit 1; }`,
+      `elif command -v service >/dev/null 2>&1; then`,
+      `  RELOAD_OUT=$(${s}service nginx reload 2>&1 || ${s}nginx -s reload 2>&1) || { echo "PROXY_RELOAD_FAILED"; echo "$RELOAD_OUT"; exit 1; }`,
+      `elif command -v rc-service >/dev/null 2>&1; then`,
+      `  RELOAD_OUT=$(${s}rc-service nginx reload 2>&1 || ${s}nginx -s reload 2>&1) || { echo "PROXY_RELOAD_FAILED"; echo "$RELOAD_OUT"; exit 1; }`,
+      `else`,
+      `  RELOAD_OUT=$(${s}nginx -s reload 2>&1) || { echo "PROXY_RELOAD_FAILED"; echo "$RELOAD_OUT"; exit 1; }`,
+      `fi`,
+    ].join('\n');
   }
-  return `(${s}systemctl reload caddy 2>&1 || ${s}service caddy reload 2>&1 || ${s}caddy reload --config ${shellQuote(CADDYFILE_PATH)} 2>&1 || true)`;
+  return [
+    `if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then`,
+    `  RELOAD_OUT=$(${s}systemctl reload caddy 2>&1 || ${s}caddy reload --config ${shellQuote(CADDYFILE_PATH)} 2>&1) || { echo "PROXY_RELOAD_FAILED"; echo "$RELOAD_OUT"; exit 1; }`,
+    `elif command -v service >/dev/null 2>&1; then`,
+    `  RELOAD_OUT=$(${s}service caddy reload 2>&1 || ${s}caddy reload --config ${shellQuote(CADDYFILE_PATH)} 2>&1) || { echo "PROXY_RELOAD_FAILED"; echo "$RELOAD_OUT"; exit 1; }`,
+    `elif command -v rc-service >/dev/null 2>&1; then`,
+    `  RELOAD_OUT=$(${s}rc-service caddy reload 2>&1 || ${s}caddy reload --config ${shellQuote(CADDYFILE_PATH)} 2>&1) || { echo "PROXY_RELOAD_FAILED"; echo "$RELOAD_OUT"; exit 1; }`,
+    `else`,
+    `  RELOAD_OUT=$(${s}caddy reload --config ${shellQuote(CADDYFILE_PATH)} 2>&1) || { echo "PROXY_RELOAD_FAILED"; echo "$RELOAD_OUT"; exit 1; }`,
+    `fi`,
+  ].join('\n');
+}
+
+function buildPreservePermSnippet(bakVar: string, tmpVar: string, s: string): string {
+  return [
+    `if [ "$HAD_OLD" = "1" ]; then`,
+    `  if ${s}chmod --reference=${bakVar} ${tmpVar} 2>/dev/null; then`,
+    `    ${s}chown --reference=${bakVar} ${tmpVar} 2>/dev/null || true`,
+    `  elif command -v stat >/dev/null 2>&1; then`,
+    `    _PERM=$(${s}stat -c '%a' ${bakVar} 2>/dev/null || true)`,
+    `    _OWN=$(${s}stat -c '%u:%g' ${bakVar} 2>/dev/null || true)`,
+    `    [ -n "$_PERM" ] && ${s}chmod "$_PERM" ${tmpVar} || true`,
+    `    [ -n "$_OWN" ] && ${s}chown "$_OWN" ${tmpVar} || true`,
+    `  fi`,
+    `else`,
+    `  ${s}chmod 644 ${tmpVar}`,
+    `fi`,
+  ].join('\n');
+}
+
+function buildAtomicWriteAndTestScript(params: {
+  targetPath: string;
+  content: string;
+  engine: 'nginx' | 'caddy';
+  useSudo: boolean;
+  extraBeforeValidate?: string[];
+  extraRollback?: string[];
+  extraAfterSuccess?: string[];
+}): string {
+  const { targetPath, content, engine, useSudo } = params;
+  const bytes = new TextEncoder().encode(content).byteLength;
+  if (bytes > MAX_PROXY_CONFIG_BYTES) {
+    throw new Error(`Ukuran konfigurasi melebihi batas 1 MiB (${bytes} byte).`);
+  }
+  const s = sudoPrefix(useSudo);
+  const b64 = encodeUtf8Base64(content);
+  const chunks = splitBase64Chunks(b64, B64_CHUNK_SIZE);
+  const dirPath = targetPath.slice(0, targetPath.lastIndexOf('/'));
+  const qTarget = shellQuote(targetPath);
+  const qDir = shellQuote(dirPath);
+
+  const lines: string[] = [
+    'set -e',
+    'umask 077',
+    `if ! command -v base64 >/dev/null 2>&1; then echo "PROXY_WRITE_FAILED:base64_missing"; exit 1; fi`,
+    `${s}mkdir -p ${qDir}`,
+    `_B64=$(${s}mktemp ${qDir}/.boba-b64.XXXXXX)`,
+    `_TMP=$(${s}mktemp ${qDir}/.boba-tmp.XXXXXX)`,
+    `_BAK=""`,
+    'HAD_OLD=0',
+    `trap '${s}rm -f -- "$_B64" "$_TMP"' EXIT`,
+    ...(chunks.length === 0
+      ? [`${s}sh -c ': > "$1"' _ "$_B64"`]
+      : chunks.map((chunk, i) =>
+          i === 0
+            ? `printf '%s' ${shellQuote(chunk)} | ${s}tee "$_B64" >/dev/null`
+            : `printf '%s' ${shellQuote(chunk)} | ${s}tee -a "$_B64" >/dev/null`,
+        )),
+    `if ! ${s}sh -c 'base64 -d "$1" > "$2"' _ "$_B64" "$_TMP"; then echo "PROXY_WRITE_FAILED:base64_decode"; exit 1; fi`,
+    `${s}rm -f -- "$_B64"`,
+    `if ${s}test -f ${qTarget}; then`,
+    '  HAD_OLD=1',
+    `  _BAK=$(${s}mktemp ${qDir}/.boba-bak.XXXXXX)`,
+    `  ${s}cp -a ${qTarget} "$_BAK"`,
+    'fi',
+    buildPreservePermSnippet('"$_BAK"', '"$_TMP"', s),
+    `if ! ${s}mv -f -- "$_TMP" ${qTarget}; then [ -n "$_BAK" ] && ${s}rm -f -- "$_BAK"; echo "PROXY_WRITE_FAILED:mv"; exit 1; fi`,
+    ...(params.extraBeforeValidate ?? []),
+    `if ! TEST_OUT=$(${buildValidateSnippet(engine, s)}); then`,
+    '  echo "PROXY_TEST_FAILED"',
+    '  echo "$TEST_OUT"',
+    ...(params.extraRollback ?? []),
+    `  if [ "$HAD_OLD" = "1" ] && [ -n "$_BAK" ]; then ${s}mv -f -- "$_BAK" ${qTarget}; else ${s}rm -f -- ${qTarget}; fi`,
+    '  exit 1',
+    'fi',
+    ...(params.extraAfterSuccess ?? []),
+    `[ -n "$_BAK" ] && ${s}rm -f -- "$_BAK" || true`,
+    buildReloadServiceSnippet(engine, s),
+    'echo "PROXY_SAVED_OK"',
+  ];
+
+  return lines.join('\n');
+}
+
+/**
+ * Returns one or more commands when a config exceeds Linux's single-argv MAX_ARG_STRLEN.
+ * Callers execute every command sequentially; single-chunk configs run in 1 call.
+ */
+export function buildChunkedSaveRawConfigCommands(
+  targetPath: string,
+  content: string,
+  engine: 'nginx' | 'caddy',
+  useSudo = false,
+): string[] {
+  if (!isValidProxyConfigPath(targetPath, engine)) {
+    throw new Error(`Path konfigurasi tidak diizinkan: ${targetPath}`);
+  }
+  const b64 = encodeUtf8Base64(content);
+  const chunks = splitBase64Chunks(b64, B64_CHUNK_SIZE);
+  if (chunks.length <= 1) {
+    return [buildSaveRawConfigCommand(targetPath, content, engine, useSudo)];
+  }
+  const s = sudoPrefix(useSudo);
+  const dirPath = targetPath.slice(0, targetPath.lastIndexOf('/'));
+  const qDir = shellQuote(dirPath);
+  const qTarget = shellQuote(targetPath);
+  const stageVar = `${dirPath}/.boba-stage-${Date.now()}`;
+  const qStage = shellQuote(stageVar);
+
+  const cmds: string[] = [
+    [
+      'set -e',
+      'umask 077',
+      `${s}mkdir -p ${qDir}`,
+      `if ${s}test -e ${qStage} || ${s}test -L ${qStage}; then echo "PROXY_WRITE_FAILED:stage_exists"; exit 1; fi`,
+      `printf '%s' ${shellQuote(chunks[0]!)} | ${s}tee ${qStage} >/dev/null`,
+      'echo "STAGE_OK"',
+    ].join('\n'),
+  ];
+  for (let i = 1; i < chunks.length; i++) {
+    cmds.push(
+      `set -e\nprintf '%s' ${shellQuote(chunks[i]!)} | ${s}tee -a ${qStage} >/dev/null\necho "STAGE_OK"`,
+    );
+  }
+  cmds.push(
+    [
+      'set -e',
+      'umask 077',
+      `_TMP=$(${s}mktemp ${qDir}/.boba-tmp.XXXXXX)`,
+      '_BAK=""',
+      'HAD_OLD=0',
+      `trap '${s}rm -f -- ${qStage} "$_TMP"' EXIT`,
+      `if ! ${s}sh -c 'base64 -d "$1" > "$2"' _ ${qStage} "$_TMP"; then echo "PROXY_WRITE_FAILED:base64_decode"; exit 1; fi`,
+      `${s}rm -f -- ${qStage}`,
+      `if ${s}test -f ${qTarget}; then HAD_OLD=1; _BAK=$(${s}mktemp ${qDir}/.boba-bak.XXXXXX); ${s}cp -a ${qTarget} "$_BAK"; fi`,
+      buildPreservePermSnippet('"$_BAK"', '"$_TMP"', s),
+      `if ! ${s}mv -f -- "$_TMP" ${qTarget}; then [ -n "$_BAK" ] && ${s}rm -f -- "$_BAK"; echo "PROXY_WRITE_FAILED:mv"; exit 1; fi`,
+      `if ! TEST_OUT=$(${buildValidateSnippet(engine, s)}); then echo "PROXY_TEST_FAILED"; echo "$TEST_OUT"; if [ "$HAD_OLD" = "1" ] && [ -n "$_BAK" ]; then ${s}mv -f -- "$_BAK" ${qTarget}; else ${s}rm -f -- ${qTarget}; fi; exit 1; fi`,
+      `[ -n "$_BAK" ] && ${s}rm -f -- "$_BAK" || true`,
+      buildReloadServiceSnippet(engine, s),
+      'echo "PROXY_SAVED_OK"',
+    ].join('\n'),
+  );
+  return cmds;
 }
 
 export function buildUpsertNginxSiteCommand(
   draft: ReverseProxySiteDraft,
   layout: NginxLayout,
   useSudo = false,
+  options?: { ipv6Enabled?: boolean },
 ): string {
   const s = sudoPrefix(useSudo);
-  const content = generateNginxServerBlock(draft);
+  const content = generateNginxServerBlock(draft, options);
   const filename = normalizeNginxFilename(draft.siteName, layout);
-  const targetDir = layout === 'debian' ? NGINX_SITES_AVAILABLE : NGINX_CONF_D;
+  const targetDir = getNginxDropInDir(layout);
   const targetPath = `${targetDir}/${filename}`;
   const enabledLink = `${NGINX_SITES_ENABLED}/${filename}`;
-  const bakPath = `${targetPath}.boba-bak`;
-  const tmpPath = `${targetPath}.boba-tmp`;
-  const b64 = toBase64Utf8(content);
+  const disabledPath = `${targetPath}.disabled`;
 
-  const lines: string[] = [
-    'set -e',
-    `${s}mkdir -p ${shellQuote(targetDir)} ${shellQuote(PROXY_BACKUP_DIR)}`,
-    'HAD_OLD=0',
-    `if ${s}test -f ${shellQuote(targetPath)}; then HAD_OLD=1; ${s}cp -a ${shellQuote(targetPath)} ${shellQuote(bakPath)}; fi`,
-    `if ! printf '%s' ${shellQuote(b64)} | base64 -d | ${s}tee ${shellQuote(tmpPath)} >/dev/null; then ${s}rm -f ${shellQuote(tmpPath)} ${shellQuote(bakPath)}; echo "PROXY_WRITE_FAILED"; exit 1; fi`,
-    `if ! ${s}chmod 644 ${shellQuote(tmpPath)} || ! ${s}mv ${shellQuote(tmpPath)} ${shellQuote(targetPath)}; then ${s}rm -f ${shellQuote(tmpPath)} ${shellQuote(bakPath)}; echo "PROXY_WRITE_FAILED"; exit 1; fi`,
-  ];
+  const extraBeforeValidate: string[] = [];
+  const extraRollback: string[] = [];
+  const extraAfterSuccess: string[] = [];
 
-  if (layout === 'debian' && draft.enableImmediately) {
-    lines.push(
+  if (layout === 'debian') {
+    extraBeforeValidate.push(
       'HAD_LINK=0',
       `if ${s}test -L ${shellQuote(enabledLink)} || ${s}test -e ${shellQuote(enabledLink)}; then HAD_LINK=1; fi`,
-      `${s}mkdir -p ${shellQuote(NGINX_SITES_ENABLED)}`,
-      `${s}ln -sf ${shellQuote(targetPath)} ${shellQuote(enabledLink)}`,
+      draft.enableImmediately
+        ? `${s}mkdir -p ${shellQuote(NGINX_SITES_ENABLED)} && ${s}ln -sf ${shellQuote(targetPath)} ${shellQuote(enabledLink)}`
+        : `${s}rm -f ${shellQuote(enabledLink)}`,
     );
+    extraRollback.push(
+      draft.enableImmediately
+        ? `  if [ "$HAD_LINK" = "0" ]; then ${s}rm -f ${shellQuote(enabledLink)}; fi`
+        : `  if [ "$HAD_LINK" = "1" ]; then ${s}ln -sf ${shellQuote(targetPath)} ${shellQuote(enabledLink)}; fi`,
+    );
+  } else {
+    // conf.d / http.d: avoid duplicate active+disabled copies when editing a disabled site
+    extraBeforeValidate.push(
+      'HAD_DISABLED=0',
+      `if ${s}test -f ${shellQuote(disabledPath)}; then HAD_DISABLED=1; ${s}mv -f -- ${shellQuote(disabledPath)} ${shellQuote(`${disabledPath}.boba-old`)}; fi`,
+    );
+    extraRollback.push(
+      `  if [ "$HAD_DISABLED" = "1" ]; then ${s}mv -f -- ${shellQuote(`${disabledPath}.boba-old`)} ${shellQuote(disabledPath)} || true; fi`,
+    );
+    extraAfterSuccess.push(
+      `${s}rm -f -- ${shellQuote(`${disabledPath}.boba-old`)} || true`,
+    );
+    if (!draft.enableImmediately) {
+      extraBeforeValidate.push(`${s}mv -f -- ${shellQuote(targetPath)} ${shellQuote(disabledPath)}`);
+      extraRollback.push(`${s}mv -f -- ${shellQuote(disabledPath)} ${shellQuote(targetPath)} || true`);
+    }
   }
 
-  const rollbackLink = layout === 'debian' && draft.enableImmediately
-    ? `if [ "$HAD_LINK" = "0" ]; then ${s}rm -f ${shellQuote(enabledLink)}; fi; `
-    : '';
-
-  lines.push(
-    `if ! TEST_OUT=$(${buildValidateAndReloadSnippet('nginx', s)}); then echo "PROXY_TEST_FAILED"; echo "$TEST_OUT"; ${rollbackLink}if [ "$HAD_OLD" = "1" ]; then ${s}mv ${shellQuote(bakPath)} ${shellQuote(targetPath)}; else ${s}rm -f ${shellQuote(targetPath)}; fi; exit 1; fi`,
-    `${s}rm -f ${shellQuote(bakPath)}`,
-    buildReloadServiceSnippet('nginx', s),
-    'echo "PROXY_SAVED_OK"',
-  );
-
-  return lines.join('\n');
+  return buildAtomicWriteAndTestScript({
+    targetPath,
+    content,
+    engine: 'nginx',
+    useSudo,
+    extraBeforeValidate,
+    extraRollback,
+    extraAfterSuccess,
+  });
 }
 
 export function buildToggleNginxSiteCommand(
@@ -1223,8 +1577,9 @@ export function buildToggleNginxSiteCommand(
     ].join('\n');
   }
 
-  // conf.d layout: rename .conf <-> .conf.disabled
-  const enabledPath = `${NGINX_CONF_D}/${base.endsWith('.conf') ? base : `${base}.conf`}`;
+  // conf.d / http.d layout: preserve actual parent dir from configPath
+  const parentDir = site.configPath.slice(0, site.configPath.lastIndexOf('/')) || getNginxDropInDir(layout);
+  const enabledPath = `${parentDir}/${base.endsWith('.conf') ? base : `${base}.conf`}`;
   const disabledPath = `${enabledPath}.disabled`;
   const fromPath = nextEnabled ? disabledPath : enabledPath;
   const toPath = nextEnabled ? enabledPath : disabledPath;
@@ -1282,24 +1637,12 @@ export function buildSaveRawConfigCommand(
   if (!isValidProxyConfigPath(targetPath, engine)) {
     throw new Error(`Path konfigurasi tidak diizinkan: ${targetPath}`);
   }
-  const s = sudoPrefix(useSudo);
-  const b64 = toBase64Utf8(content);
-  const bakPath = `${targetPath}.boba-bak`;
-  const tmpPath = `${targetPath}.boba-tmp`;
-  const dirPath = targetPath.slice(0, targetPath.lastIndexOf('/'));
-
-  return [
-    'set -e',
-    `${s}mkdir -p ${shellQuote(dirPath)}`,
-    'HAD_OLD=0',
-    `if ${s}test -f ${shellQuote(targetPath)}; then HAD_OLD=1; ${s}cp -a ${shellQuote(targetPath)} ${shellQuote(bakPath)}; fi`,
-    `if ! printf '%s' ${shellQuote(b64)} | base64 -d | ${s}tee ${shellQuote(tmpPath)} >/dev/null; then ${s}rm -f ${shellQuote(tmpPath)} ${shellQuote(bakPath)}; echo "PROXY_WRITE_FAILED"; exit 1; fi`,
-    `if ! ${s}chmod 644 ${shellQuote(tmpPath)} || ! ${s}mv ${shellQuote(tmpPath)} ${shellQuote(targetPath)}; then ${s}rm -f ${shellQuote(tmpPath)} ${shellQuote(bakPath)}; echo "PROXY_WRITE_FAILED"; exit 1; fi`,
-    `if ! TEST_OUT=$(${buildValidateAndReloadSnippet(engine, s)}); then echo "PROXY_TEST_FAILED"; echo "$TEST_OUT"; if [ "$HAD_OLD" = "1" ]; then ${s}mv ${shellQuote(bakPath)} ${shellQuote(targetPath)}; else ${s}rm -f ${shellQuote(targetPath)}; fi; exit 1; fi`,
-    `${s}rm -f ${shellQuote(bakPath)}`,
-    buildReloadServiceSnippet(engine, s),
-    'echo "PROXY_SAVED_OK"',
-  ].join('\n');
+  return buildAtomicWriteAndTestScript({
+    targetPath,
+    content,
+    engine,
+    useSudo,
+  });
 }
 
 export function buildUpsertCaddySiteCommand(
@@ -1349,6 +1692,7 @@ export function buildInstallProxyCommand(
     `  ${s}env DEBIAN_FRONTEND=noninteractive apt-get update -y`,
     `  ${s}env DEBIAN_FRONTEND=noninteractive apt-get install -y ${pkgs}`,
     'elif command -v dnf >/dev/null 2>&1; then',
+    `  ${s}dnf install -y epel-release 2>/dev/null || true`,
     `  ${s}dnf install -y ${pkgs}`,
     'elif command -v yum >/dev/null 2>&1; then',
     `  ${s}yum install -y epel-release 2>/dev/null || true`,
@@ -1361,10 +1705,44 @@ export function buildInstallProxyCommand(
     '  echo "PROXY_INSTALL_FAILED:unsupported_package_manager"',
     '  exit 1',
     'fi',
-    `(${s}systemctl enable --now ${engine} 2>&1 || ${s}service ${engine} start 2>&1 || ${s}rc-service ${engine} start 2>&1 || true)`,
+    'if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then',
+    `  ${s}systemctl enable --now ${engine} 2>&1 || true`,
+    'elif command -v rc-update >/dev/null 2>&1; then',
+    `  ${s}rc-update add ${engine} default 2>&1 || true`,
+    `  ${s}rc-service ${engine} start 2>&1 || true`,
+    'elif command -v service >/dev/null 2>&1; then',
+    `  ${s}service ${engine} start 2>&1 || true`,
+    'fi',
     'echo "PROXY_INSTALL_OK"',
   ];
   return lines.join('\n');
+}
+
+export function buildInstallCertbotOnlyCommand(engine: ProxyEngine, useSudo = false): string {
+  const s = sudoPrefix(useSudo);
+  const aptPkgs = engine === 'nginx' ? 'certbot python3-certbot-nginx' : 'certbot';
+  const alpinePkgs = engine === 'nginx' ? 'certbot certbot-nginx' : 'certbot';
+  return [
+    'set -e',
+    'if command -v apt-get >/dev/null 2>&1; then',
+    `  ${s}env DEBIAN_FRONTEND=noninteractive apt-get update -y`,
+    `  ${s}env DEBIAN_FRONTEND=noninteractive apt-get install -y ${aptPkgs}`,
+    'elif command -v dnf >/dev/null 2>&1; then',
+    `  ${s}dnf install -y epel-release 2>/dev/null || true`,
+    `  ${s}dnf install -y ${aptPkgs}`,
+    'elif command -v yum >/dev/null 2>&1; then',
+    `  ${s}yum install -y epel-release 2>/dev/null || true`,
+    `  ${s}yum install -y ${aptPkgs}`,
+    'elif command -v apk >/dev/null 2>&1; then',
+    `  ${s}apk add --no-cache ${alpinePkgs}`,
+    'elif command -v pacman >/dev/null 2>&1; then',
+    `  ${s}pacman -Sy --noconfirm ${alpinePkgs}`,
+    'else',
+    '  echo "PROXY_INSTALL_FAILED:unsupported_package_manager"',
+    '  exit 1',
+    'fi',
+    'echo "PROXY_INSTALL_OK"',
+  ].join('\n');
 }
 
 export function buildProxyServiceCommand(
@@ -1375,7 +1753,7 @@ export function buildProxyServiceCommand(
   const s = sudoPrefix(useSudo);
   if (action === 'test') {
     return [
-      `if OUT=$(${buildValidateAndReloadSnippet(engine, s)}); then`,
+      `if OUT=$(${buildValidateSnippet(engine, s)}); then`,
       '  echo "$OUT"',
       '  echo "PROXY_TEST_OK"',
       'else',
@@ -1385,13 +1763,21 @@ export function buildProxyServiceCommand(
       'fi',
     ].join('\n');
   }
-  const fallback = engine === 'nginx' && action === 'reload' ? ` || ${s}nginx -s reload 2>&1` : '';
+  const reloadFallback =
+    action === 'reload'
+      ? engine === 'nginx'
+        ? ` || ${s}nginx -s reload 2>&1`
+        : ` || ${s}caddy reload --config ${shellQuote(CADDYFILE_PATH)} 2>&1`
+      : '';
   return [
-    `if ${s}systemctl ${action} ${engine} 2>&1 || ${s}service ${engine} ${action} 2>&1 || ${s}rc-service ${engine} ${action} 2>&1${fallback}; then`,
-    '  echo "PROXY_SERVICE_OK"',
+    'if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then',
+    `  if ${s}systemctl ${action} ${engine} 2>&1${reloadFallback}; then echo "PROXY_SERVICE_OK"; else echo "PROXY_SERVICE_FAILED"; exit 1; fi`,
+    'elif command -v service >/dev/null 2>&1; then',
+    `  if ${s}service ${engine} ${action} 2>&1${reloadFallback}; then echo "PROXY_SERVICE_OK"; else echo "PROXY_SERVICE_FAILED"; exit 1; fi`,
+    'elif command -v rc-service >/dev/null 2>&1; then',
+    `  if ${s}rc-service ${engine} ${action} 2>&1${reloadFallback}; then echo "PROXY_SERVICE_OK"; else echo "PROXY_SERVICE_FAILED"; exit 1; fi`,
     'else',
-    '  echo "PROXY_SERVICE_FAILED"',
-    '  exit 1',
+    `  echo "PROXY_SERVICE_FAILED:no_init_system"; exit 1`,
     'fi',
   ].join('\n');
 }
@@ -1409,10 +1795,10 @@ export function buildCertbotIssueCommand(opts: CertbotIssueOptions, useSudo = fa
     }
     validDomains.push(cleaned);
   }
-  if (!isValidEmail(opts.email)) {
+  if (!isValidEmail(opts.email.trim())) {
     throw new Error('Alamat email Let\'s Encrypt tidak valid.');
   }
-  if (opts.method === 'webroot' && (!opts.webrootPath || !isValidRemoteAbsPath(opts.webrootPath))) {
+  if (opts.method === 'webroot' && (!opts.webrootPath || !isValidRemoteAbsPath(opts.webrootPath.trim()))) {
     throw new Error('Path webroot tidak valid.');
   }
 
@@ -1497,8 +1883,8 @@ export function buildProxyLogCommand(source: ProxyLogSource, lines = 200, useSud
 export function buildProxyListBackupsCommand(useSudo = false): string {
   const s = sudoPrefix(useSudo);
   return [
-    `if [ -d ${shellQuote(PROXY_BACKUP_DIR)} ]; then`,
-    `  ${s}ls -lh ${shellQuote(PROXY_BACKUP_DIR)}/proxy-backup-*.tar.gz 2>/dev/null || true`,
+    `if ${s}test -d ${shellQuote(PROXY_BACKUP_DIR)}; then`,
+    `  LC_ALL=C ${s}ls -lh ${shellQuote(PROXY_BACKUP_DIR)}/proxy-backup-*.tar.gz 2>/dev/null || true`,
     'fi',
   ].join('\n');
 }
@@ -1530,9 +1916,10 @@ export function buildProxyCreateBackupCommand(useSudo = false): string {
     `${s}mkdir -p ${shellQuote(PROXY_BACKUP_DIR)}`,
     'TS=$(date +%Y%m%d-%H%M%S)',
     `OUT=${shellQuote(PROXY_BACKUP_DIR)}/proxy-backup-\${TS}.tar.gz`,
+    `if ${s}test -e "$OUT"; then OUT=${shellQuote(PROXY_BACKUP_DIR)}/proxy-backup-\${TS}-$$.tar.gz; fi`,
     'TARGETS=""',
-    '[ -d /etc/nginx ] && TARGETS="$TARGETS nginx"',
-    '[ -d /etc/caddy ] && TARGETS="$TARGETS caddy"',
+    `${s}test -d /etc/nginx && TARGETS="$TARGETS nginx"`,
+    `${s}test -d /etc/caddy && TARGETS="$TARGETS caddy"`,
     'if [ -z "$TARGETS" ]; then echo "BACKUP_FAILED:no_proxy_dirs"; exit 1; fi',
     `${s}tar -czf "$OUT" -C /etc $TARGETS 2>&1`,
     'echo "BACKUP_CREATED:$OUT"',
@@ -1549,29 +1936,45 @@ export function buildProxyRestoreBackupCommand(
   }
   const s = sudoPrefix(useSudo);
   const fullPath = `${PROXY_BACKUP_DIR}/${filename}`;
-  const validateCmd =
-    primaryEngine === 'caddy'
-      ? `${s}caddy validate --config ${shellQuote(CADDYFILE_PATH)} --adapter caddyfile 2>&1`
-      : primaryEngine === 'nginx'
-        ? `${s}nginx -t 2>&1`
-        : 'true';
 
   return [
     'set -e',
     `ARCHIVE=${shellQuote(fullPath)}`,
     `if ! ${s}test -f "$ARCHIVE"; then echo "BACKUP_NOT_FOUND"; exit 1; fi`,
     `if ! ${s}tar -tzf "$ARCHIVE" >/dev/null 2>&1; then echo "ARCHIVE_INVALID:corrupt_tar"; exit 1; fi`,
+    // Reject path traversal, absolute paths, backslashes, or entries outside nginx/ and caddy/
     `BAD=$(${s}tar -tzf "$ARCHIVE" | awk '{gsub(/^\\.\\//,""); if ($0 != "" && ($0 ~ /^\\// || $0 ~ /\\.\\./ || $0 ~ /\\\\/ || $0 !~ /^(nginx|caddy)(\\/|$)/)) print $0}' | head -n 5)`,
     'if [ -n "$BAD" ]; then echo "ARCHIVE_INVALID:$BAD"; exit 1; fi',
-    `if ${s}tar -tvzf "$ARCHIVE" | grep -Eq '^[lhcbps]'; then echo "ARCHIVE_INVALID:forbidden_entry_type"; exit 1; fi`,
+    // Strictly block hardlinks/devices/FIFOs/sockets; allow symlinks ONLY inside Debian nginx sites-enabled/modules-enabled with safe targets
+    `if ${s}tar -tvzf "$ARCHIVE" | grep -Eq '^[hcbps]'; then echo "ARCHIVE_INVALID:forbidden_entry_type"; exit 1; fi`,
+    `BAD_LINK=$(${s}tar -tvzf "$ARCHIVE" | awk '/^l/ { line=$0; idx=index(line," -> "); if (idx==0) { print line; next } tgt=substr(line, idx+4); prefix=substr(line, 1, idx-1); n=split(prefix, a, /[[:space:]]+/); path=a[n]; sub(/^\\.\\//, "", path); if (tgt ~ /\\.\\./) { if (path ~ /^nginx\\/sites-enabled\\// && tgt ~ /^\\.\\.\\/sites-available\\/[^\\/]+$/) next; print line; next } if (path ~ /^nginx\\/sites-enabled\\// && tgt ~ /^\\/etc\\/nginx\\/sites-available\\/[^\\/]+$/) next; if (path ~ /^nginx\\/modules-enabled\\// && tgt ~ /^\\/usr\\/share\\/nginx\\/modules-available\\/[^\\/]+$/) next; if (path ~ /^nginx\\/modules-enabled\\// && tgt ~ /^\\/etc\\/nginx\\/modules-available\\/[^\\/]+$/) next; print line }' | head -n 5)`,
+    'if [ -n "$BAD_LINK" ]; then echo "ARCHIVE_INVALID:unsafe_symlink:$BAD_LINK"; exit 1; fi',
     `${s}mkdir -p ${shellQuote(PROXY_BACKUP_DIR)}`,
     `ROLLBACK="${PROXY_BACKUP_DIR}/.boba-pre-restore-$$.tar.gz"`,
     'CUR=""',
-    '[ -d /etc/nginx ] && CUR="$CUR nginx"',
-    '[ -d /etc/caddy ] && CUR="$CUR caddy"',
+    `${s}test -d /etc/nginx && CUR="$CUR nginx"`,
+    `${s}test -d /etc/caddy && CUR="$CUR caddy"`,
     `if [ -n "$CUR" ]; then ${s}tar -czf "$ROLLBACK" -C /etc $CUR; fi`,
-    `if ! ${s}tar -xzf "$ARCHIVE" -C /etc 2>&1; then if [ -f "$ROLLBACK" ]; then ${s}tar -xzf "$ROLLBACK" -C /etc 2>/dev/null || true; ${s}rm -f "$ROLLBACK"; fi; echo "RESTORE_EXTRACT_FAILED"; exit 1; fi`,
-    `if ! TEST_OUT=$(${validateCmd}); then if [ -f "$ROLLBACK" ]; then ${s}tar -xzf "$ROLLBACK" -C /etc 2>/dev/null || true; ${s}rm -f "$ROLLBACK"; fi; echo "PROXY_TEST_FAILED"; echo "$TEST_OUT"; exit 1; fi`,
+    `HAS_NGINX_IN_ARCHIVE=0; ${s}tar -tzf "$ARCHIVE" | grep -q '^nginx/' && HAS_NGINX_IN_ARCHIVE=1 || true`,
+    `HAS_CADDY_IN_ARCHIVE=0; ${s}tar -tzf "$ARCHIVE" | grep -q '^caddy/' && HAS_CADDY_IN_ARCHIVE=1 || true`,
+    `if ! ${s}tar -xzf "$ARCHIVE" -C /etc 2>&1; then if ${s}test -f "$ROLLBACK"; then ${s}tar -xzf "$ROLLBACK" -C /etc 2>/dev/null || true; ${s}rm -f "$ROLLBACK"; fi; echo "RESTORE_EXTRACT_FAILED"; exit 1; fi`,
+    // Validate every engine present in the restored archive
+    'HAS_VAL_ERR=0',
+    'OUT_N=""',
+    'OUT_C=""',
+    'if [ "$HAS_NGINX_IN_ARCHIVE" = "1" ] && command -v nginx >/dev/null 2>&1; then',
+    `  if ! OUT_N=$(${s}nginx -t 2>&1); then HAS_VAL_ERR=1; fi`,
+    'fi',
+    `if [ "$HAS_CADDY_IN_ARCHIVE" = "1" ] && command -v caddy >/dev/null 2>&1 && ${s}test -f ${shellQuote(CADDYFILE_PATH)}; then`,
+    `  if ! OUT_C=$(${s}caddy validate --config ${shellQuote(CADDYFILE_PATH)} --adapter caddyfile 2>&1); then HAS_VAL_ERR=1; fi`,
+    'fi',
+    'if [ "$HAS_VAL_ERR" = "1" ]; then',
+    `  if ${s}test -f "$ROLLBACK"; then ${s}tar -xzf "$ROLLBACK" -C /etc 2>/dev/null || true; ${s}rm -f "$ROLLBACK"; fi`,
+    '  echo "PROXY_TEST_FAILED"',
+    '  [ -n "$OUT_N" ] && printf "nginx: %s\\n" "$OUT_N"',
+    '  [ -n "$OUT_C" ] && printf "caddy: %s\\n" "$OUT_C"',
+    '  exit 1',
+    'fi',
     `${s}rm -f "$ROLLBACK"`,
     primaryEngine === 'caddy'
       ? buildReloadServiceSnippet('caddy', s)

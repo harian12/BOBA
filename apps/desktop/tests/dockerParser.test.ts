@@ -71,6 +71,6 @@ test('correctly parses docker images json output', () => {
 
 test('builds command with and without sudo', () => {
   assert.equal(buildDockerCommand('docker ps'), 'docker ps');
-  assert.equal(buildDockerCommand('docker ps', true), 'sudo docker ps');
-  assert.equal(buildDockerCommand('docker ps', true, 'secret123'), "echo 'secret123' | sudo -S docker ps");
+  assert.equal(buildDockerCommand('docker ps', true), 'sudo -n docker ps');
+  assert.equal(buildDockerCommand('docker ps', true, { interactive: true }), 'sudo docker ps');
 });

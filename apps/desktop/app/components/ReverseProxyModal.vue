@@ -2,7 +2,7 @@
   <div
     v-if="isOpen"
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-4 animate-fade-in"
-    @click.self="$emit('close')"
+    @click.self="requestClose()"
     @click.stop
   >
     <div
@@ -89,7 +89,7 @@
               <span class="hidden sm:inline">Refresh</span>
             </button>
             <button
-              @click="$emit('close')"
+              @click="requestClose()"
               class="h-8 w-8 flex items-center justify-center text-slate-400 hover:text-rose-400 hover:bg-rose-500/15 rounded-lg transition cursor-pointer"
               title="Tutup (Esc)"
             >
@@ -183,13 +183,21 @@
         </button>
       </div>
 
-      <!-- Permission Denied Warning -->
+      <!-- Permission Denied / Sudo Required Warning -->
       <div
-        v-if="hasLoadedOnce && status.configAccessDenied"
+        v-if="hasLoadedOnce && (status.sudoRequired || status.configAccessDenied)"
         class="px-4 py-2.5 bg-amber-950/40 border-b border-amber-800/50 text-amber-200 text-xs flex items-center gap-2 shrink-0"
       >
         <Icon icon="lucide:lock" class="w-4 h-4 text-amber-400 shrink-0" />
-        <span>Akses baca ke direktori config ditolak. Aktifkan <strong>sudo</strong> dan masukkan password jika diperlukan lalu klik Refresh.</span>
+        <span v-if="status.sudoRequired">Sudo membutuhkan password. Masukkan password sudo di kolom atas lalu tekan Enter atau klik Refresh.</span>
+        <span v-else>Akses baca ke direktori config ditolak. Aktifkan <strong>sudo</strong> dan masukkan password jika diperlukan lalu klik Refresh.</span>
+      </div>
+      <div
+        v-if="hasLoadedOnce && status.sitesTruncated"
+        class="px-4 py-1.5 bg-amber-950/30 border-b border-amber-800/40 text-amber-200 text-[11px] flex items-center gap-2 shrink-0"
+      >
+        <Icon icon="lucide:info" class="w-3.5 h-3.5 text-amber-400 shrink-0" />
+        <span>Lebih dari 50 file config Nginx ditemukan; hanya 50 pertama yang ditampilkan. Gunakan tab Raw Config untuk memeriksa file lainnya.</span>
       </div>
 
       <!-- Validation Error Banner -->
@@ -380,9 +388,9 @@
                   </button>
                   <button
                     @click="openEditSiteModal(site)"
-                    :disabled="isActionBusy"
-                    class="h-7 w-7 flex items-center justify-center rounded-lg bg-[#1d2335] hover:bg-[#272f47] border border-[#2f3954] text-slate-300 hover:text-cyan-300 cursor-pointer"
-                    title="Edit dengan Form"
+                    :disabled="isActionBusy || (site.engine === 'caddy' && !site.isManagedByBoba)"
+                    class="h-7 w-7 flex items-center justify-center rounded-lg bg-[#1d2335] hover:bg-[#272f47] border border-[#2f3954] text-slate-300 hover:text-cyan-300 cursor-pointer disabled:opacity-40"
+                    :title="site.engine === 'caddy' && !site.isManagedByBoba ? 'Site Caddy manual hanya bisa diedit lewat Raw Config' : 'Edit dengan Form'"
                   >
                     <Icon icon="lucide:pencil" class="w-3.5 h-3.5" />
                   </button>
@@ -438,9 +446,9 @@
                 </h3>
                 <button
                   v-if="!status.certbotInstalled"
-                  @click="installEngine(status.primaryEngine === 'caddy' ? 'caddy' : 'nginx')"
+                  @click="installCertbotOnly()"
                   :disabled="isActionBusy"
-                  class="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer"
+                  class="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
                 >
                   Pasang Certbot
                 </button>
@@ -519,7 +527,10 @@
             <!-- Certificates List -->
             <div class="space-y-2">
               <h3 class="text-xs font-bold text-slate-200">Sertifikat Terdaftar ({{ status.certificates.length }})</h3>
-              <div v-if="status.certificates.length === 0" class="rounded-xl border border-dashed border-[#2b3246] p-6 text-center text-xs text-slate-500">
+              <div v-if="status.certbotError" class="rounded-lg bg-amber-950/40 border border-amber-700/50 p-2.5 text-[11px] text-amber-200 font-mono whitespace-pre-wrap">
+                {{ status.certbotError }}
+              </div>
+              <div v-if="status.certificates.length === 0 && !status.certbotError" class="rounded-xl border border-dashed border-[#2b3246] p-6 text-center text-xs text-slate-500">
                 Belum ada sertifikat Certbot ditemukan di server.
               </div>
               <div
@@ -540,7 +551,15 @@
                             : 'bg-rose-950/60 text-rose-300 border-rose-700/50'
                       ]"
                     >
-                      {{ cert.daysLeft !== null ? `${cert.daysLeft} hari lagi` : cert.status.toUpperCase() }}
+                      {{
+                        cert.status === 'invalid'
+                          ? 'INVALID / TEST_CERT'
+                          : cert.status === 'expired'
+                            ? 'Expired'
+                            : cert.daysLeft !== null
+                              ? `${cert.daysLeft} hari lagi`
+                              : cert.status.toUpperCase()
+                      }}
                     </span>
                     <span v-if="cert.keyType" class="text-[10px] font-mono text-slate-400">{{ cert.keyType }}</span>
                   </div>
@@ -574,7 +593,7 @@
               <div class="flex items-center gap-2 flex-1 min-w-0">
                 <select
                   :value="selectedRawPath"
-                  @change="handleRawFileSelect(($event.target as HTMLSelectElement).value)"
+                  @change="handleRawFileSelect($event)"
                   class="h-8 px-2.5 rounded-lg bg-[#161a26] border border-[#2b3246] text-xs font-mono text-slate-100 flex-1 max-w-md focus:outline-none focus:border-cyan-500 cursor-pointer"
                 >
                   <option value="" disabled>Pilih file konfigurasi...</option>
@@ -674,7 +693,7 @@
           <div v-else-if="activeTab === 'backups'" class="space-y-3">
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="text-xs text-slate-400">
-                Snapshot disimpan di <code class="text-slate-200">{{ PROXY_BACKUP_DIR }}</code>. Restore otomatis mengecek arsip berbahaya dan melakukan rollback bila uji config gagal.
+                Snapshot <code>/etc/nginx</code> dan <code>/etc/caddy</code> (tidak termasuk <code>/etc/letsencrypt</code>) disimpan di <code class="text-slate-200">{{ PROXY_BACKUP_DIR }}</code>. Restore otomatis memvalidasi arsip &amp; symlink serta rollback bila uji config gagal.
               </div>
               <div class="flex items-center gap-2">
                 <button
@@ -741,7 +760,8 @@
         :upstream-hints="status.upstreamHints"
         :php-fpm-sockets="status.phpFpmSockets"
         :is-saving="isActionBusy"
-        @close="isSiteFormOpen = false"
+        :save-error="siteSaveError"
+        @close="isSiteFormOpen = false; siteSaveError = ''"
         @save="handleSaveSite"
       />
     </div>
@@ -761,8 +781,10 @@ import {
   buildCertbotDeleteCommand,
   buildCertbotIssueCommand,
   buildCertbotRenewCommand,
+  buildChunkedSaveRawConfigCommands,
   buildDeleteCaddySiteCommand,
   buildDeleteNginxSiteCommand,
+  buildInstallCertbotOnlyCommand,
   buildInstallProxyCommand,
   buildProxyCreateBackupCommand,
   buildProxyDeleteBackupCommand,
@@ -772,7 +794,6 @@ import {
   buildProxyServiceCommand,
   buildProxyStatusCommand,
   buildReadProxyFileCommand,
-  buildSaveRawConfigCommand,
   buildToggleNginxSiteCommand,
   buildUpsertCaddySiteCommand,
   buildUpsertNginxSiteCommand,
@@ -786,6 +807,7 @@ import {
   type ReverseProxySiteDraft,
   type ReverseProxyStatus,
 } from '../utils/reverseProxyManager.js';
+import { sanitizeLogsForAi } from '../utils/logSanitizer.js';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -821,6 +843,7 @@ const siteFilter = ref<'all' | 'enabled' | 'disabled' | 'ssl' | 'boba'>('all');
 const siteSearch = ref('');
 const isSiteFormOpen = ref(false);
 const editingSite = ref<ReverseProxySite | null>(null);
+const siteSaveError = ref('');
 
 const installWithCertbot = ref(true);
 const installOutput = ref('');
@@ -851,6 +874,8 @@ const backups = ref<ReverseProxyBackupItem[]>([]);
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
 let statusRequestSeq = 0;
+let rawRequestSeq = 0;
+let logRequestSeq = 0;
 let isSilentRefreshing = false;
 
 const activeServiceEngine = computed<'nginx' | 'caddy'>(() =>
@@ -912,16 +937,22 @@ async function exec(cmd: string): Promise<string> {
 const effSudo = computed(() => useSudo.value && !sudoPass.value);
 
 async function refreshStatus(silent = false) {
-  if (silent && (isSilentRefreshing || isActionBusy.value || isSiteFormOpen.value || isRawDirty.value)) return;
+  if (silent && (isLoading.value || isSilentRefreshing || isActionBusy.value || isSiteFormOpen.value || isRawDirty.value)) return;
   if (silent && typeof document !== 'undefined' && document.hidden) return;
   const seq = ++statusRequestSeq;
   if (silent) isSilentRefreshing = true;
   else isLoading.value = true;
 
   try {
-    const out = await exec(buildProxyStatusCommand(effSudo.value));
+    const out = await exec(buildProxyStatusCommand(effSudo.value, { includeCertbot: !silent }));
     if (seq !== statusRequestSeq) return;
+    const prev = status.value;
     const parsed = parseProxyStatus(out);
+    if (parsed.certbotSkipped) {
+      parsed.certificates = prev.certificates;
+      parsed.certbotNginxPlugin = prev.certbotNginxPlugin;
+      parsed.certbotError = prev.certbotError;
+    }
     status.value = parsed;
     hasLoadedOnce.value = true;
     if (parsed.primaryEngine === 'caddy' && logSource.value === 'nginx_error' && !parsed.nginxInstalled) {
@@ -936,47 +967,65 @@ async function refreshStatus(silent = false) {
       showFeedback(`Gagal memuat status reverse proxy: ${e?.message || e}`, 'error');
     }
   } finally {
-    if (silent) isSilentRefreshing = false;
-    else isLoading.value = false;
+    if (silent) {
+      if (seq === statusRequestSeq) isSilentRefreshing = false;
+    } else if (seq === statusRequestSeq) {
+      isLoading.value = false;
+    }
   }
 }
 
-async function switchTab(tab: ModalTab) {
-  activeTab.value = tab;
-  if (tab === 'raw' && selectedRawPath.value && !rawOriginal.value && !isRawDirty.value) {
-    await loadRawFile(selectedRawPath.value);
-  } else if (tab === 'logs' && !logText.value) {
-    await fetchLogs();
-  } else if (tab === 'backups') {
-    await fetchBackups();
+async function requestClose() {
+  if (isRawDirty.value) {
+    const ok = await dialogStore.confirm({
+      title: 'Abaikan perubahan belum disimpan?',
+      description: `Perubahan pada ${selectedRawPath.value} belum disimpan.`,
+      confirmText: 'Tutup & Abaikan',
+      cancelText: 'Kembali',
+      isDestructive: true,
+    });
+    if (!ok) return;
   }
+  emit('close');
 }
 
 function openCreateSiteModal() {
   editingSite.value = null;
+  siteSaveError.value = '';
   isSiteFormOpen.value = true;
 }
 
 function openEditSiteModal(site: ReverseProxySite) {
   editingSite.value = site;
+  siteSaveError.value = '';
   isSiteFormOpen.value = true;
 }
 
 async function handleSaveSite(payload: { draft: ReverseProxySiteDraft; siteId?: string }) {
   isActionBusy.value = true;
+  siteSaveError.value = '';
   try {
     const cmd = payload.draft.engine === 'nginx'
-      ? buildUpsertNginxSiteCommand(payload.draft, status.value.nginxLayout, effSudo.value)
+      ? buildUpsertNginxSiteCommand(payload.draft, status.value.nginxLayout, effSudo.value, {
+          ipv6Enabled: status.value.ipv6Available,
+        })
       : buildUpsertCaddySiteCommand(status.value.caddyfileRaw, payload.draft, payload.siteId, effSudo.value);
     const out = await exec(cmd);
     if (out.includes('PROXY_SAVED_OK') && !out.includes('PROXY_TEST_FAILED') && !out.includes('PROXY_WRITE_FAILED')) {
       isSiteFormOpen.value = false;
+      siteSaveError.value = '';
       showFeedback(`Site ${payload.draft.domains.join(', ')} berhasil disimpan dan aktif.`, 'success');
       await refreshStatus();
+    } else if (out.includes('PROXY_RELOAD_FAILED')) {
+      isSiteFormOpen.value = false;
+      showFeedback(`Config valid & tersimpan, tetapi reload service gagal: ${out.slice(0, 500)}`, 'error');
+      await refreshStatus();
     } else {
+      siteSaveError.value = out.slice(0, 600);
       showFeedback(`Gagal menyimpan (auto-rollback dijalankan): ${out.slice(0, 600)}`, 'error');
     }
   } catch (e: any) {
+    siteSaveError.value = `${e?.message || e}`;
     showFeedback(`Gagal menyimpan site: ${e?.message || e}`, 'error');
   } finally {
     isActionBusy.value = false;
@@ -990,6 +1039,9 @@ async function toggleNginxSite(site: ReverseProxySite) {
     const out = await exec(buildToggleNginxSiteCommand(site, status.value.nginxLayout, nextEnabled, effSudo.value));
     if (out.includes('PROXY_SAVED_OK') && !out.includes('PROXY_TEST_FAILED')) {
       showFeedback(`Site ${site.filename} ${nextEnabled ? 'diaktifkan' : 'dinonaktifkan'}.`, 'success');
+      await refreshStatus();
+    } else if (out.includes('PROXY_RELOAD_FAILED')) {
+      showFeedback(`Status file berubah, tetapi reload Nginx gagal: ${out.slice(0, 500)}`, 'error');
       await refreshStatus();
     } else {
       showFeedback(`Gagal mengubah status site (rollback otomatis): ${out.slice(0, 500)}`, 'error');
@@ -1023,6 +1075,9 @@ async function deleteSite(site: ReverseProxySite) {
     if ((out.includes('PROXY_DELETED_OK') || out.includes('PROXY_SAVED_OK')) && !out.includes('PROXY_TEST_FAILED')) {
       showFeedback(`Site ${label} berhasil dihapus.`, 'success');
       await refreshStatus();
+    } else if (out.includes('PROXY_RELOAD_FAILED')) {
+      showFeedback(`Site ${label} dihapus, tetapi reload service gagal: ${out.slice(0, 500)}`, 'error');
+      await refreshStatus();
     } else {
       showFeedback(`Gagal menghapus site (rollback otomatis): ${out.slice(0, 500)}`, 'error');
     }
@@ -1049,7 +1104,20 @@ async function openSiteInRawEditor(site: ReverseProxySite) {
   await loadRawFile(site.configPath);
 }
 
-async function handleRawFileSelect(nextPath: string) {
+async function switchTab(tab: ModalTab) {
+  activeTab.value = tab;
+  if (tab === 'raw' && selectedRawPath.value && !rawOriginal.value && !isRawDirty.value) {
+    await loadRawFile(selectedRawPath.value);
+  } else if (tab === 'logs' && !logText.value) {
+    await fetchLogs();
+  } else if (tab === 'backups') {
+    await fetchBackups();
+  }
+}
+
+async function handleRawFileSelect(event: Event) {
+  const el = event.target as HTMLSelectElement;
+  const nextPath = el.value;
   if (!nextPath || nextPath === selectedRawPath.value) return;
   if (isRawDirty.value) {
     const ok = await dialogStore.confirm({
@@ -1059,7 +1127,10 @@ async function handleRawFileSelect(nextPath: string) {
       cancelText: 'Batal',
       isDestructive: true,
     });
-    if (!ok) return;
+    if (!ok) {
+      el.value = selectedRawPath.value;
+      return;
+    }
   }
   selectedRawPath.value = nextPath;
   await loadRawFile(nextPath);
@@ -1067,15 +1138,20 @@ async function handleRawFileSelect(nextPath: string) {
 
 async function loadRawFile(path: string) {
   if (!path) return;
+  const seq = ++rawRequestSeq;
   isRawLoading.value = true;
   try {
     const out = await exec(buildReadProxyFileCommand(path, effSudo.value));
+    if (seq !== rawRequestSeq) return;
     rawContent.value = out;
     rawOriginal.value = out;
   } catch (e: any) {
+    if (seq !== rawRequestSeq) return;
+    rawContent.value = '';
+    rawOriginal.value = '';
     showFeedback(`Gagal membaca ${path}: ${e?.message || e}`, 'error');
   } finally {
-    isRawLoading.value = false;
+    if (seq === rawRequestSeq) isRawLoading.value = false;
   }
 }
 
@@ -1084,10 +1160,21 @@ async function saveRawFile() {
   const engine: 'nginx' | 'caddy' = selectedRawPath.value.startsWith('/etc/caddy/') ? 'caddy' : 'nginx';
   isActionBusy.value = true;
   try {
-    const out = await exec(buildSaveRawConfigCommand(selectedRawPath.value, rawContent.value, engine, effSudo.value));
+    const cmds = buildChunkedSaveRawConfigCommands(selectedRawPath.value, rawContent.value, engine, effSudo.value);
+    let out = '';
+    for (let i = 0; i < cmds.length; i++) {
+      out = await exec(cmds[i]!);
+      if (i < cmds.length - 1 && !out.includes('STAGE_OK')) {
+        throw new Error(`Staging chunk ${i + 1} gagal: ${out.slice(0, 400)}`);
+      }
+    }
     if (out.includes('PROXY_SAVED_OK') && !out.includes('PROXY_TEST_FAILED') && !out.includes('PROXY_WRITE_FAILED')) {
       rawOriginal.value = rawContent.value;
       showFeedback(`File ${selectedRawPath.value} valid, tersimpan, dan service telah di-reload.`, 'success');
+      await refreshStatus();
+    } else if (out.includes('PROXY_RELOAD_FAILED')) {
+      rawOriginal.value = rawContent.value;
+      showFeedback(`File ${selectedRawPath.value} valid & tersimpan, tetapi reload service gagal: ${out.slice(0, 500)}`, 'error');
       await refreshStatus();
     } else {
       showFeedback(`Validasi gagal (auto-rollback dijalankan): ${out.slice(0, 600)}`, 'error');
@@ -1147,6 +1234,26 @@ async function installEngine(engine: 'nginx' | 'caddy') {
   } catch (e: any) {
     installOutput.value += `\nERROR: ${e?.message || e}`;
     showFeedback(`Instalasi gagal: ${e?.message || e}`, 'error');
+  } finally {
+    isActionBusy.value = false;
+  }
+}
+
+async function installCertbotOnly() {
+  isActionBusy.value = true;
+  certbotOutput.value = 'Memasang Certbot...\n';
+  try {
+    const out = await exec(buildInstallCertbotOnlyCommand(status.value.primaryEngine, effSudo.value));
+    certbotOutput.value = out;
+    if (out.includes('PROXY_INSTALL_OK')) {
+      showFeedback('Certbot berhasil dipasang.', 'success');
+      await refreshStatus();
+    } else {
+      showFeedback('Instalasi Certbot gagal. Cek output log di bawah.', 'error');
+    }
+  } catch (e: any) {
+    certbotOutput.value += `\nERROR: ${e?.message || e}`;
+    showFeedback(`Instalasi Certbot gagal: ${e?.message || e}`, 'error');
   } finally {
     isActionBusy.value = false;
   }
@@ -1240,13 +1347,17 @@ async function deleteCert(certName: string) {
 }
 
 async function fetchLogs() {
+  const seq = ++logRequestSeq;
   isLogLoading.value = true;
   try {
-    logText.value = await exec(buildProxyLogCommand(logSource.value, logLines.value, effSudo.value));
+    const out = await exec(buildProxyLogCommand(logSource.value, logLines.value, effSudo.value));
+    if (seq !== logRequestSeq) return;
+    logText.value = out;
   } catch (e: any) {
+    if (seq !== logRequestSeq) return;
     logText.value = `ERROR: ${e?.message || e}`;
   } finally {
-    isLogLoading.value = false;
+    if (seq === logRequestSeq) isLogLoading.value = false;
   }
 }
 
@@ -1259,8 +1370,18 @@ async function copyLog() {
   }
 }
 
-function analyzeLogWithAi() {
-  const snippet = filteredLogText.value.split(/\r?\n/).slice(-80).join('\n');
+async function analyzeLogWithAi() {
+  if (isRawDirty.value) {
+    const ok = await dialogStore.confirm({
+      title: 'Abaikan perubahan Raw Config belum disimpan?',
+      description: `Membuka Copilot AI akan menutup modal ini dan membuang perubahan pada ${selectedRawPath.value}.`,
+      confirmText: 'Lanjutkan',
+      cancelText: 'Batal',
+      isDestructive: true,
+    });
+    if (!ok) return;
+  }
+  const snippet = sanitizeLogsForAi(filteredLogText.value.split(/\r?\n/).slice(-80).join('\n'));
   const prompt = `Analisa log reverse proxy (${logSource.value}) berikut dari server ${props.hostTitle}. Jelaskan penyebab error utama dan saran perbaikannya:\n\n\`\`\`\n${snippet}\n\`\`\``;
   aiAgentStore.sendPromptWithContext(prompt, props.sessionId);
   emit('close');
@@ -1306,6 +1427,9 @@ async function restoreBackup(filename: string) {
     const out = await exec(buildProxyRestoreBackupCommand(filename, status.value.primaryEngine, effSudo.value));
     if (out.includes('BACKUP_RESTORED_OK')) {
       showFeedback(`Backup ${filename} berhasil di-restore.`, 'success');
+      await refreshStatus();
+    } else if (out.includes('PROXY_RELOAD_FAILED')) {
+      showFeedback(`Backup ${filename} dipulihkan, tetapi reload service gagal: ${out.slice(0, 500)}`, 'error');
       await refreshStatus();
     } else {
       showFeedback(`Restore gagal (auto-rollback dijalankan): ${out.slice(0, 600)}`, 'error');
@@ -1355,8 +1479,8 @@ function setupTimer() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.isOpen && !isSiteFormOpen.value) {
-    emit('close');
+  if (e.key === 'Escape' && props.isOpen && !isSiteFormOpen.value && !dialogStore.isOpen) {
+    void requestClose();
   }
 }
 

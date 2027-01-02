@@ -56,20 +56,32 @@
             <span class="hidden sm:inline">Auto {{ isAutoRefresh ? 'ON (6s)' : 'OFF' }}</span>
           </button>
 
-          <!-- Sudo Toggle -->
-          <label class="flex items-center space-x-1.5 text-xs text-slate-300 cursor-pointer bg-[#1e2333] px-2 sm:px-2.5 py-1.5 rounded-lg border border-[#2e374d]">
+          <!-- Sudo Toggle + Optional Password (piped over stdin, never argv) -->
+          <div class="flex items-center space-x-1.5 text-xs text-slate-300 bg-[#1e2333] px-2 sm:px-2.5 py-1 rounded-lg border border-[#2e374d]">
+            <label class="flex items-center space-x-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                v-model="useSudo"
+                @change="() => handleRefresh()"
+                class="rounded bg-[#12151e] border-slate-600 text-sky-500 focus:ring-0 focus:ring-offset-0 cursor-pointer"
+              />
+              <span class="font-mono text-amber-400 font-bold">sudo</span>
+            </label>
             <input
-              type="checkbox"
-              v-model="useSudo"
-              @change="() => fetchData()"
-              class="rounded bg-[#12151e] border-slate-600 text-sky-500 focus:ring-0 focus:ring-offset-0 cursor-pointer"
+              v-if="useSudo"
+              v-model="sudoPass"
+              type="password"
+              autocomplete="off"
+              placeholder="password"
+              @keydown.enter="handleRefresh()"
+              class="w-20 sm:w-24 px-1.5 py-0.5 rounded bg-[#12151e] border border-[#2e374d] text-[11px] font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500"
+              title="Opsional jika sudo memerlukan password (dikirim lewat stdin)"
             />
-            <span class="font-mono text-amber-400 font-bold">sudo</span>
-          </label>
+          </div>
 
           <!-- Refresh Button -->
           <button
-            @click="() => fetchData()"
+            @click="() => handleRefresh()"
             :disabled="isLoading"
             class="p-1.5 bg-[#1e2333] hover:bg-[#282f45] border border-[#2e374d] text-slate-300 rounded-lg transition disabled:opacity-50"
             title="Muat Ulang Data Sekarang"
@@ -99,7 +111,7 @@
         <p class="leading-relaxed text-[11px] text-slate-300">
           <strong class="text-white">Apa itu Docker?</strong> Platform untuk menjalankan aplikasi dalam kontainer virtual terisolasi yang ringan, efisien, dan tidak bentrok antar satu sama lain di remote server.
         </p>
-        <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1 text-[11px]">
+        <div class="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-1 text-[11px]">
           <div class="bg-[#121622] p-2 rounded border border-sky-800/40">
             <div class="font-bold text-sky-400 mb-0.5">1. Kontrol Kontainer</div>
             <p class="text-slate-400">Gunakan tombol <strong>Start/Stop</strong> (▶/■) dan <strong>Restart</strong> (↻) untuk mengelola siklus hidup kontainer aplikasi Anda.</p>
@@ -115,6 +127,10 @@
           <div class="bg-[#121622] p-2 rounded border border-sky-800/40">
             <div class="font-bold text-sky-400 mb-0.5">4. Images & Storage</div>
             <p class="text-slate-400">Tab Images & Volumes berguna untuk memantau kapasitas disk dan membersihkan image lama yang sudah tidak terpakai.</p>
+          </div>
+          <div class="bg-[#121622] p-2 rounded border border-sky-800/40">
+            <div class="font-bold text-sky-400 mb-0.5">5. Stacks / Compose</div>
+            <p class="text-slate-400">Kelola banyak layanan dari satu <code>compose.yaml</code>: Up/Pull/Down, edit YAML tervalidasi atomik, cek update image, dan live log stack.</p>
           </div>
         </div>
       </div>
@@ -181,12 +197,27 @@
             <span>Networks</span>
             <span class="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300">{{ networks.length }}</span>
           </button>
+
+          <!-- Tab Stacks / Compose -->
+          <button
+            @click="switchTab('stacks')"
+            :class="[
+              'px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-md text-xs font-medium transition flex items-center space-x-1.5 sm:space-x-2 shrink-0',
+              activeTab === 'stacks'
+                ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                : 'text-slate-400 hover:text-slate-200'
+            ]"
+          >
+            <Icon icon="lucide:boxes" class="w-3.5 h-3.5" />
+            <span>Stacks</span>
+            <span v-if="stacksCount > 0" class="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300">{{ stacksCount }}</span>
+          </button>
         </div>
 
         <!-- Controls: View Mode & Search Bar -->
         <div class="flex items-center space-x-2 w-full sm:w-auto shrink-0 justify-between sm:justify-end">
           <!-- View Mode Toggle -->
-          <div class="flex items-center space-x-0.5 bg-[#1b202e] border border-[#2a3247] p-0.5 rounded-md shrink-0">
+          <div v-if="activeTab !== 'stacks'" class="flex items-center space-x-0.5 bg-[#1b202e] border border-[#2a3247] p-0.5 rounded-md shrink-0">
             <button
               @click="viewMode = 'table'"
               :class="[
@@ -812,20 +843,37 @@
             </div>
           </div>
         </div>
+
+        <!-- 5. STACKS / COMPOSE TAB (kept mounted once visited so active live streams survive tab switching) -->
+        <DockerComposeStacksTab
+          v-if="hasVisitedStacks"
+          v-show="activeTab === 'stacks'"
+          :sessionId="sessionId"
+          :hostTitle="hostTitle"
+          :useSudo="useSudo"
+          :sudoPass="sudoPass"
+          :searchQuery="searchQuery"
+          :refreshSignal="stacksRefreshSignal"
+          @count-change="stacksCount = $event"
+          @exec-container="execContainerByName"
+          @close-parent="close"
+          @submodal-change="isStacksSubModalOpen = $event"
+        />
       </div>
 
       <!-- Footer Info Bar -->
       <div class="h-8 border-t border-[#23293a] bg-[#141722] px-4 flex items-center justify-between text-[11px] text-slate-500 shrink-0 font-mono">
-        <div>Total: {{ containers.length }} Container(s), {{ images.length }} Image(s), {{ volumes.length }} Volume(s), {{ networks.length }} Network(s)</div>
+        <div>Total: {{ containers.length }} Container(s), {{ images.length }} Image(s), {{ volumes.length }} Volume(s), {{ networks.length }} Network(s), {{ stacksCount }} Stack(s)</div>
         <div v-if="actionMessage" class="text-sky-400 animate-fade-in">{{ actionMessage }}</div>
       </div>
     </div>
 
-    <!-- SUB-MODAL / PANEL: LOG VIEWER -->
-    <div
-      v-if="selectedContainerForLogs"
-      class="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-6"
-    >
+    <!-- SUB-MODAL / PANEL: LOG VIEWER (Teleported outside z-50 backdrop stacking context) -->
+    <Teleport to="body">
+      <div
+        v-if="selectedContainerForLogs"
+        class="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-sm p-6"
+      >
       <!-- Backdrop click handler -->
       <div class="absolute inset-0" @click="selectedContainerForLogs = null"></div>
 
@@ -945,7 +993,8 @@
           </template>
         </div>
       </div>
-    </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -955,6 +1004,7 @@ import { Icon } from '@iconify/vue';
 import { tauriBridge } from '../services/tauriBridge';
 import { useDialogStore } from '../stores/dialogStore';
 import { useAiAgentStore } from '../stores/aiAgentStore';
+import DockerComposeStacksTab from './DockerComposeStacksTab.vue';
 import {
   parseDockerContainers,
   parseDockerImages,
@@ -968,6 +1018,7 @@ import {
   type DockerNetwork
 } from '../utils/dockerParser';
 import { isValidDockerRef, shellQuote } from '../utils/shellSafe';
+import { sanitizeLogsForAi } from '../utils/logSanitizer';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -983,10 +1034,17 @@ const emit = defineEmits<{
 const dialogStore = useDialogStore();
 const aiAgentStore = useAiAgentStore();
 
-const activeTab = ref<'containers' | 'images' | 'volumes' | 'networks'>('containers');
+const activeTab = ref<'containers' | 'images' | 'volumes' | 'networks' | 'stacks'>('containers');
 const viewMode = ref<'table' | 'card'>('table');
 const searchQuery = ref('');
 const useSudo = ref(props.initialUseSudo ?? false);
+const sudoPass = ref('');
+const effSudoPrefix = computed(() => useSudo.value && !sudoPass.value);
+const stacksCount = ref(0);
+const stacksRefreshSignal = ref(0);
+const hasVisitedStacks = ref(false);
+const isStacksSubModalOpen = ref(false);
+let hasLoadedResources = false;
 const isLoading = ref(false);
 const isAutoRefresh = ref(false);
 const showGuide = ref(false);
@@ -1072,7 +1130,26 @@ function setFlashMessage(msg: string) {
 function enableSudoAndRetry() {
   useSudo.value = true;
   permissionError.value = null;
-  fetchData();
+  if (sudoPass.value) {
+    handleRefresh();
+  }
+}
+
+function switchTab(tab: 'containers' | 'images' | 'volumes' | 'networks' | 'stacks') {
+  activeTab.value = tab;
+  if (tab === 'stacks') {
+    hasVisitedStacks.value = true;
+  } else if (!hasLoadedResources) {
+    void fetchData();
+  }
+}
+
+function handleRefresh() {
+  if (activeTab.value === 'stacks') {
+    stacksRefreshSignal.value += 1;
+  } else {
+    void fetchData();
+  }
 }
 
 async function fetchData(silent: boolean = false) {
@@ -1081,70 +1158,57 @@ async function fetchData(silent: boolean = false) {
   permissionError.value = null;
 
   try {
-    // 1. Fetch Containers
-    const psCmd = buildDockerCommand(
-      `docker ps -a --format '{"id":"{{.ID}}","names":"{{.Names}}","image":"{{.Image}}","status":"{{.Status}}","state":"{{.State}}","ports":"{{.Ports}}","created":"{{.CreatedAt}}"}'`,
-      useSudo.value
-    );
-    const psOut = await tauriBridge.sshExecCommand(props.sessionId, psCmd);
+    // Batch all 5 Docker inventory queries into 1 SSH round trip (5x fewer sudo calls & faster UI)
+    const s = effSudoPrefix.value ? 'sudo -n ' : '';
+    const batchedCmd = [
+      'echo "===BOBA_DK_PS==="',
+      `${s}docker ps -a --format '{"id":"{{.ID}}","names":"{{.Names}}","image":"{{.Image}}","status":"{{.Status}}","state":"{{.State}}","ports":"{{.Ports}}","created":"{{.CreatedAt}}"}' 2>&1 || true`,
+      'echo "===BOBA_DK_STATS==="',
+      `${s}docker stats --no-stream --format '{"id":"{{.ID}}","cpu":"{{.CPUPerc}}","mem":"{{.MemUsage}}"}' 2>/dev/null || true`,
+      'echo "===BOBA_DK_IMG==="',
+      `${s}docker images --format '{"id":"{{.ID}}","repository":"{{.Repository}}","tag":"{{.Tag}}","size":"{{.Size}}","created":"{{.CreatedAt}}"}' 2>/dev/null || true`,
+      'echo "===BOBA_DK_VOL==="',
+      `${s}docker volume ls --format '{"name":"{{.Name}}","driver":"{{.Driver}}","scope":"{{.Scope}}"}' 2>/dev/null || true`,
+      'echo "===BOBA_DK_NET==="',
+      `${s}docker network ls --format '{"id":"{{.ID}}","name":"{{.Name}}","driver":"{{.Driver}}","scope":"{{.Scope}}"}' 2>/dev/null || true`,
+      'echo "===BOBA_DK_END==="',
+    ].join('\n');
 
-    if (psOut.toLowerCase().includes('permission denied')) {
+    const raw = await tauriBridge.sshExecSudoCommand(props.sessionId, batchedCmd, useSudo.value, sudoPass.value);
+    const slice = (start: string, end: string): string => {
+      const sIdx = raw.indexOf(start);
+      if (sIdx === -1) return '';
+      const bodyStart = sIdx + start.length;
+      const eIdx = raw.indexOf(end, bodyStart);
+      return (eIdx === -1 ? raw.slice(bodyStart) : raw.slice(bodyStart, eIdx)).trim();
+    };
+
+    const psOut = slice('===BOBA_DK_PS===', '===BOBA_DK_STATS===');
+    const psLow = psOut.toLowerCase();
+    if (psLow.includes('a password is required')) {
+      permissionError.value = 'Sudo membutuhkan password. Isi password sudo di header lalu tekan Enter atau klik Refresh.';
+      return;
+    }
+    if (psLow.includes('permission denied')) {
       permissionError.value = 'Akses ditolak (Permission Denied). Aktifkan Sudo Mode untuk mengakses docker daemon.';
-      isLoading.value = false;
       return;
     }
 
     const parsedContainers = parseDockerContainers(psOut);
-
-    // 2. Fetch Stats for running containers
-    try {
-      const statsCmd = buildDockerCommand(
-        `docker stats --no-stream --format '{"id":"{{.ID}}","cpu":"{{.CPUPerc}}","mem":"{{.MemUsage}}"}'`,
-        useSudo.value
-      );
-      const statsOut = await tauriBridge.sshExecCommand(props.sessionId, statsCmd);
-      const statsMap = parseDockerStats(statsOut);
-      for (const c of parsedContainers) {
-        const sid = c.id.substring(0, 12).toLowerCase();
-        if (statsMap[sid]) {
-          c.cpuPercent = statsMap[sid].cpu;
-          c.memUsage = statsMap[sid].mem;
-        }
+    const statsOut = slice('===BOBA_DK_STATS===', '===BOBA_DK_IMG===');
+    const statsMap = parseDockerStats(statsOut);
+    for (const c of parsedContainers) {
+      const sid = c.id.substring(0, 12).toLowerCase();
+      if (statsMap[sid]) {
+        c.cpuPercent = statsMap[sid].cpu;
+        c.memUsage = statsMap[sid].mem;
       }
-    } catch {
-      // stats optional
     }
     containers.value = parsedContainers;
-
-    // 3. Fetch Images
-    const imgCmd = buildDockerCommand(
-      `docker images --format '{"id":"{{.ID}}","repository":"{{.Repository}}","tag":"{{.Tag}}","size":"{{.Size}}","created":"{{.CreatedAt}}"}'`,
-      useSudo.value
-    );
-    const imgOut = await tauriBridge.sshExecCommand(props.sessionId, imgCmd);
-    if (!imgOut.toLowerCase().includes('permission denied')) {
-      images.value = parseDockerImages(imgOut);
-    }
-
-    // 4. Fetch Volumes
-    const volCmd = buildDockerCommand(
-      `docker volume ls --format '{"name":"{{.Name}}","driver":"{{.Driver}}","scope":"{{.Scope}}"}'`,
-      useSudo.value
-    );
-    const volOut = await tauriBridge.sshExecCommand(props.sessionId, volCmd);
-    if (!volOut.toLowerCase().includes('permission denied')) {
-      volumes.value = parseDockerVolumes(volOut);
-    }
-
-    // 5. Fetch Networks
-    const netCmd = buildDockerCommand(
-      `docker network ls --format '{"id":"{{.ID}}","name":"{{.Name}}","driver":"{{.Driver}}","scope":"{{.Scope}}"}'`,
-      useSudo.value
-    );
-    const netOut = await tauriBridge.sshExecCommand(props.sessionId, netCmd);
-    if (!netOut.toLowerCase().includes('permission denied')) {
-      networks.value = parseDockerNetworks(netOut);
-    }
+    images.value = parseDockerImages(slice('===BOBA_DK_IMG===', '===BOBA_DK_VOL==='));
+    volumes.value = parseDockerVolumes(slice('===BOBA_DK_VOL===', '===BOBA_DK_NET==='));
+    networks.value = parseDockerNetworks(slice('===BOBA_DK_NET===', '===BOBA_DK_END==='));
+    hasLoadedResources = true;
   } catch (err: any) {
     permissionError.value = `Gagal menjalankan Docker: ${err.message || err}`;
   } finally {
@@ -1152,14 +1216,20 @@ async function fetchData(silent: boolean = false) {
   }
 }
 
-function execContainerShell(c: DockerContainer) {
-  if (!isValidDockerRef(c.names)) {
+function execContainerByName(containerName: string) {
+  if (!isValidDockerRef(containerName)) {
     dialogStore.showToast('Nama container tidak valid.', 'error');
     return;
   }
-  const cmd = buildDockerCommand(`docker exec -it -- ${shellQuote(c.names)} sh`, useSudo.value);
+  const cmd = buildDockerCommand(`docker exec -it -- ${shellQuote(containerName)} sh`, useSudo.value, {
+    interactive: true,
+  });
   tauriBridge.sshWrite(props.sessionId, `${cmd}\n`);
   emit('close');
+}
+
+function execContainerShell(c: DockerContainer) {
+  execContainerByName(c.names);
 }
 
 async function runContainerAction(c: DockerContainer, action: 'start' | 'stop' | 'restart') {
@@ -1169,8 +1239,8 @@ async function runContainerAction(c: DockerContainer, action: 'start' | 'stop' |
   }
   actionLoadingId.value = c.id;
   try {
-    const cmd = buildDockerCommand(`docker ${action} -- ${shellQuote(c.id)}`, useSudo.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDockerCommand(`docker ${action} -- ${shellQuote(c.id)}`, effSudoPrefix.value);
+    await tauriBridge.sshExecSudoCommand(props.sessionId, cmd, useSudo.value, sudoPass.value);
     const actionLabel = action === 'restart' ? 'Restart' : action === 'start' ? 'Start' : 'Stop';
     const msg = `${actionLabel} container "${c.names}" berhasil`;
     setFlashMessage(msg);
@@ -1220,8 +1290,8 @@ async function confirmDeleteContainer(c: DockerContainer) {
   }
   actionLoadingId.value = c.id;
   try {
-    const cmd = buildDockerCommand(`docker rm -f -- ${shellQuote(c.id)}`, useSudo.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDockerCommand(`docker rm -f -- ${shellQuote(c.id)}`, effSudoPrefix.value);
+    await tauriBridge.sshExecSudoCommand(props.sessionId, cmd, useSudo.value, sudoPass.value);
     const msg = `Container "${c.names}" berhasil dihapus`;
     setFlashMessage(msg);
     dialogStore.showToast(msg, 'success', 2500);
@@ -1249,8 +1319,8 @@ async function confirmDeleteImage(img: DockerImage) {
   }
   actionLoadingId.value = img.id;
   try {
-    const cmd = buildDockerCommand(`docker rmi -- ${shellQuote(img.id)}`, useSudo.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDockerCommand(`docker rmi -- ${shellQuote(img.id)}`, effSudoPrefix.value);
+    await tauriBridge.sshExecSudoCommand(props.sessionId, cmd, useSudo.value, sudoPass.value);
     const msg = `Image "${imgLabel}" berhasil dihapus`;
     setFlashMessage(msg);
     dialogStore.showToast(msg, 'success', 2500);
@@ -1277,8 +1347,8 @@ async function confirmDeleteVolume(v: DockerVolume) {
   }
   actionLoadingId.value = v.name;
   try {
-    const cmd = buildDockerCommand(`docker volume rm -- ${shellQuote(v.name)}`, useSudo.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDockerCommand(`docker volume rm -- ${shellQuote(v.name)}`, effSudoPrefix.value);
+    await tauriBridge.sshExecSudoCommand(props.sessionId, cmd, useSudo.value, sudoPass.value);
     const msg = `Volume "${v.name}" berhasil dihapus`;
     setFlashMessage(msg);
     dialogStore.showToast(msg, 'success', 2500);
@@ -1305,8 +1375,8 @@ async function confirmDeleteNetwork(net: DockerNetwork) {
   }
   actionLoadingId.value = net.id;
   try {
-    const cmd = buildDockerCommand(`docker network rm -- ${shellQuote(net.id)}`, useSudo.value);
-    await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDockerCommand(`docker network rm -- ${shellQuote(net.id)}`, effSudoPrefix.value);
+    await tauriBridge.sshExecSudoCommand(props.sessionId, cmd, useSudo.value, sudoPass.value);
     const msg = `Network "${net.name}" berhasil dihapus`;
     setFlashMessage(msg);
     dialogStore.showToast(msg, 'success', 2500);
@@ -1335,8 +1405,8 @@ async function fetchLogs(c: DockerContainer) {
   const safeTail = Math.max(10, Math.min(5000, Number(logTailLines.value) || 100));
   isLogsLoading.value = true;
   try {
-    const cmd = buildDockerCommand(`docker logs --tail ${safeTail} -- ${shellQuote(c.id)}`, useSudo.value);
-    const out = await tauriBridge.sshExecCommand(props.sessionId, cmd);
+    const cmd = buildDockerCommand(`docker logs --tail ${safeTail} -- ${shellQuote(c.id)}`, effSudoPrefix.value);
+    const out = await tauriBridge.sshExecSudoCommand(props.sessionId, cmd, useSudo.value, sudoPass.value);
     logContent.value = out;
 
     await nextTick();
@@ -1355,17 +1425,21 @@ async function fetchLogs(c: DockerContainer) {
   }
 }
 
-function copyLogs() {
+async function copyLogs() {
   if (!logContent.value) return;
-  navigator.clipboard.writeText(logContent.value);
-  setFlashMessage('Log berhasil disalin ke clipboard');
+  try {
+    await navigator.clipboard.writeText(logContent.value);
+    setFlashMessage('Log berhasil disalin ke clipboard');
+  } catch {
+    dialogStore.showToast('Gagal menyalin log ke clipboard.', 'error');
+  }
 }
 
 function analyzeLogsWithAI() {
   if (!selectedContainerForLogs.value || !logContent.value) return;
-  const recentLogs = logContent.value.split('\n').slice(-60).join('\n');
+  const recentLogs = sanitizeLogsForAi(logContent.value.split('\n').slice(-60).join('\n'));
   const prompt = `Tolong analisa log container Docker berikut:\nContainer: ${selectedContainerForLogs.value.names} (Image: ${selectedContainerForLogs.value.image})\n\nLog:\n\`\`\`\n${recentLogs}\n\`\`\`\nJelaskan masalahnya dan berikan langkah perbaikannya secara ringkas.`;
-  
+
   aiAgentStore.sendPromptWithContext(prompt, props.sessionId);
   selectedContainerForLogs.value = null;
   emit('close');
@@ -1375,11 +1449,20 @@ function close() {
   emit('close');
 }
 
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || !props.isOpen || dialogStore.isOpen || isStacksSubModalOpen.value) return;
+  if (selectedContainerForLogs.value) {
+    selectedContainerForLogs.value = null;
+  } else {
+    close();
+  }
+}
+
 watch(isAutoRefresh, (val) => {
   if (pollingTimer) clearInterval(pollingTimer);
   if (val) {
     pollingTimer = setInterval(() => {
-      if (props.isOpen && !selectedContainerForLogs.value) {
+      if (props.isOpen && !selectedContainerForLogs.value && activeTab.value !== 'stacks') {
         fetchData(true);
       }
     }, 6000);
@@ -1387,12 +1470,14 @@ watch(isAutoRefresh, (val) => {
 });
 
 onMounted(() => {
+  window.addEventListener('keydown', handleKeydown);
   if (props.isOpen) {
     fetchData();
   }
 });
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown);
   if (pollingTimer) clearInterval(pollingTimer);
 });
 </script>

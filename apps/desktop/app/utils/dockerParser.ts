@@ -174,13 +174,13 @@ export function parseDockerImages(output: string): DockerImage[] {
   return result;
 }
 
-export function buildDockerCommand(baseCmd: string, useSudo: boolean = false, sudoPass?: string): string {
+export function buildDockerCommand(
+  baseCmd: string,
+  useSudo: boolean = false,
+  options?: { interactive?: boolean },
+): string {
   if (!useSudo) {
     return baseCmd;
   }
-  if (sudoPass && sudoPass.trim()) {
-    const escaped = sudoPass.replace(/'/g, "'\\''");
-    return `echo '${escaped}' | sudo -S ${baseCmd}`;
-  }
-  return `sudo ${baseCmd}`;
+  return options?.interactive ? `sudo ${baseCmd}` : `sudo -n ${baseCmd}`;
 }

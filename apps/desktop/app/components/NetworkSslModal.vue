@@ -175,7 +175,7 @@
                     class="w-full bg-[#12151e] border border-[#2d354a] rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 font-mono focus:outline-none focus:border-cyan-500"
                   />
                 </div>
-                <div class="flex gap-2 shrink-0">
+                <div class="flex flex-wrap gap-2 shrink-0">
                   <button
                     @click="addAndCheckSslDomain"
                     :disabled="isSslScanning || !newSslDomain.trim()"

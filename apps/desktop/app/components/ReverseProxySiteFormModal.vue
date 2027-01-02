@@ -73,14 +73,13 @@
               type="text"
               placeholder="Contoh: app.example.com www.app.example.com"
               class="w-full h-9 px-3 rounded-lg bg-[#161a26] border border-[#2b3246] text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 select-text"
-              @blur="syncSuggestedSiteName"
             />
           </div>
 
           <!-- Nginx Filename -->
           <div v-if="draft.engine === 'nginx'" class="space-y-1">
             <label class="text-[11px] font-semibold text-slate-300">
-              Nama File Config ({{ nginxLayout === 'debian' ? 'sites-available' : 'conf.d' }})
+              Nama File Config ({{ nginxLayout === 'debian' ? 'sites-available' : nginxLayout }})
             </label>
             <input
               v-model="draft.siteName"
@@ -195,11 +194,13 @@
           <!-- Options Row -->
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
             <div class="space-y-1">
-              <label class="text-[11px] font-semibold text-slate-300">Batas Upload (client_max_body_size)</label>
+              <label class="text-[11px] font-semibold text-slate-300">
+                {{ draft.engine === 'caddy' ? 'Batas Upload (request_body max_size)' : 'Batas Upload (client_max_body_size)' }}
+              </label>
               <input
                 v-model="draft.clientMaxBodySize"
                 type="text"
-                placeholder="50m"
+                placeholder="50m (kosongkan untuk default)"
                 class="w-full h-8 px-2.5 rounded-lg bg-[#161a26] border border-[#2b3246] text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 select-text"
               />
             </div>
@@ -237,12 +238,27 @@
             ></textarea>
           </div>
 
-          <!-- Warning when editing an SSL-enabled Nginx site -->
+          <!-- Warning when editing an SSL-enabled or multi-server Nginx site -->
           <div v-if="isEditing && editingHasSsl && draft.engine === 'nginx'" class="rounded-lg bg-amber-950/40 border border-amber-700/50 p-2.5 text-[11px] text-amber-200 flex items-start gap-2">
             <Icon icon="lucide:alert-triangle" class="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <span>
               Site ini sudah memiliki blok SSL (<code>listen 443 ssl</code>). Menyimpan lewat form visual akan menulis ulang config ke template HTTP. Untuk mempertahankan blok Certbot SSL secara utuh, gunakan tab <strong>Raw Config</strong>.
             </span>
+          </div>
+          <div v-if="isEditing && editingIsMultiServer && draft.engine === 'nginx'" class="rounded-lg bg-amber-950/40 border border-amber-700/50 p-2.5 text-[11px] text-amber-200 flex items-start gap-2">
+            <Icon icon="lucide:alert-triangle" class="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              File ini berisi {{ editingSite?.serverBlockCount }} blok <code>server &#123; ... &#125;</code>. Menyimpan lewat form visual akan menggantinya dengan satu blok server saja. Gunakan <strong>Raw Config</strong> untuk mengedit tanpa menghapus blok lain.
+            </span>
+          </div>
+
+          <!-- Server Save Error (shown inline inside modal) -->
+          <div v-if="saveError" class="rounded-lg bg-rose-950/50 border border-rose-700/60 p-2.5 text-[11px] text-rose-200 space-y-1">
+            <div class="font-semibold text-rose-300 flex items-center gap-1.5">
+              <Icon icon="lucide:alert-circle" class="w-3.5 h-3.5 shrink-0" />
+              <span>Gagal Menyimpan ke Server</span>
+            </div>
+            <pre class="font-mono whitespace-pre-wrap break-words max-h-28 overflow-auto text-rose-100/90">{{ saveError }}</pre>
           </div>
 
           <!-- Validation Errors -->
@@ -290,7 +306,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import {
   generateCaddySiteBlock,
@@ -311,6 +327,7 @@ const props = defineProps<{
   upstreamHints: ReverseProxyUpstreamHint[];
   phpFpmSockets: string[];
   isSaving: boolean;
+  saveError?: string;
 }>();
 
 const emit = defineEmits<{
@@ -327,6 +344,7 @@ const modeOptions: Array<{ value: ProxySiteMode; label: string }> = [
 
 const isEditing = computed(() => Boolean(props.editingSite));
 const editingHasSsl = computed(() => Boolean(props.editingSite?.sslEnabled));
+const editingIsMultiServer = computed(() => (props.editingSite?.serverBlockCount ?? 1) > 1);
 
 const draft = reactive<ReverseProxySiteDraft>({
   engine: props.editingSite?.engine || props.defaultEngine,
@@ -339,7 +357,7 @@ const draft = reactive<ReverseProxySiteDraft>({
   redirectTarget: props.editingSite?.redirectTarget || 'https://example.com',
   redirectCode: props.editingSite?.redirectCode || 301,
   websocketSupport: props.editingSite?.websocketSupport ?? true,
-  clientMaxBodySize: props.editingSite?.clientMaxBodySize || '50m',
+  clientMaxBodySize: props.editingSite ? (props.editingSite.clientMaxBodySize ?? '') : '50m',
   forceHttps: props.editingSite?.forceHttps ?? false,
   gzipEnabled: props.editingSite?.gzipEnabled ?? true,
   securityHeaders: props.editingSite?.securityHeaders ?? true,
@@ -355,6 +373,7 @@ watch(domainsInput, (val) => {
     .split(/[\s,]+/)
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
+  syncSuggestedSiteName();
 });
 
 watch(() => draft.siteName, () => {
@@ -366,8 +385,23 @@ function syncSuggestedSiteName() {
   const first = draft.domains[0];
   if (!first) return;
   const cleaned = first.replace(/[^a-zA-Z0-9._-]/g, '-');
-  draft.siteName = props.nginxLayout === 'confd' ? `${cleaned}.conf` : cleaned;
+  draft.siteName = (props.nginxLayout === 'confd' || props.nginxLayout === 'http.d') ? `${cleaned}.conf` : cleaned;
 }
+
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    e.stopPropagation();
+    emit('close');
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown);
+});
 
 const engineLabel = computed(() => (draft.engine === 'nginx' ? 'Nginx' : 'Caddy'));
 

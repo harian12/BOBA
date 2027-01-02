@@ -17,6 +17,7 @@ import {
   buildCertbotDeleteCommand,
   buildCertbotIssueCommand,
   buildCertbotRenewCommand,
+  buildChunkedSaveRawConfigCommands,
   buildDeleteCaddySiteCommand,
   buildDeleteNginxSiteCommand,
   buildInstallProxyCommand,
@@ -387,9 +388,14 @@ test('command builders enforce base64 safety, rollback, and tar archive guards',
   assert.ok(upsertConfd.includes('sudo '));
 
   const restore = buildProxyRestoreBackupCommand('proxy-backup-20270102-100000.tar.gz', 'nginx', true);
-  assert.ok(restore.includes("grep -Eq '^[lhcbps]'"));
+  assert.ok(restore.includes("grep -Eq '^[hcbps]'"));
+  assert.ok(restore.includes('BAD_LINK='));
+  assert.ok(restore.includes('unsafe_symlink'));
   assert.ok(restore.includes('ARCHIVE_INVALID'));
   assert.ok(restore.includes('BACKUP_RESTORED_OK'));
+  assert.ok(restore.includes('sudo -n test -f "$ROLLBACK"'));
+
+  assert.ok(upsertConfd.includes('sudo -n '));
 
   assert.throws(() => buildProxyRestoreBackupCommand('../evil.tar.gz', 'nginx'));
   assert.throws(() => buildCertbotIssueCommand({
@@ -453,5 +459,149 @@ test('all generated shell scripts pass bash -n syntax check (when bash is availa
     } catch (err: any) {
       assert.fail(`bash -n gagal untuk ${name}: ${err?.stderr || err?.message}`);
     }
+  }
+});
+
+test('audit regression tests: sudo -n, http.d, Caddy prefix IDs, redirect round-trip, multi-server, IPv4-mapped hints, and chunked writes', () => {
+  // 1. Strict validators reject trailing newline, all-numeric TLD, .boba-bak, and //
+  assert.equal(isValidDomainName('999.999.999.999'), false);
+  assert.equal(isValidDomainName('example.com\n'), false);
+  assert.equal(isValidNginxSiteName('app.conf.boba-bak'), false);
+  assert.equal(isValidRemoteAbsPath('/etc/nginx//nginx.conf'), false);
+  assert.equal(isValidRemoteAbsPath('/etc/nginx/./nginx.conf'), false);
+
+  // 2. Alpine http.d layout & non-interactive sudo -n
+  const statusCmd = buildProxyStatusCommand(true, { includeCertbot: false });
+  assert.ok(statusCmd.includes('sudo -n '));
+  assert.ok(statusCmd.includes('/etc/nginx/http.d'));
+  assert.ok(statusCmd.includes('CERTBOT_SKIPPED=1'));
+  const skippedStatus = parseProxyStatus(
+    '---ENGINES---\nNGINX_INSTALLED=1\nNGINX_LAYOUT=http.d\nIPV6_AVAILABLE=0\nSUDO_REQUIRED=1\n---END_ENGINES---\n---CERTBOT---\nCERTBOT_SKIPPED=1\n---END_CERTBOT---',
+  );
+  assert.equal(skippedStatus.nginxLayout, 'http.d');
+  assert.equal(skippedStatus.ipv6Available, false);
+  assert.equal(skippedStatus.sudoRequired, true);
+  assert.equal(skippedStatus.certbotSkipped, true);
+
+  // 3. Caddy prefix-colliding IDs (`app` must not match `app-api`)
+  const caddyDual = [
+    '# BEGIN BOBA SITE app-api',
+    BOBA_SITE_MARKER,
+    'api.example.com {',
+    '    reverse_proxy http://127.0.0.1:4000',
+    '}',
+    '# END BOBA SITE app-api',
+    '',
+    '# BEGIN BOBA SITE app',
+    BOBA_SITE_MARKER,
+    'app.example.com {',
+    '    reverse_proxy http://127.0.0.1:3000',
+    '}',
+    '# END BOBA SITE app',
+  ].join('\n');
+  const removedApp = removeCaddySiteFromContent(caddyDual, 'app');
+  assert.ok(removedApp.includes('api.example.com'));
+  assert.equal(removedApp.includes('app.example.com'), false);
+  const replacedApp = upsertCaddySiteInContent(
+    caddyDual,
+    'app',
+    '# BEGIN BOBA SITE app\nnew.example.com {\n}\n# END BOBA SITE app',
+  );
+  assert.ok(replacedApp.includes('api.example.com'));
+  assert.ok(replacedApp.includes('new.example.com'));
+  assert.notEqual(makeCaddySiteId(['app.example.com']), makeCaddySiteId(['app-example.com']));
+
+  // 4. Redirect round-trip (Nginx & Caddy)
+  const ngxRedir = generateNginxServerBlock(
+    makeDraft({ mode: 'redirect', redirectTarget: 'https://target.example.com/', redirectCode: 301 }),
+    { ipv6Enabled: false },
+  );
+  assert.equal(ngxRedir.includes('listen [::]:80;'), false);
+  const parsedNgxRedir = parseNginxSiteContent(ngxRedir, `${NGINX_SITES_AVAILABLE}/r.conf`, true);
+  assert.equal(parsedNgxRedir.redirectTarget, 'https://target.example.com');
+  assert.equal(validateSiteDraft({ ...makeDraft({ mode: 'redirect', redirectTarget: parsedNgxRedir.redirectTarget!, redirectCode: 301 }) }).length, 0);
+
+  const caddyRedir = generateCaddySiteBlock(
+    makeDraft({ engine: 'caddy', mode: 'redirect', redirectTarget: 'https://target.example.com/', redirectCode: 302 }),
+    'redir-site',
+  );
+  assert.ok(caddyRedir.includes('redir https://target.example.com{uri} temporary'));
+  const parsedCaddyRedir = parseCaddyBlocks(caddyRedir);
+  assert.equal(parsedCaddyRedir[0]?.redirectTarget, 'https://target.example.com');
+
+  // 5. Static mode allows /.well-known/acme-challenge/, HTTPS upstream sets proxy_ssl_server_name
+  const staticCfg = generateNginxServerBlock(makeDraft({ mode: 'static' }));
+  assert.ok(staticCfg.includes('(?!well-known)'));
+  const httpsProxyCfg = generateNginxServerBlock(makeDraft({ upstreamUrl: 'https://upstream.example.com:8443' }));
+  assert.ok(httpsProxyCfg.includes('proxy_ssl_server_name on;'));
+  assert.ok(httpsProxyCfg.includes('$boba_conn'));
+
+  // 6. Multi-server Nginx, listen 8443 ssl, comment stripping
+  const multiServer = [
+    'proxy_cache_path /tmp/cache levels=1:2 keys_zone=mycache:10m;',
+    'server {',
+    '    listen 8443 ssl;',
+    '    server_name one.example.com; # inline comment',
+    '    proxy_pass http://127.0.0.1:3001;',
+    '}',
+    'server {',
+    '    listen 80; # not ssl',
+    '    server_name two.example.com;',
+    '    root /var/www/two;',
+    '}',
+  ].join('\n');
+  const parsedMulti = parseNginxSiteContent(multiServer, `${NGINX_CONF_D}/multi.conf`, true);
+  assert.equal(parsedMulti.serverBlockCount, 2);
+  assert.equal(parsedMulti.sslEnabled, true);
+  assert.deepEqual(parsedMulti.domains, ['one.example.com', 'two.example.com']);
+
+  // 7. IPv4-mapped & IPv6-only upstream hints + Certbot UTC & INVALID: TEST_CERT
+  const hints = parseUpstreamHints(
+    'LISTEN 0 511 [::ffff:127.0.0.1]:3000 *:* users:(("node",pid=100,fd=1))\nLISTEN 0 511 [::1]:4000 [::]:* users:(("go",pid=101,fd=2))',
+  );
+  assert.equal(hints.find((h) => h.port === 3000)?.address, 'http://127.0.0.1:3000');
+  assert.equal(hints.find((h) => h.port === 4000)?.address, 'http://[::1]:4000');
+
+  const certs = parseCertbotCertificates(
+    'Certificate Name: test.example.com\nDomains: test.example.com\nExpiry Date: 2027-04-01 12:00:00 UTC (INVALID: TEST_CERT)\nCertificate Path: /etc/letsencrypt/live/test/fullchain.pem\nPrivate Key Path: /etc/letsencrypt/live/test/privkey.pem',
+    Date.parse('2027-01-02T00:00:00Z'),
+  );
+  assert.equal(certs[0]?.status, 'invalid');
+  assert.ok((certs[0]?.daysLeft ?? 0) > 80);
+
+  // 8. Chunked raw config save stays well under Linux MAX_ARG_STRLEN
+  const bigConfig = `${'# comment line\n'.repeat(5000)}events {}\n`;
+  const chunks = buildChunkedSaveRawConfigCommands('/etc/nginx/nginx.conf', bigConfig, 'nginx', true);
+  assert.ok(chunks.length >= 3);
+  for (const c of chunks) {
+    assert.ok(c.length < 70_000);
+  }
+  assert.ok(chunks[chunks.length - 1]!.includes('PROXY_SAVED_OK'));
+
+  // 9. Verify real awk symlink validation extracted from buildProxyRestoreBackupCommand
+  const bashBin = ['C:\\Program Files\\Git\\bin\\bash.exe', 'bash'].find((c) => c === 'bash' || existsSync(c));
+  if (bashBin) {
+    const restoreScript = buildProxyRestoreBackupCommand('proxy-backup-20270102-100000.tar.gz', 'nginx', false);
+    const awkLine = restoreScript.split('\n').find((l) => l.startsWith('BAD_LINK='));
+    assert.ok(awkLine);
+    const awkMatch = awkLine.match(/awk '([^']+)'/);
+    assert.ok(awkMatch);
+    const listing = [
+      'lrwxrwxrwx 1 root root 34 Jan 2 10:00 nginx/sites-enabled/app.conf -> /etc/nginx/sites-available/app.conf',
+      'lrwxrwxrwx 1 root root 28 Jan 2 10:00 nginx/sites-enabled/api.conf -> ../sites-available/api.conf',
+      'lrwxrwxrwx 1 root root 40 Jan 2 10:00 nginx/modules-enabled/50-mod.conf -> /usr/share/nginx/modules-available/50-mod.conf',
+      'lrwxrwxrwx 1 root root 11 Jan 2 10:00 nginx/sites-enabled/evil.conf -> /etc/shadow',
+      'lrwxrwxrwx 1 root root 20 Jan 2 10:00 nginx/sites-enabled/esc.conf -> ../../etc/passwd',
+      'lrwxrwxrwx 1 root root 30 Jan 2 10:00 nginx/conf.d/bad.conf -> /etc/nginx/sites-available/a.conf',
+      '-rw-r--r-- 1 root root 12 Jan 2 10:00 nginx/nginx.conf',
+    ].join('\n');
+    const flagged = execFileSync(bashBin, ['-c', `awk '${awkMatch[1]}'`], {
+      input: listing,
+      encoding: 'utf8',
+    }).trim().split('\n').filter(Boolean);
+    assert.equal(flagged.length, 3);
+    assert.ok(flagged.some((l) => l.includes('evil.conf')));
+    assert.ok(flagged.some((l) => l.includes('esc.conf')));
+    assert.ok(flagged.some((l) => l.includes('conf.d/bad.conf')));
   }
 });

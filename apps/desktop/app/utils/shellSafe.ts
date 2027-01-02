@@ -166,9 +166,9 @@ export function isValidDnsType(value: string): boolean {
 }
 
 export function isValidDockerRef(value: string): boolean {
-  const v = value.trim();
-  if (!v || v.startsWith('-') || v.length > 256) return false;
-  return /^[a-zA-Z0-9][a-zA-Z0-9_.\-/:@]*$/.test(v);
+  if (!value || value !== value.trim() || /[\r\n\0]/.test(value)) return false;
+  if (value.startsWith('-') || value.length > 512) return false;
+  return /^[a-zA-Z0-9][a-zA-Z0-9_.\-/:@]*$/.test(value);
 }
 
 export function isValidWgPublicKey(value: string): boolean {
@@ -222,15 +222,17 @@ export function isValidSystemdUnitSafe(value: string): boolean {
 
 /**
  * Validates a domain name (FQDN). Optionally allows leading wildcard (`*.example.com`)
- * or single-label `localhost`. Rejects shell metacharacters, leading dashes, and `..`.
+ * or single-label `localhost`. Rejects shell metacharacters, leading dashes, `..`,
+ * leading/trailing whitespace, and all-numeric TLDs (e.g. `999.999.999.999`).
  */
 export function isValidDomainName(
   value: string,
   options?: { allowWildcard?: boolean; allowLocalhost?: boolean },
 ): boolean {
-  const v = value.trim().toLowerCase();
-  if (!v || v.length > 253 || v.startsWith('-') || v.endsWith('.')) return false;
-  if (/[\s'"`;|&<>(){}$\\!\r\n/]/.test(v) || v.includes('..')) return false;
+  if (!value || value !== value.trim() || /[\r\n\0]/.test(value)) return false;
+  const v = value.toLowerCase();
+  if (v.length > 253 || v.startsWith('-') || v.endsWith('.')) return false;
+  if (/[\s'"`;|&<>(){}$\\!/]/.test(v) || v.includes('..')) return false;
 
   if (options?.allowLocalhost && v === 'localhost') return true;
 
@@ -245,29 +247,77 @@ export function isValidDomainName(
 
   const labels = target.split('.');
   if (labels.length < 2) return false;
+  const tld = labels[labels.length - 1]!;
+  if (/^\d+$/.test(tld)) return false;
   return labels.every(
     (label) => label.length >= 1 && label.length <= 63 && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label),
   );
 }
 
 /**
- * Validates a basename for Nginx site config files (`sites-available` / `conf.d`).
+ * Validates a basename for Nginx site config files (`sites-available` / `conf.d` / `http.d`).
  */
 export function isValidNginxSiteName(value: string): boolean {
-  const v = value.trim();
-  if (!v || v.length > 128 || v.startsWith('-') || v.startsWith('.')) return false;
-  if (v.includes('..') || v.includes('/') || v.includes('\\')) return false;
-  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(v);
+  if (!value || value !== value.trim() || /[\r\n\0]/.test(value)) return false;
+  if (value.length > 128 || value.startsWith('-') || value.startsWith('.')) return false;
+  if (value.includes('..') || value.includes('/') || value.includes('\\')) return false;
+  if (/\.(boba-bak|boba-tmp|boba\.bak|boba\.tmp)$/i.test(value)) return false;
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
 }
 
 /**
- * Validates an absolute POSIX path without `..` traversal or shell metacharacters.
+ * Validates an absolute POSIX path without `..`, `.`, empty `//`, whitespace, or shell metacharacters.
  */
 export function isValidRemoteAbsPath(value: string): boolean {
-  const v = value.trim();
-  if (!v || v.length > 512 || !v.startsWith('/')) return false;
-  if (/[\r\n\0\s'"`;|&<>(){}$\\]/.test(v)) return false;
-  const segments = v.split('/');
-  if (segments.some((s) => s === '..')) return false;
-  return /^\/[a-zA-Z0-9._\/@:+=-]*$/.test(v);
+  if (!value || value !== value.trim() || value.length > 512 || !value.startsWith('/')) return false;
+  if (/[\r\n\0\s'"`;|&<>(){}$\\]/.test(value)) return false;
+  if (value.includes('//')) return false;
+  const segments = value.split('/');
+  if (segments.some((s) => s === '..' || s === '.')) return false;
+  return /^\/[a-zA-Z0-9._\/@:+=-]*$/.test(value);
+}
+
+/**
+ * Validates a Docker Compose project name (lowercase alphanumeric, `-`, `_`, max 63 chars).
+ */
+export function isValidComposeProjectName(value: string): boolean {
+  if (!value || value !== value.trim() || /[\r\n\0]/.test(value)) return false;
+  return /^[a-z0-9][a-z0-9_-]{0,62}$/.test(value);
+}
+
+/**
+ * Encodes UTF-8 text to base64 identically in browser WebView2 and Node.js.
+ */
+export function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Splits a base64 string into chunks well below Linux's 128 KiB MAX_ARG_STRLEN limit.
+ */
+export function splitBase64Chunks(b64: string, chunkSize = 48_000): string[] {
+  if (!b64) return [];
+  const safeSize = Math.max(1024, chunkSize);
+  const chunks: string[] = [];
+  for (let i = 0; i < b64.length; i += safeSize) {
+    chunks.push(b64.slice(i, i + safeSize));
+  }
+  return chunks;
+}
+
+/**
+ * Generates a short alphanumeric nonce for command delimiters and isolated prompts.
+ */
+export function createSafeNonce(prefix = 'boba'): string {
+  const ts = Date.now().toString(36);
+  const rnd = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${ts}_${rnd}`;
 }
